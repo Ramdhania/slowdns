@@ -1,0 +1,246 @@
+package server
+
+import (
+	"bytes"
+	"dnsvlesslite/dns"
+	"dnsvlesslite/turbotunnel"
+	"encoding/base32"
+	"encoding/binary"
+	"strings"
+	"time"
+)
+
+var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+func supported(q uint16) bool {
+	switch q {
+	case 10, 16, 48, 99, 256, 257:
+		return true
+	}
+	return false
+}
+// fallbackType picks a qtype the server can always encode when the requested
+// qtype is not supported. TXT (16) is the most widely forwarded record type
+// by DNS resolvers, so it is the safest fallback for tunnel data.
+func fallbackType() uint16 { return 16 }
+func encodeRData(q uint16, p []byte) []byte {
+	switch q {
+	case 10:
+		return p
+	case 16, 99:
+		return dns.EncodeRDataTXT(p)
+	case 48:
+		return append([]byte{1, 0, 3, 253}, p...)
+	case 256:
+		return append([]byte{0, 10, 0, 1}, dns.EncodeRDataTXT([]byte(strings.ToLower(b32.EncodeToString(p))))...)
+	case 257:
+		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(strings.ToLower(b32.EncodeToString(p)))...)
+	}
+	return nil
+}
+func wireName(n dns.Name) []byte {
+	var b []byte
+	for _, label := range n {
+		b = append(b, byte(len(label)))
+		b = append(b, label...)
+	}
+	return append(b, 0)
+}
+func (s *Server) soa() dns.RR {
+	n, _ := dns.ParseName("hostmaster." + s.cfg.Domain)
+	b := append(wireName(s.nameserver), wireName(n)...)
+	for _, v := range []uint32{1, 3600, 600, 86400, 0} {
+		b = binary.BigEndian.AppendUint32(b, v)
+	}
+	return dns.RR{Name: s.zone, Type: 6, Class: 1, TTL: 0, Data: b}
+}
+func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) {
+	var id turbotunnel.ClientID
+	prefix, ok := q.TrimSuffix(zone)
+	if !ok || len(prefix) == 0 {
+		return id, nil, false
+	}
+	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
+	if len(encoded) > 400 {
+		return id, nil, false
+	}
+	decoded, e := b32.DecodeString(string(encoded))
+	if e != nil || len(decoded) < 9 {
+		return id, nil, false
+	}
+	copy(id[:], decoded[:8])
+	b := decoded[8:]
+	var packets [][]byte
+	for len(b) > 0 {
+		n := int(b[0])
+		b = b[1:]
+		if n >= 224 {
+			n -= 224
+			if n > len(b) {
+				return id, nil, false
+			}
+			b = b[n:]
+			continue
+		}
+		if n > len(b) {
+			return id, nil, false
+		}
+		p := b[:n]
+		b = b[n:]
+		if len(p) < 24 || p[4] < 81 || p[4] > 84 {
+			return id, nil, false
+		}
+		// Check every concatenated KCP segment's declared payload length.
+		remaining := p
+		for len(remaining) > 0 {
+			if len(remaining) < 24 || remaining[4] < 81 || remaining[4] > 84 {
+				return id, nil, false
+			}
+			l := int(binary.LittleEndian.Uint32(remaining[20:24]))
+			if l > len(remaining)-24 {
+				return id, nil, false
+			}
+			remaining = remaining[24+l:]
+		}
+		packets = append(packets, p)
+	}
+	return id, packets, true
+}
+func (s *Server) response(query []byte, tcp bool) []byte {
+	m, e := dns.MessageFromWireFormat(query)
+	if e != nil || m.Flags&0x8000 != 0 {
+		return nil
+	}
+	budget := 512
+	r := dns.Message{ID: m.ID, Flags: 0x8000 | (m.Flags & 0x0100), Question: m.Question}
+	send := func() []byte {
+		b, e := r.WireFormat()
+		if e != nil {
+			return nil
+		}
+		return b
+	}
+	finish := func() []byte {
+		wire := send()
+		if len(wire) > budget {
+			r.Flags |= 0x0200
+			r.Answer = nil
+			r.Authority = nil
+			wire = send()
+		}
+		return wire
+	}
+	if len(m.Question) != 1 || m.Opcode() != 0 {
+		r.Flags |= 1
+		r.Question = nil
+		return finish()
+	}
+	q := m.Question[0]
+	_, inside := q.Name.TrimSuffix(s.zone)
+	if !inside {
+		r.Flags |= 5
+		return finish()
+	}
+	r.Flags |= 0x0400
+	if q.Class != 1 {
+		r.Flags |= 4
+		return finish()
+	}
+	opt := false
+	for _, rr := range m.Additional {
+		if rr.Type == 41 {
+			if opt {
+				r.Flags |= 1
+				return finish()
+			}
+			opt = true
+			if rr.TTL>>16&255 != 0 {
+				r.Additional = []dns.RR{{Type: 41, Class: uint16(s.cfg.MaxUDP), TTL: 0x01000000}}
+				return finish()
+			}
+			budget = int(rr.Class)
+			if budget < 512 {
+				budget = 512
+			}
+		}
+	}
+	if budget > s.cfg.MaxUDP || tcp {
+		budget = s.cfg.MaxUDP
+	}
+	if opt {
+		r.Additional = []dns.RR{{Type: 41, Class: uint16(s.cfg.MaxUDP)}}
+	}
+	if bytes.EqualFold(bytes.Join(q.Name, []byte{'.'}), bytes.Join(s.zone, []byte{'.'})) {
+		if q.Type == 2 {
+			r.Answer = []dns.RR{{Name: s.zone, Type: 2, Class: 1, TTL: 60, Data: wireName(s.nameserver)}}
+		} else if q.Type == 6 {
+			r.Answer = []dns.RR{s.soa()}
+		} else {
+			r.Authority = []dns.RR{s.soa()}
+		}
+		return finish()
+	}
+	effType := q.Type
+	if !supported(effType) {
+		effType = fallbackType()
+	}
+	id, packets, ok := upstream(q.Name, s.zone)
+	if !ok {
+		r.Flags |= 3
+		return finish()
+	}
+	p := s.hub.get(id, len(packets) > 0)
+	if p == nil {
+		r.Answer = []dns.RR{{Name: q.Name, Type: effType, Class: 1, Data: encodeRData(effType, nil)}}
+		return finish()
+	}
+	for _, packet := range packets {
+		s.hub.feed(p, packet)
+	}
+	// Never hold the state-map lock while waiting for KCP output.
+	p.send.Lock()
+	defer p.send.Unlock()
+	if !p.authenticated.Load() && budget > 512 {
+		budget = 512
+	}
+	r.Answer = []dns.RR{{Name: q.Name, Type: effType, Class: 1}}
+	payload := make([]byte, 0, budget)
+	for {
+		packet := p.stash
+		p.stash = nil
+		if packet == nil {
+			select {
+			case packet = <-p.outgoing:
+			default:
+				if len(payload) > 0 {
+					r.Answer[0].Data = encodeRData(effType, payload)
+					return finish()
+				}
+				timer := time.NewTimer(200 * time.Microsecond)
+				select {
+				case packet = <-p.outgoing:
+				case <-timer.C:
+				case <-s.ctx.Done():
+				}
+				timer.Stop()
+			}
+		}
+		if len(packet) == 0 {
+			break
+		}
+		candidate := append(payload, byte(len(packet)>>8), byte(len(packet)))
+		candidate = append(candidate, packet...)
+		r.Answer[0].Data = encodeRData(effType, candidate)
+		wire := send()
+		if len(wire) > budget {
+			p.stash = packet
+			if len(payload) == 0 {
+				r.Flags |= 0x0200
+			}
+			break
+		}
+		payload = candidate
+	}
+	r.Answer[0].Data = encodeRData(effType, payload)
+	return finish()
+}

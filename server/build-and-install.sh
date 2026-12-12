@@ -1,0 +1,122 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ ${EUID} != 0 ]]; then
+  echo "Jalankan sebagai root: sudo bash server/build-and-install.sh" >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "Go belum terpasang. Pasang Go terlebih dahulu (minimal Go 1.26.2+) atau gunakan server/install.sh." >&2
+  exit 1
+fi
+
+echo "==> Menjalankan go vet & go test..."
+(
+  cd "$ROOT_DIR/core"
+  go vet ./...
+  go test -race -count=1 -timeout 90s ./...
+)
+
+echo "==> Membangun binary dns-vless-server dan dns-vless-bot..."
+(
+  cd "$ROOT_DIR/core"
+  CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/dns-vless-server.new ./cmd/dnsvless-server
+  CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/dns-vless-bot.new ./cmd/dnsvless-bot
+)
+chmod 755 /usr/local/bin/dns-vless-server.new /usr/local/bin/dns-vless-bot.new
+mv -f /usr/local/bin/dns-vless-server.new /usr/local/bin/dns-vless-server
+mv -f /usr/local/bin/dns-vless-bot.new /usr/local/bin/dns-vless-bot
+
+if ! id dns-vless >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin dns-vless
+fi
+
+install -d -o root -g dns-vless -m 770 /etc/dns-vless-server
+install -o root -g root -m 755 "$SCRIPT_DIR/dns-vlessctl" /usr/local/bin/dns-vlessctl
+install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-server.service" /etc/systemd/system/dns-vless-server.service
+install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-bot.service" /etc/systemd/system/dns-vless-bot.service
+
+CONFIG=/etc/dns-vless-server/config.json
+BOT_CONFIG=/etc/dns-vless-server/bot.json
+
+if [[ -f "$CONFIG" ]]; then
+  echo "==> Memperbarui config.json lama agar mendukung multi-akun & Admin API..."
+  python3 - "$CONFIG" <<'PY'
+import json, secrets, sys
+path = sys.argv[1]
+with open(path) as f:
+    c = json.load(f)
+changed = False
+if not c.get("accountsFile"):
+    c["accountsFile"] = "/etc/dns-vless-server/accounts.json"
+    changed = True
+if not c.get("apiListen"):
+    c["apiListen"] = "127.0.0.1:8089"
+    changed = True
+if not c.get("apiToken"):
+    c["apiToken"] = secrets.token_hex(24)
+    changed = True
+if c.get("maxSessions", 16) < 256:
+    c["maxSessions"] = 256
+    changed = True
+if c.get("maxStreams", 256) < 2048:
+    c["maxStreams"] = 2048
+    changed = True
+if changed:
+    with open(path, "w") as f:
+        json.dump(c, f, indent=2)
+        f.write("\n")
+    print("config.json berhasil dimigrasi ke mode multi-akun.")
+PY
+  chown root:dns-vless "$CONFIG"
+  chmod 640 "$CONFIG"
+else
+  echo "==> config.json belum ada. Menyalin contoh ke $CONFIG (silakan edit domain/nameserver lalu restart)."
+  TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+  sed "s/GANTI_DENGAN_TOKEN_ACAK_PANJANG/$TOKEN/" "$SCRIPT_DIR/config.example.json" > "$CONFIG"
+  chown root:dns-vless "$CONFIG"
+  chmod 640 "$CONFIG"
+fi
+
+if [[ ! -f "$BOT_CONFIG" ]]; then
+  API_TOKEN=$(python3 -c "import json; print(json.load(open('$CONFIG')).get('apiToken',''))")
+  sed "s/GANTI_DENGAN_TOKEN_ACAK_PANJANG/$API_TOKEN/" "$SCRIPT_DIR/bot.example.json" > "$BOT_CONFIG"
+  chown root:dns-vless "$BOT_CONFIG"
+  chmod 640 "$BOT_CONFIG"
+  echo "==> File $BOT_CONFIG dibuat otomatis dengan apiToken yang sinkron. Isi botToken dan adminIds Anda!"
+else
+  python3 - "$CONFIG" "$BOT_CONFIG" <<'PY'
+import json, sys
+srv = json.load(open(sys.argv[1]))
+bot = json.load(open(sys.argv[2]))
+bot["apiUrl"] = "http://" + srv.get("apiListen", "127.0.0.1:8089")
+bot["apiToken"] = srv.get("apiToken", "")
+bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
+with open(sys.argv[2], "w") as f:
+    json.dump(bot, f, indent=2)
+    f.write("\n")
+PY
+  chown root:dns-vless "$BOT_CONFIG"
+  chmod 640 "$BOT_CONFIG"
+fi
+
+for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json; do
+  if [[ -f "$sf" ]]; then
+    chown dns-vless:dns-vless "$sf"
+    chmod 640 "$sf"
+  fi
+done
+
+systemctl daemon-reload
+echo ""
+echo "Selesai! Langkah selanjutnya:"
+echo "1. Cek/edit /etc/dns-vless-server/config.json lalu jalankan:"
+echo "   dns-vlessctl restart"
+echo "2. Isi botToken & adminIds di /etc/dns-vless-server/bot.json lalu jalankan:"
+echo "   systemctl enable --now dns-vless-bot"
+echo "3. Kelola akun lewat Bot Telegram (/start) atau CLI:"
+echo "   dns-vlessctl user-add budi 30 2 50"

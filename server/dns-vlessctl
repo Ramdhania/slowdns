@@ -1,0 +1,179 @@
+#!/bin/bash
+set -euo pipefail
+CONFIG=/etc/dns-vless-server/config.json
+BIN=/usr/local/bin/dns-vless-server
+SERVICE=dns-vless-server.service
+BOT_SERVICE=dns-vless-bot.service
+REPO="${SLOWDNS_REPO:-Ramdhania/slowdns}"
+BRANCH="${SLOWDNS_BRANCH:-main}"
+
+if [[ ${EUID} != 0 ]]; then echo 'Jalankan sebagai root atau sudo.' >&2; exit 1; fi
+
+api_call() {
+ python3 - "$CONFIG" "$@" <<'PY'
+import json, sys, urllib.request, urllib.parse, urllib.error
+
+cfg_path = sys.argv[1]
+action = sys.argv[2]
+args = sys.argv[3:]
+
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+api_listen = cfg.get("apiListen")
+if not api_listen:
+    print("Error: apiListen belum diset di config.json (contoh: 127.0.0.1:8089)", file=sys.stderr)
+    sys.exit(1)
+
+base = f"http://{api_listen}"
+token = cfg.get("apiToken", "")
+
+def req(method, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["X-API-Token"] = token
+    r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        print(f"API Error ({e.code}): {body}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"Gagal terhubung ke API {base}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+try:
+    if action == "stats":
+        print(json.dumps(req("GET", "/api/status"), indent=2))
+    elif action == "user-list":
+        data = req("GET", "/api/accounts")
+        accs = data.get("accounts", [])
+        if not accs:
+            print("Belum ada akun.")
+            sys.exit(0)
+        print(f"{'NAMA':<16} {'STATUS':<15} {'SESI/IP':<10} {'KUOTA (GB)':<18} {'EXPIRED':<20} UUID")
+        for a in accs:
+            ip = f"{a['activeSessions']}/{'unlim' if a['maxIP']==0 else a['maxIP']}"
+            qt = f"{a['usedGB']:.2f}/{'unlim' if a['quotaBytes']==0 else a['quotaGB']}"
+            exp = "unlimited" if a['expiresAt'].startswith("0001-") else a['expiresAt'][:16].replace("T", " ")
+            print(f"{a['name']:<16} {a['status']:<15} {ip:<10} {qt:<18} {exp:<20} {a['uuid']}")
+    elif action == "user-add":
+        if len(args) < 4:
+            print("Pakai: dns-vlessctl user-add <nama> <hari> <limit_ip> <kuota_gb>", file=sys.stderr)
+            sys.exit(2)
+        res = req("POST", "/api/accounts", {
+            "name": args[0],
+            "days": int(args[1]),
+            "maxIP": int(args[2]),
+            "quotaGB": float(args[3]),
+        })
+        print(json.dumps(res, indent=2))
+    elif action == "user-info":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-info <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("GET", "/api/accounts/" + urllib.parse.quote(args[0])), indent=2))
+    elif action == "user-renew":
+        if len(args) < 2:
+            print("Pakai: dns-vlessctl user-renew <nama|uuid> <hari>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/renew", {"days": int(args[1])}), indent=2))
+    elif action == "user-limit":
+        if len(args) < 3:
+            print("Pakai: dns-vlessctl user-limit <nama|uuid> <limit_ip> <kuota_gb>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/limit", {"maxIP": int(args[1]), "quotaGB": float(args[2])}), indent=2))
+    elif action == "user-add-gb":
+        if len(args) < 2:
+            print("Pakai: dns-vlessctl user-add-gb <nama|uuid> <tambah_gb>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/add-quota", {"addGB": float(args[1])}), indent=2))
+    elif action == "user-reset":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-reset <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/reset"), indent=2))
+    elif action == "user-enable":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-enable <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/toggle", {"enabled": True}), indent=2))
+    elif action == "user-disable":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-disable <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/toggle", {"enabled": False}), indent=2))
+    elif action == "user-kick":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-kick <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("POST", "/api/accounts/" + urllib.parse.quote(args[0]) + "/kick"), indent=2))
+    elif action == "user-del":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl user-del <nama|uuid>", file=sys.stderr); sys.exit(2)
+        print(json.dumps(req("DELETE", "/api/accounts/" + urllib.parse.quote(args[0])), indent=2))
+except ValueError as e:
+    print(f"Parameter angka tidak valid: {e}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+case "${1:-status}" in
+ status) systemctl --no-pager --full status "$SERVICE" ;;
+ log) journalctl -u "$SERVICE" -n 60 --no-pager ;;
+ restart) "$BIN" -config "$CONFIG" -check; systemctl restart "$SERVICE"; sleep 1; systemctl is-active "$SERVICE" ;;
+ update)
+  TMP_UPD=$(mktemp /var/tmp/slowdns-upd.XXXXXX.sh)
+  trap 'rm -f "${TMP_UPD:-}"' EXIT
+  curl --proto '=https' --tlsv1.2 -fL "https://raw.githubusercontent.com/$REPO/$BRANCH/server/install.sh?t=$(date +%s)" -o "$TMP_UPD"
+  bash "$TMP_UPD" --update
+  ;;
+ profile)
+  if [[ -n "${3:-}" ]]; then
+   "$BIN" -config "$CONFIG" -profile -qtype "${2:-SPF}" -user "$3"
+  else
+   "$BIN" -config "$CONFIG" -profile -qtype "${2:-SPF}"
+  fi
+  ;;
+ tune)
+  MODE=${2:-};case "$MODE" in balanced|fast) ;; *) echo 'Pakai: dns-vlessctl tune balanced|fast';exit 2;;esac
+  umask 077
+  TMP=$(mktemp /etc/dns-vless-server/config.XXXXXX)
+  trap 'rm -f "${TMP:-}"' EXIT
+  python3 - "$CONFIG" "$TMP" "$MODE" <<'PY'
+import json,sys
+src,dst,mode=sys.argv[1:]
+with open(src) as f:c=json.load(f)
+c['window']=1024 if mode=='fast' else 512
+with open(dst,'w') as f:json.dump(c,f,indent=2);f.write('\n')
+PY
+  "$BIN" -config "$TMP" -check
+  BACKUP="${CONFIG}.backup.$(date +%Y%m%d%H%M%S)"
+  install -o root -g root -m 600 "$CONFIG" "$BACKUP"
+  chown root:dns-vless "$TMP";chmod 640 "$TMP";mv -f "$TMP" "$CONFIG"
+  if ! systemctl restart "$SERVICE"; then cp "$BACKUP" "$CONFIG";chown root:dns-vless "$CONFIG";chmod 640 "$CONFIG";systemctl restart "$SERVICE" || true;echo 'Restart gagal; konfigurasi lama dipulihkan.' >&2;exit 1;fi
+  sleep 1
+  if ! systemctl is-active --quiet "$SERVICE";then cp "$BACKUP" "$CONFIG";chown root:dns-vless "$CONFIG";chmod 640 "$CONFIG";systemctl restart "$SERVICE" || true;echo 'Service gagal; konfigurasi lama dipulihkan.' >&2;exit 1;fi
+  echo "Tuning $MODE aktif."
+  ;;
+ stats|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+  api_call "$@"
+  ;;
+ bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
+ bot-restart) systemctl restart "$BOT_SERVICE"; sleep 1; systemctl is-active "$BOT_SERVICE" ;;
+ bot-log) journalctl -u "$BOT_SERVICE" -n 60 --no-pager ;;
+ *)
+  cat <<'EOF'
+Pakai: dns-vlessctl <perintah>
+  Server : status | log | restart | update | stats | profile [QTYPE] [nama|uuid] | tune balanced|fast
+  Akun   : user-list
+           user-add <nama> <hari> <limit_ip> <kuota_gb>
+           user-info <nama|uuid>
+           user-renew <nama|uuid> <hari>
+           user-limit <nama|uuid> <limit_ip> <kuota_gb>
+           user-add-gb <nama|uuid> <tambah_gb>
+           user-reset <nama|uuid>
+           user-enable <nama|uuid> | user-disable <nama|uuid>
+           user-kick <nama|uuid> | user-del <nama|uuid>
+  Bot    : bot-status | bot-restart | bot-log
+EOF
+  exit 2
+  ;;
+esac

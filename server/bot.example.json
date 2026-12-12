@@ -1,0 +1,11 @@
+{
+  "botToken": "ISI_TOKEN_BOTFATHER",
+  "adminIds": [
+    123456789
+  ],
+  "apiUrl": "http://127.0.0.1:8089",
+  "apiToken": "GANTI_DENGAN_TOKEN_ACAK_PANJANG",
+  "stateFile": "/etc/dns-vless-server/bot_state.json",
+  "defaultQtype": "SPF",
+  "defaultResolver": "1.1.1.1:53"
+}

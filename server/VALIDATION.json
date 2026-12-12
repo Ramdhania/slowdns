@@ -1,0 +1,13 @@
+{
+  "serverVersion": "0.1.0-test",
+  "scope": "Compiled Linux amd64 server + client core; real public egress from development environment, direct local DNS transport. Not VPS deployment, delegated public DNS, Android phone or speed benchmark.",
+  "verifiedHTTPS": true,
+  "udpSTUN": true,
+  "authoritativeNS": true,
+  "serverRSSKiB": 6784,
+  "gracefulShutdown": true,
+  "profileGenerationAllSix": true,
+  "systemdUnitSyntaxVerified": true,
+  "installerBashSyntaxVerified": true,
+  "ubuntuVPSInstallTested": false
+}

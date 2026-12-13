@@ -9,10 +9,13 @@ import (
 	"time"
 )
 
+const noiseMaxOutgoingQueue = 96
+
 type peer struct {
 	id            turbotunnel.ClientID
 	last          atomic.Int64
 	authenticated atomic.Bool
+	isNoise       atomic.Bool
 	budget        atomic.Int32
 	outgoing      chan []byte
 	send          sync.Mutex
@@ -101,6 +104,10 @@ func (h *packetHub) WriteTo(b []byte, addr net.Addr) (int, error) {
 	}
 	p := h.get(id, false)
 	if p == nil {
+		return len(b), nil
+	}
+	if p.isNoise.Load() && len(p.outgoing) >= noiseMaxOutgoingQueue {
+		h.drops.Add(1)
 		return len(b), nil
 	}
 	select {

@@ -302,6 +302,7 @@ func (s *Server) Snapshot() map[string]int64 {
 		"dnsAnswers":           s.stats.answers.Load(),
 		"rateLimited":          s.stats.limited.Load(),
 		"queueDrops":           s.hub.drops.Load(),
+		"jobsPending":          int64(len(s.jobs)),
 		"authenticatedStreams": s.stats.authOK.Load(),
 		"authFailed":           s.stats.authFail.Load(),
 		"limitRejected":        s.stats.limitReject.Load(),
@@ -595,26 +596,26 @@ func (s *Server) acceptKCP() {
 			if isNoise {
 				s.stats.noiseOK.Add(1)
 				p.authenticated.Store(true)
-				// Match EmbengDNS KCP responsiveness (nodelay=1, interval=10ms, resend=2, nc=1, wnd<=512)
-				// and choose MTU=440 on 1232B EDNS0 resolvers so TWO KCP packets (884B) pack into
-				// every single DNS answer instead of wasting ~48% capacity on a single 480B packet.
-				conn.SetNoDelay(1, 10, 2, 1)
+				p.isNoise.Store(true)
+				// Keep proven v2.9 fast-retransmit KCP (nodelay=1, interval=20ms, resend=2, nc=1)
+				// with bounded 128-packet window (matching official DNSTT) and 480B MTU on 1232B
+				// resolvers so bursty page loads (Google) never cause multi-second bufferbloat
+				// or oversized >1050B UDP drops on operator resolvers.
+				conn.SetNoDelay(1, 20, 2, 1)
 				conn.SetACKNoDelay(true)
 				noiseWin := s.cfg.Window
-				if noiseWin > 512 {
-					noiseWin = 512
+				if noiseWin > 128 {
+					noiseWin = 128
 				}
 				conn.SetWindowSize(noiseWin, noiseWin)
-				if pb >= 2000 {
-					_ = conn.SetMtu(900)
-				} else if pb >= 1100 {
-					_ = conn.SetMtu(440)
-				} else if pb > 0 {
+				if pb > 0 {
 					safeMTU := pb - 320
 					if safeMTU < 160 {
 						safeMTU = 160
 					}
-					_ = conn.SetMtu(safeMTU)
+					if safeMTU < s.cfg.MTU() {
+						_ = conn.SetMtu(safeMTU)
+					}
 				}
 			} else if pb > 0 {
 				safeMTU := pb - 320
@@ -628,7 +629,7 @@ func (s *Server) acceptKCP() {
 
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
-			cfg.KeepAliveInterval = 15 * time.Second
+			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 90 * time.Second
 			if isNoise {
 				// Use 2 KB smux frames on Noise tunnels so KeepAlive pings, DNS replies,

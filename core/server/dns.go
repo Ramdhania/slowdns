@@ -60,7 +60,7 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 	switch q {
 	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
 		if len(p) == 0 {
-			return []dns.RR{{Name: qname, Type: 28, Class: 1, TTL: 60, Data: make([]byte, 16)}}
+			return []dns.RR{{Name: qname, Type: 28, Class: 1, TTL: 0, Data: make([]byte, 16)}}
 		}
 		var out []dns.RR
 		seq := 0
@@ -68,14 +68,14 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 			var rec [16]byte
 			rec[0] = byte(seq)
 			copy(rec[1:], p[off:])
-			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 60, Data: rec[:]})
+			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 0, Data: rec[:]})
 			seq++
 		}
 		return out
 
 	case 1: // A: multi-record (1B seq + 3B data per 4-byte record)
 		if len(p) == 0 {
-			return []dns.RR{{Name: qname, Type: 1, Class: 1, TTL: 60, Data: make([]byte, 4)}}
+			return []dns.RR{{Name: qname, Type: 1, Class: 1, TTL: 0, Data: make([]byte, 4)}}
 		}
 		var out []dns.RR
 		seq := 0
@@ -83,20 +83,20 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 			var rec [4]byte
 			rec[0] = byte(seq)
 			copy(rec[1:], p[off:])
-			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 60, Data: rec[:]})
+			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 0, Data: rec[:]})
 			seq++
 		}
 		return out
 
 	case 5: // CNAME: base32 labels + zone
-		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 60, Data: encodeBase32DomainName(p, s.zone)}}
+		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, s.zone)}}
 
 	case 64, 65: // SVCB / HTTPS: priority(0) + target base32 labels + zone
 		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: data}}
 
 	default:
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRData(q, p)}}
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: encodeRData(q, p)}}
 	}
 }
 
@@ -283,13 +283,15 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					r.Answer = s.encodeAnswers(q.Name, effType, payload)
 					return finish()
 				}
-				timer := time.NewTimer(1500 * time.Microsecond)
-				select {
-				case packet = <-p.outgoing:
-				case <-timer.C:
-				case <-s.ctx.Done():
+				if len(s.jobs) < 4 {
+					timer := time.NewTimer(200 * time.Microsecond)
+					select {
+					case packet = <-p.outgoing:
+					case <-timer.C:
+					case <-s.ctx.Done():
+					}
+					timer.Stop()
 				}
-				timer.Stop()
 			}
 		}
 		if len(packet) == 0 {

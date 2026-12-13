@@ -131,7 +131,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v3.6 (Dual-Mode PubKey + 1FT2 + CUSTOM/CAA + Backup) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v3.7 (Dual-Mode PubKey + 1FT2 + CUSTOM/CAA + Backup) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 

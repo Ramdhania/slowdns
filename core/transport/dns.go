@@ -167,16 +167,20 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 				payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(encoded)))
 			}
 		}
-	case 257: // CAA: flags/tag, then unpadded base32 value (optional ".x" suffix).
+	case 257: // CAA: tag "x" carries raw binary payload (App MaxDNS CUSTOM); other tags fall back to base32.
 		if len(answer.Data) < 2 {
 			return nil
 		}
-		offset := 2 + int(answer.Data[1])
+		tagLen := int(answer.Data[1])
+		offset := 2 + tagLen
 		if offset > len(answer.Data) {
 			return nil
 		}
+		tag := answer.Data[2:offset]
 		val := answer.Data[offset:]
-		if bytes.Equal(val, []byte("x")) {
+		if bytes.Equal(tag, []byte("x")) {
+			payload = val
+		} else if bytes.Equal(val, []byte("x")) {
 			payload = nil
 		} else {
 			val = bytes.TrimSuffix(val, []byte(".x"))

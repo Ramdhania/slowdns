@@ -35,25 +35,13 @@ func encodeRData(q uint16, p []byte) []byte {
 		return append([]byte{1, 0, 3, 253}, p...)
 	case 256: // URI (MaxDNS / EmbengDNS format): priority(10), weight(1), "https://x/" + base32
 		return append([]byte{0, 10, 0, 1}, []byte("https://x/"+strings.ToLower(b32.EncodeToString(p)))...)
-	case 257: // CAA (MaxDNS / EmbengDNS / CUSTOM mode format): flags(0), taglen(5), "issue", 63-char dot-separated base32 + ".x"
-		enc := strings.ToLower(b32.EncodeToString(p))
-		if enc == "" {
-			return []byte{0, 5, 'i', 's', 's', 'u', 'e', 'x'}
-		}
-		var sb strings.Builder
-		sb.Grow(len(enc) + len(enc)/63 + 2)
-		for i := 0; i < len(enc); i += 63 {
-			if i > 0 {
-				sb.WriteByte('.')
-			}
-			end := i + 63
-			if end > len(enc) {
-				end = len(enc)
-			}
-			sb.WriteString(enc[i:end])
-		}
-		sb.WriteString(".x")
-		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(sb.String())...)
+	case 257: // CAA (App MaxDNS CUSTOM/caa format): flags(0), taglen(1), tag("x"), raw binary payload
+		data := make([]byte, 3+len(p))
+		data[0] = 0x00
+		data[1] = 0x01
+		data[2] = 'x'
+		copy(data[3:], p)
+		return data
 	}
 	return nil
 }

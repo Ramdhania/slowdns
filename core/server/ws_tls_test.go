@@ -287,22 +287,17 @@ func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
 	payload := []byte{0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
 	b32Str := strings.ToLower(b32.EncodeToString(payload))
 
+	// Empty CAA must produce exact 3-byte header: flags=0, taglen=1, tag="x"
+	emptyCAA := encodeRData(257, nil)
+	wantEmptyCAA := []byte{0x00, 0x01, 'x'}
+	if !bytes.Equal(emptyCAA, wantEmptyCAA) {
+		t.Fatalf("empty CAA RDATA mismatch: got %x want %x", emptyCAA, wantEmptyCAA)
+	}
+	// Non-empty CAA must carry raw binary payload directly after 00 01 'x'
 	caa := encodeRData(257, payload)
-	wantCAA := append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(b32Str+".x")...)
+	wantCAA := append([]byte{0x00, 0x01, 'x'}, payload...)
 	if !bytes.Equal(caa, wantCAA) {
-		t.Fatalf("CAA RDATA mismatch: got %q want %q", caa, wantCAA)
-	}
-	// Long payload (>39 bytes -> >63 base32 chars) must be split into <=63-char labels separated by '.'
-	longPayload := bytes.Repeat([]byte{0xab}, 80)
-	longCAA := encodeRData(257, longPayload)
-	caaVal := string(longCAA[7:])
-	if !strings.HasSuffix(caaVal, ".x") {
-		t.Fatalf("long CAA missing .x suffix: %q", caaVal)
-	}
-	for _, lbl := range strings.Split(caaVal, ".") {
-		if len(lbl) == 0 || len(lbl) > 63 {
-			t.Fatalf("invalid CAA label length %d in %q", len(lbl), caaVal)
-		}
+		t.Fatalf("CAA RDATA mismatch: got %x want %x", caa, wantCAA)
 	}
 
 	uri := encodeRData(256, payload)

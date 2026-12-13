@@ -359,7 +359,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			mode = b.cfg.DefaultQType
 		}
 	}
-	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80"
+	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80"
 	if isMaxMode && pubKey == "" {
 		mode = b.cfg.DefaultQType
 		isMaxMode = false
@@ -396,7 +396,15 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	}
 
 	var linkTitle, uri string
-	if mode == "MAX1FT2_80" {
+	if mode == "MAXCAA_80" {
+		noTLS := false
+		linkTitle = "Link App MaxDNS CAA / Port 80 No-TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "caa", 80, &noTLS)
+	} else if mode == "MAXCAA" {
+		yesTLS := true
+		linkTitle = "Link App MaxDNS CAA / Port 443 TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "caa", 443, &yesTLS)
+	} else if mode == "MAX1FT2_80" {
 		noTLS := false
 		linkTitle = "Link App MaxDNS 1FT2 / Port 80 No-TLS (tap untuk salin):"
 		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "1ft2", 80, &noTLS)
@@ -465,6 +473,8 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			spf443 := "🔒 SPF :443"
 			ft80 := "⚡ 1FT2 :80"
 			ft443 := "🔒 1FT2 :443"
+			caa80 := "⚙️ CAA :80"
+			caa443 := "🔒 CAA :443"
 			switch mode {
 			case "MAX80":
 				spf80 = "✅ SPF :80"
@@ -474,6 +484,10 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				ft80 = "✅ 1FT2 :80"
 			case "MAX1FT2":
 				ft443 = "✅ 1FT2 :443"
+			case "MAXCAA_80":
+				caa80 = "✅ CAA :80"
+			case "MAXCAA":
+				caa443 = "✅ CAA :443"
 			}
 			rows = append(rows,
 				[]tgButton{
@@ -483,6 +497,10 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				[]tgButton{
 					{Text: ft80, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2_80"},
 					{Text: ft443, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2"},
+				},
+				[]tgButton{
+					{Text: caa80, CallbackData: "u:acc:" + a.UUID + ":MAXCAA_80"},
+					{Text: caa443, CallbackData: "u:acc:" + a.UUID + ":MAXCAA"},
 				},
 			)
 		}

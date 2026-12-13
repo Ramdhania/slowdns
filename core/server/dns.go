@@ -33,10 +33,10 @@ func encodeRData(q uint16, p []byte) []byte {
 		return dns.EncodeRDataTXT(p)
 	case 48:
 		return append([]byte{1, 0, 3, 253}, p...)
-	case 256:
-		return append([]byte{0, 10, 0, 1}, dns.EncodeRDataTXT([]byte(strings.ToLower(b32.EncodeToString(p))))...)
-	case 257:
-		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(strings.ToLower(b32.EncodeToString(p)))...)
+	case 256: // URI (MaxDNS / EmbengDNS format): priority(10), weight(1), "https://x/" + base32
+		return append([]byte{0, 10, 0, 1}, []byte("https://x/"+strings.ToLower(b32.EncodeToString(p)))...)
+	case 257: // CAA (MaxDNS / EmbengDNS / CUSTOM mode format): flags(0), taglen(5), "issue", base32 + ".x"
+		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(strings.ToLower(b32.EncodeToString(p))+".x")...)
 	}
 	return nil
 }

@@ -282,3 +282,20 @@ func TestHTTPS1FT2Encoding(t *testing.T) {
 		t.Fatalf("1FT2 payload RDATA mismatch: got %x want %x", rrs[0].Data, want)
 	}
 }
+
+func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
+	payload := []byte{0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
+	b32Str := strings.ToLower(b32.EncodeToString(payload))
+
+	caa := encodeRData(257, payload)
+	wantCAA := append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(b32Str+".x")...)
+	if !bytes.Equal(caa, wantCAA) {
+		t.Fatalf("CAA RDATA mismatch: got %q want %q", caa, wantCAA)
+	}
+
+	uri := encodeRData(256, payload)
+	wantURI := append([]byte{0, 10, 0, 1}, []byte("https://x/"+b32Str)...)
+	if !bytes.Equal(uri, wantURI) {
+		t.Fatalf("URI RDATA mismatch: got %q want %q", uri, wantURI)
+	}
+}

@@ -153,16 +153,21 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 			return nil
 		}
 		payload = answer.Data[4:]
-	case 256: // Observed URI: priority/weight + character-strings of base32.
+	case 256: // URI: priority/weight + either "https://x/"+base32 or TXT-framed base32.
 		if len(answer.Data) < 4 {
 			return nil
 		}
-		var encoded []byte
-		encoded, err = dns.DecodeRDataTXT(answer.Data[4:])
-		if err == nil {
-			payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(encoded)))
+		rawURI := answer.Data[4:]
+		if bytes.HasPrefix(rawURI, []byte("https://x/")) {
+			payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(rawURI[len("https://x/"):])))
+		} else {
+			var encoded []byte
+			encoded, err = dns.DecodeRDataTXT(rawURI)
+			if err == nil {
+				payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(encoded)))
+			}
 		}
-	case 257: // Observed CAA: flags/tag, then unpadded base32 value.
+	case 257: // CAA: flags/tag, then unpadded base32 value (optional ".x" suffix).
 		if len(answer.Data) < 2 {
 			return nil
 		}
@@ -170,7 +175,8 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 		if offset > len(answer.Data) {
 			return nil
 		}
-		payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(answer.Data[offset:])))
+		val := bytes.TrimSuffix(answer.Data[offset:], []byte(".x"))
+		payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(val)))
 
 	default:
 		return nil

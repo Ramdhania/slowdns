@@ -363,6 +363,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 			"• ⬇️ Download (RX) : <b>%.3f GB</b>\n"+
 			"• 📡 DNS Queries : <b>%d</b> (Answers: %d)\n"+
 			"• 🔐 Noise Sesi : OK <b>%d</b> | Fail <b>%d</b>\n"+
+			"• 🌐 TLS / WS : TLS <b>%d</b> (Fail %d) | WS <b>%d</b>\n"+
 			"• ✅ Auth OK : <b>%d</b> | ❌ Fail : <b>%d</b>\n"+
 			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>",
 		html.EscapeString(resp.Domain),
@@ -374,6 +375,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 		txGB, rxGB,
 		resp.Stats["dnsQueries"], resp.Stats["dnsAnswers"],
 		resp.Stats["noiseSessionsOK"], resp.Stats["noiseSessionsFailed"],
+		resp.Stats["tlsStreams"], resp.Stats["tlsFailed"], resp.Stats["wsStreams"],
 		resp.Stats["authenticatedStreams"], resp.Stats["authFailed"],
 		resp.Stats["limitRejected"], resp.Stats["quotaExceeded"],
 	)

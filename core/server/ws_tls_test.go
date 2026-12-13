@@ -1,0 +1,213 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"dnsvlesslite/dns"
+	"dnsvlesslite/transport"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
+)
+
+func dialTestWSClient(t *testing.T, conn net.Conn, host, path string) (*bufio.Reader, error) {
+	t.Helper()
+	var keyBytes [16]byte
+	_, _ = rand.Read(keyBytes[:])
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes[:])
+
+	req := "GET " + path + " HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	return br, nil
+}
+
+func writeMaskedClientWSFrame(w io.Writer, payload []byte) error {
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	n := len(payload)
+	var hdr [10]byte
+	hdr[0] = 0x82 // FIN + Binary
+	hLen := 2
+	if n < 126 {
+		hdr[1] = 0x80 | byte(n)
+	} else {
+		hdr[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hLen = 4
+	}
+	out := make([]byte, hLen+4+n)
+	copy(out[:hLen], hdr[:hLen])
+	copy(out[hLen:hLen+4], mask[:])
+	for i := range payload {
+		out[hLen+4+i] = payload[i] ^ mask[i&3]
+	}
+	_, err := w.Write(out)
+	return err
+}
+
+func readServerWSFrame(br *bufio.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(hdr[1] & 0x7f)
+	if n == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return nil, err
+		}
+		n = int(binary.BigEndian.Uint16(ext[:]))
+	}
+	buf := make([]byte, n)
+	_, err := io.ReadFull(br, buf)
+	return buf, err
+}
+
+func TestNoiseMaxDNSTLSWebSocketAndPlainWebSocketVLESS(t *testing.T) {
+	dir := t.TempDir()
+	cfg := fixtureConfig()
+	cfg.PrivKeyFile = filepath.Join(dir, "server.key")
+	cfg.PubKeyFile = filepath.Join(dir, "server.pub")
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	echoMsg := []byte("maxdns-tls-ws-vless-works!")
+	s.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			buf := make([]byte, len(echoMsg))
+			if _, err := io.ReadFull(b, buf); err == nil {
+				_, _ = b.Write(buf)
+			}
+		}()
+		return a, nil
+	}
+	runFixture(t, s)
+
+	pubBytes, _ := hex.DecodeString(s.PublicKeyHex())
+	uuidBytes, _ := hex.DecodeString(strings.ReplaceAll(cfg.UUID, "-", ""))
+	zone, _ := dns.ParseName(cfg.Domain)
+	remote, _ := net.ResolveUDPAddr("udp4", s.Addr())
+
+	for _, useTLS := range []bool{true, false} {
+		modeName := "plain-ws"
+		if useTLS {
+			modeName = "tls-ws"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			udpSock, err := net.ListenUDP("udp4", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udpSock.Close()
+			pkt := transport.NewDNSPacketConn(udpSock, remote, zone, 99)
+			defer pkt.Close()
+			kcpConn, err := kcp.NewConn2(remote, nil, 0, 0, pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer kcpConn.Close()
+			kcpConn.SetStreamMode(true)
+			kcpConn.SetNoDelay(1, 10, 2, 1)
+			kcpConn.SetWindowSize(256, 256)
+			kcpConn.SetACKNoDelay(true)
+			kcpConn.SetMtu(480)
+
+			noiseC, err := NewNoiseClientConn(kcpConn, pubBytes)
+			if err != nil {
+				t.Fatal("noise handshake:", err)
+			}
+			scfg := smux.DefaultConfig()
+			scfg.Version = 1
+			sess, err := smux.Client(noiseC, scfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			stream, err := sess.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			stream.SetDeadline(time.Now().Add(15 * time.Second))
+
+			var tunnelConn net.Conn = stream
+			if useTLS {
+				tc := tls.Client(stream, &tls.Config{
+					ServerName:         cfg.Nameserver,
+					InsecureSkipVerify: true,
+					NextProtos:         []string{"http/1.1"},
+				})
+				if err := tc.Handshake(); err != nil {
+					t.Fatal("tls handshake:", err)
+				}
+				tunnelConn = tc
+			}
+
+			br, err := dialTestWSClient(t, tunnelConn, cfg.Nameserver, "/vless")
+			if err != nil {
+				t.Fatal("ws upgrade:", err)
+			}
+
+			host := "example.invalid"
+			req := make([]byte, 0, 1+16+1+4+1+len(host)+len(echoMsg))
+			req = append(req, 0)
+			req = append(req, uuidBytes...)
+			req = append(req, 0, 1, 0x01, 0xbb, 2, byte(len(host)))
+			req = append(req, host...)
+			req = append(req, echoMsg...)
+			if err := writeMaskedClientWSFrame(tunnelConn, req); err != nil {
+				t.Fatal("write vless ws:", err)
+			}
+
+			var acc []byte
+			want := append([]byte{0, 0}, echoMsg...)
+			for len(acc) < len(want) {
+				frame, err := readServerWSFrame(br)
+				if err != nil {
+					t.Fatalf("read ws resp failed after %d bytes: %v", len(acc), err)
+				}
+				acc = append(acc, frame...)
+			}
+			if !bytes.Equal(acc[:len(want)], want) {
+				t.Fatalf("payload mismatch: got %q want %q", acc, want)
+			}
+		})
+	}
+
+	snap := s.Snapshot()
+	if snap["tlsStreams"] < 1 || snap["wsStreams"] < 2 || snap["authenticatedStreams"] < 2 {
+		t.Fatalf("unexpected stats: %+v", snap)
+	}
+}

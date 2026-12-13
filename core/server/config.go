@@ -19,6 +19,8 @@ type Config struct {
 	AccountsFile string `json:"accountsFile,omitempty"`
 	PrivKeyFile  string `json:"privKeyFile,omitempty"`
 	PubKeyFile   string `json:"pubKeyFile,omitempty"`
+	TLSCertFile  string `json:"tlsCertFile,omitempty"`
+	TLSKeyFile   string `json:"tlsKeyFile,omitempty"`
 	APIListen    string `json:"apiListen,omitempty"`
 	APIToken     string `json:"apiToken,omitempty"`
 	MaxUDP       int    `json:"maxUDP"`
@@ -60,6 +62,8 @@ func (c *Config) Defaults() {
 	c.AccountsFile = strings.TrimSpace(c.AccountsFile)
 	c.PrivKeyFile = strings.TrimSpace(c.PrivKeyFile)
 	c.PubKeyFile = strings.TrimSpace(c.PubKeyFile)
+	c.TLSCertFile = strings.TrimSpace(c.TLSCertFile)
+	c.TLSKeyFile = strings.TrimSpace(c.TLSKeyFile)
 	c.APIListen = strings.TrimSpace(c.APIListen)
 }
 
@@ -131,6 +135,9 @@ func (c Config) Validate() error {
 		if !apiIP.IsLoopback() && strings.TrimSpace(c.APIToken) == "" {
 			return errors.New("apiToken is required when apiListen is not loopback")
 		}
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return errors.New("tlsCertFile and tlsKeyFile must both be set together")
 	}
 	if c.MaxUDP < 1232 || c.MaxUDP > 4096 {
 		return errors.New("maxUDP must be 1232..4096")

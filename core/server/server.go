@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"dnsvlesslite/dns"
 	"dnsvlesslite/turbotunnel"
 	"encoding/binary"
@@ -18,7 +19,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
 }
 
 type dnsJob struct {
@@ -33,6 +34,7 @@ type Server struct {
 	accounts                            *AccountManager
 	noisePriv, noisePub                 []byte
 	pubKeyHex                           string
+	tlsCfg                              *tls.Config
 	apiListener                         net.Listener
 	apiServer                           *http.Server
 	udp                                 *net.UDPConn
@@ -74,6 +76,10 @@ func New(c Config) (*Server, error) {
 			return nil, e
 		}
 		pubKeyHex = hex.EncodeToString(noisePub)
+	}
+	tlsCfg, e := initTLSConfig(c)
+	if e != nil {
+		return nil, e
 	}
 	addr, e := net.ResolveUDPAddr("udp4", c.Listen)
 	if e != nil {
@@ -149,6 +155,7 @@ func New(c Config) (*Server, error) {
 		noisePriv:    noisePriv,
 		noisePub:     noisePub,
 		pubKeyHex:    pubKeyHex,
+		tlsCfg:       tlsCfg,
 		apiListener:  apiLn,
 		udp:          udp,
 		udpAlt:       udpAlt,
@@ -206,6 +213,10 @@ func (s *Server) Snapshot() map[string]int64 {
 		"quotaExceeded":        s.stats.quotaExceeded.Load(),
 		"noiseSessionsOK":      s.stats.noiseOK.Load(),
 		"noiseSessionsFailed":  s.stats.noiseFail.Load(),
+		"tlsStreams":           s.stats.tlsOK.Load(),
+		"tlsFailed":            s.stats.tlsFail.Load(),
+		"wsStreams":            s.stats.wsOK.Load(),
+		"wsFailed":             s.stats.wsFail.Load(),
 		"tcpStreams":           s.stats.tcp.Load(),
 		"udpStreams":           s.stats.udp.Load(),
 		"udpTX":                s.stats.udpTX.Load(),
@@ -515,7 +526,11 @@ func (s *Server) acceptKCP() {
 			}()
 
 			go func() {
-				timer := time.NewTimer(20 * time.Second)
+				authTimeout := 20 * time.Second
+				if isNoise {
+					authTimeout = 35 * time.Second
+				}
+				timer := time.NewTimer(authTimeout)
 				defer timer.Stop()
 				select {
 				case <-authenticated:

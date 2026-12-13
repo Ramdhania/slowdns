@@ -67,21 +67,22 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
 	defer stream.Close()
-	stream.SetDeadline(time.Now().Add(15 * time.Second))
-	var first [1]byte
-	if _, e := io.ReadFull(stream, first[:]); e != nil {
+	_ = stream.SetDeadline(time.Now().Add(25 * time.Second))
+
+	rw, firstByte, err := s.unwrapStreamTransport(stream)
+	if err != nil {
 		return
 	}
-	if first[0] == 1 {
-		stream.Write([]byte{1})
+	if firstByte == 1 {
+		_, _ = rw.Write([]byte{1})
 		return
 	}
-	if first[0] != 0 {
+	if firstByte != 0 {
 		s.stats.authFail.Add(1)
 		return
 	}
 	header := make([]byte, 17)
-	if _, e := io.ReadFull(stream, header); e != nil {
+	if _, e := io.ReadFull(rw, header); e != nil {
 		return
 	}
 
@@ -101,12 +102,12 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	}
 
 	if header[16] > 0 {
-		if _, e := io.CopyN(io.Discard, stream, int64(header[16])); e != nil {
+		if _, e := io.CopyN(io.Discard, rw, int64(header[16])); e != nil {
 			return
 		}
 	}
 	var request [4]byte
-	if _, e := io.ReadFull(stream, request[:]); e != nil {
+	if _, e := io.ReadFull(rw, request[:]); e != nil {
 		return
 	}
 	command := request[0]
@@ -119,10 +120,11 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	case 1:
 		size = 4
 	case 2:
-		if _, e := io.ReadFull(stream, first[:]); e != nil {
+		var lenByte [1]byte
+		if _, e := io.ReadFull(rw, lenByte[:]); e != nil {
 			return
 		}
-		size = int(first[0])
+		size = int(lenByte[0])
 		if size == 0 {
 			return
 		}
@@ -132,7 +134,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 		return
 	}
 	raw := make([]byte, size)
-	if _, e := io.ReadFull(stream, raw); e != nil {
+	if _, e := io.ReadFull(rw, raw); e != nil {
 		return
 	}
 	host := string(raw)
@@ -170,20 +172,20 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 		delete(s.connections, remote)
 		s.connectionsMu.Unlock()
 	}()
-	if _, e = stream.Write([]byte{0, 0}); e != nil {
+	if _, e = rw.Write([]byte{0, 0}); e != nil {
 		return
 	}
 	if command == 2 {
 		s.stats.udp.Add(1)
-		s.proxyUDP(stream, remote, acc)
+		s.proxyUDP(rw, remote, acc)
 		return
 	}
 	s.stats.tcp.Add(1)
-	stream.SetDeadline(time.Now().Add(5 * time.Minute))
-	remote.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = rw.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = remote.SetDeadline(time.Now().Add(5 * time.Minute))
 	done := make(chan struct{})
 	go func() {
-		_, err := s.copyWithQuota(remote, stream, acc, &s.stats.tx)
+		_, err := s.copyWithQuota(remote, rw, acc, &s.stats.tx)
 		if errors.Is(err, ErrQuotaExceeded) || sess.IsClosed() {
 			remote.Close()
 		} else if c, ok := remote.(interface{ CloseWrite() error }); ok {
@@ -191,9 +193,9 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 		}
 		close(done)
 	}()
-	_, _ = s.copyWithQuota(stream, remote, acc, &s.stats.rx)
+	_, _ = s.copyWithQuota(rw, remote, acc, &s.stats.rx)
 	remote.Close()
-	stream.Close()
+	rw.Close()
 	<-done
 }
 
@@ -229,9 +231,9 @@ func (s *Server) copyWithQuota(dst io.Writer, src io.Reader, acc *liveAccount, g
 	}
 }
 
-func (s *Server) proxyUDP(stream *smux.Stream, remote net.Conn, acc *liveAccount) {
-	stream.SetDeadline(time.Now().Add(60 * time.Second))
-	remote.SetDeadline(time.Now().Add(60 * time.Second))
+func (s *Server) proxyUDP(stream net.Conn, remote net.Conn, acc *liveAccount) {
+	_ = stream.SetDeadline(time.Now().Add(60 * time.Second))
+	_ = remote.SetDeadline(time.Now().Add(60 * time.Second))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -255,13 +257,13 @@ func (s *Server) proxyUDP(stream *smux.Stream, remote net.Conn, acc *liveAccount
 				s.accounts.KickAccount(acc.uuid)
 				return
 			}
-			remote.SetDeadline(time.Now().Add(60 * time.Second))
+			_ = remote.SetDeadline(time.Now().Add(60 * time.Second))
 			if _, e := remote.Write(b); e != nil {
 				return
 			}
 			s.stats.udpTX.Add(1)
 			s.stats.tx.Add(int64(n))
-			stream.SetReadDeadline(time.Now().Add(60 * time.Second))
+			_ = stream.SetReadDeadline(time.Now().Add(60 * time.Second))
 		}
 	}()
 	b := make([]byte, 60001)
@@ -284,8 +286,8 @@ func (s *Server) proxyUDP(stream *smux.Stream, remote net.Conn, acc *liveAccount
 		}
 		s.stats.udpRX.Add(1)
 		s.stats.rx.Add(int64(n))
-		stream.SetDeadline(time.Now().Add(60 * time.Second))
-		remote.SetReadDeadline(time.Now().Add(60 * time.Second))
+		_ = stream.SetDeadline(time.Now().Add(60 * time.Second))
+		_ = remote.SetReadDeadline(time.Now().Add(60 * time.Second))
 	}
 	remote.Close()
 	stream.Close()

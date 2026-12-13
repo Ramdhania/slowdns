@@ -27,15 +27,27 @@ func fallbackType() uint16 { return 16 }
 
 func encodeRData(q uint16, p []byte) []byte {
 	switch q {
-	case 10:
+	case 10: // NULL: raw binary payload
 		return p
-	case 16, 99:
+	case 16, 99: // TXT / SPF: length-prefixed raw binary chunks (0x00 when empty)
 		return dns.EncodeRDataTXT(p)
-	case 48:
-		return append([]byte{1, 0, 3, 253}, p...)
-	case 256: // URI (MaxDNS / EmbengDNS format): priority(10), weight(1), "https://x/" + base32
-		return append([]byte{0, 10, 0, 1}, []byte("https://x/"+strings.ToLower(b32.EncodeToString(p)))...)
-	case 257: // CAA (App MaxDNS CUSTOM/caa format): flags(0), taglen(1), tag("x"), raw binary payload
+	case 48: // DNSKEY (App MaxDNS MAX/dnskey): flags=257(0x0101), proto=3, algo=8(RSASHA256) + raw binary payload
+		data := make([]byte, 4+len(p))
+		data[0] = 0x01
+		data[1] = 0x01
+		data[2] = 0x03
+		data[3] = 0x08
+		copy(data[4:], p)
+		return data
+	case 256: // URI (App MaxDNS): priority=10(0x000a), weight=1(0x0001) + raw binary payload
+		data := make([]byte, 4+len(p))
+		data[0] = 0x00
+		data[1] = 0x0a
+		data[2] = 0x00
+		data[3] = 0x01
+		copy(data[4:], p)
+		return data
+	case 257: // CAA (App MaxDNS MAX/CUSTOM/caa): flags=0, taglen=1, tag="x" + raw binary payload
 		data := make([]byte, 3+len(p))
 		data[0] = 0x00
 		data[1] = 0x01
@@ -98,9 +110,9 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 
 	case 64: // SVCB: priority(0) + target base32 labels + zone
 		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
-		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 0, Data: data}}
+		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 60, Data: data}}
 
-	case 65: // HTTPS (1FT2 mode): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
+	case 65: // HTTPS (1FT2 mode, zivpn/esqueen format): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
 		data := make([]byte, 7+len(p))
 		data[0] = 0x00
 		data[1] = 0x01
@@ -111,11 +123,8 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 		copy(data[7:], p)
 		return []dns.RR{{Name: qname, Type: 65, Class: 1, TTL: 60, Data: data}}
 
-	case 257: // CAA with TTL=60 for resolver/MaxDNS CUSTOM compatibility
-		return []dns.RR{{Name: qname, Type: 257, Class: 1, TTL: 60, Data: encodeRData(257, p)}}
-
 	default:
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: encodeRData(q, p)}}
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRData(q, p)}}
 	}
 }
 

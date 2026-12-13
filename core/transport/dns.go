@@ -153,7 +153,7 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 			return nil
 		}
 		payload = answer.Data[4:]
-	case 256: // URI: priority/weight + either "https://x/"+base32 or TXT-framed base32.
+	case 256: // URI: priority/weight + raw binary (App MaxDNS) or legacy "https://x/"+base32.
 		if len(answer.Data) < 4 {
 			return nil
 		}
@@ -161,11 +161,7 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 		if bytes.HasPrefix(rawURI, []byte("https://x/")) {
 			payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(rawURI[len("https://x/"):])))
 		} else {
-			var encoded []byte
-			encoded, err = dns.DecodeRDataTXT(rawURI)
-			if err == nil {
-				payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(encoded)))
-			}
+			payload = rawURI
 		}
 	case 257: // CAA: tag "x" carries raw binary payload (App MaxDNS CUSTOM); other tags fall back to base32.
 		if len(answer.Data) < 2 {

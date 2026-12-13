@@ -359,7 +359,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			mode = b.cfg.DefaultQType
 		}
 	}
-	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80"
+	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80" || mode == "MAXMULTI" || mode == "MAXMULTI_80"
 	if isMaxMode && pubKey == "" {
 		mode = b.cfg.DefaultQType
 		isMaxMode = false
@@ -396,7 +396,15 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	}
 
 	var linkTitle, uri string
-	if mode == "MAXCAA_80" {
+	if mode == "MAXMULTI_80" {
+		noTLS := false
+		linkTitle = "Link App MaxDNS MAX (3 Sesi) / Port 80 No-TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "max", 80, &noTLS)
+	} else if mode == "MAXMULTI" {
+		yesTLS := true
+		linkTitle = "Link App MaxDNS MAX (3 Sesi) / Port 443 TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "max", 443, &yesTLS)
+	} else if mode == "MAXCAA_80" {
 		noTLS := false
 		linkTitle = "Link App MaxDNS CAA / Port 80 No-TLS (tap untuk salin):"
 		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "caa", 80, &noTLS)
@@ -469,6 +477,8 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
 		})
 		if isMaxMode {
+			max80 := "🚀 MAX :80"
+			max443 := "🔒 MAX :443"
 			spf80 := "⚡ SPF :80"
 			spf443 := "🔒 SPF :443"
 			ft80 := "⚡ 1FT2 :80"
@@ -476,6 +486,10 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			caa80 := "⚙️ CAA :80"
 			caa443 := "🔒 CAA :443"
 			switch mode {
+			case "MAXMULTI_80":
+				max80 = "✅ MAX :80"
+			case "MAXMULTI":
+				max443 = "✅ MAX :443"
 			case "MAX80":
 				spf80 = "✅ SPF :80"
 			case "MAXDNS":
@@ -491,12 +505,16 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			}
 			rows = append(rows,
 				[]tgButton{
-					{Text: spf80, CallbackData: "u:acc:" + a.UUID + ":MAX80"},
-					{Text: spf443, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
+					{Text: max80, CallbackData: "u:acc:" + a.UUID + ":MAXMULTI_80"},
+					{Text: max443, CallbackData: "u:acc:" + a.UUID + ":MAXMULTI"},
 				},
 				[]tgButton{
 					{Text: ft80, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2_80"},
 					{Text: ft443, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2"},
+				},
+				[]tgButton{
+					{Text: spf80, CallbackData: "u:acc:" + a.UUID + ":MAX80"},
+					{Text: spf443, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
 				},
 				[]tgButton{
 					{Text: caa80, CallbackData: "u:acc:" + a.UUID + ":MAXCAA_80"},

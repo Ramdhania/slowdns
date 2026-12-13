@@ -285,8 +285,6 @@ func TestHTTPS1FT2Encoding(t *testing.T) {
 
 func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
 	payload := []byte{0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
-	b32Str := strings.ToLower(b32.EncodeToString(payload))
-
 	// Empty CAA must produce exact 3-byte header: flags=0, taglen=1, tag="x"
 	emptyCAA := encodeRData(257, nil)
 	wantEmptyCAA := []byte{0x00, 0x01, 'x'}
@@ -301,8 +299,13 @@ func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
 	}
 
 	uri := encodeRData(256, payload)
-	wantURI := append([]byte{0, 10, 0, 1}, []byte("https://x/"+b32Str)...)
+	wantURI := append([]byte{0x00, 0x0a, 0x00, 0x01}, payload...)
 	if !bytes.Equal(uri, wantURI) {
-		t.Fatalf("URI RDATA mismatch: got %q want %q", uri, wantURI)
+		t.Fatalf("URI RDATA mismatch: got %x want %x", uri, wantURI)
+	}
+	dnskey := encodeRData(48, payload)
+	wantDNSKEY := append([]byte{0x01, 0x01, 0x03, 0x08}, payload...)
+	if !bytes.Equal(dnskey, wantDNSKEY) {
+		t.Fatalf("DNSKEY RDATA mismatch: got %x want %x", dnskey, wantDNSKEY)
 	}
 }

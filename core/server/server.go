@@ -601,11 +601,11 @@ func (s *Server) acceptKCP() {
 				// with bounded 128-packet window (matching official DNSTT) and 480B MTU on 1232B
 				// resolvers so bursty page loads (Google) never cause multi-second bufferbloat
 				// or oversized >1050B UDP drops on operator resolvers.
-				conn.SetNoDelay(1, 20, 2, 1)
+				conn.SetNoDelay(1, 10, 2, 1)
 				conn.SetACKNoDelay(true)
 				noiseWin := s.cfg.Window
-				if noiseWin > 128 {
-					noiseWin = 128
+				if noiseWin > 4096 {
+					noiseWin = 4096
 				}
 				conn.SetWindowSize(noiseWin, noiseWin)
 				if pb > 0 {

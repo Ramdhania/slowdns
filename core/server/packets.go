@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const noiseMaxOutgoingQueue = 96
+const noiseMaxOutgoingQueue = 4096
 
 type peer struct {
 	id            turbotunnel.ClientID

@@ -367,6 +367,10 @@ func (b *Bot) buildProfileURI(a AccountView, domain, ns, qtype string) string {
 
 
 func (b *Bot) buildMaxDNSURI(a AccountView, domain, ns, pubKey string) string {
+	return b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 0, nil)
+}
+
+func (b *Bot) buildMaxDNSURIWithPort(a AccountView, domain, ns, pubKey string, overridePort int, overrideTLS *bool) string {
 	mode := strings.TrimSpace(b.cfg.MaxDNSMode)
 	if mode == "" {
 		mode = "SPF"
@@ -383,6 +387,9 @@ func (b *Bot) buildMaxDNSURI(a AccountView, domain, ns, pubKey string) string {
 	if port <= 0 {
 		port = 443
 	}
+	if overridePort > 0 {
+		port = overridePort
+	}
 	sni := strings.TrimSpace(b.cfg.MaxDNSSNI)
 	if sni == "" {
 		sni = addr
@@ -396,7 +403,13 @@ func (b *Bot) buildMaxDNSURI(a AccountView, domain, ns, pubKey string) string {
 		netType = "ws"
 	}
 	tlsVal := 1
-	if b.cfg.MaxDNSTLS != nil {
+	if overrideTLS != nil {
+		if *overrideTLS {
+			tlsVal = 1
+		} else {
+			tlsVal = 0
+		}
+	} else if b.cfg.MaxDNSTLS != nil {
 		if *b.cfg.MaxDNSTLS {
 			tlsVal = 1
 		} else {

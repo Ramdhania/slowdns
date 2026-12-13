@@ -9,8 +9,10 @@ StartLimitBurst=5
 Type=simple
 User=dns-vless
 Group=dns-vless
+ExecStartPre=+/usr/local/bin/dns-vless-notrack start /etc/dns-vless-server/config.json
 ExecStartPre=/usr/local/bin/dns-vless-server -config /etc/dns-vless-server/config.json -check
 ExecStart=/usr/local/bin/dns-vless-server -config /etc/dns-vless-server/config.json
+ExecStopPost=+/usr/local/bin/dns-vless-notrack stop /etc/dns-vless-server/config.json
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
@@ -28,8 +30,8 @@ ProtectControlGroups=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UMask=0027
-LimitNOFILE=8192
-TasksMax=512
+LimitNOFILE=65536
+TasksMax=2048
 MemoryMax=512M
 
 [Install]

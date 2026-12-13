@@ -90,11 +90,20 @@ type AccountManager struct {
 	byName   map[string]*liveAccount
 
 	// Lock ordering rule: NEVER acquire mu while holding sessMu.
-	sessMu    sync.Mutex
-	sessByAcc map[string]map[*smux.Session]turbotunnel.ClientID
-	accBySess map[*smux.Session]string
+	sessMu       sync.Mutex
+	sessByAcc    map[string]map[*smux.Session]turbotunnel.ClientID
+	accBySess    map[*smux.Session]string
+	staleChecker func(turbotunnel.ClientID) bool
 
 	dirty atomic.Bool
+}
+
+// SetStaleChecker registers a callback that reports whether a ClientID has stopped
+// sending DNS polls (stale/disconnected) so reconnects can reclaim its slot cleanly.
+func (m *AccountManager) SetStaleChecker(fn func(turbotunnel.ClientID) bool) {
+	m.sessMu.Lock()
+	m.staleChecker = fn
+	m.sessMu.Unlock()
 }
 
 func NewAccountManager(filePath, legacyUUID string) (*AccountManager, error) {
@@ -311,6 +320,20 @@ func (m *AccountManager) AuthenticateSession(rawUUID [16]byte, sess *smux.Sessio
 		if s.IsClosed() {
 			delete(sessions, s)
 			delete(m.accBySess, s)
+		}
+	}
+
+	if maxIP > 0 && len(sessions) >= maxIP && m.staleChecker != nil {
+		var staleToClose []*smux.Session
+		for s, cid := range sessions {
+			if m.staleChecker(cid) {
+				delete(sessions, s)
+				delete(m.accBySess, s)
+				staleToClose = append(staleToClose, s)
+			}
+		}
+		for _, s := range staleToClose {
+			go s.Close()
 		}
 	}
 

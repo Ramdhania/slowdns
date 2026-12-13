@@ -359,8 +359,10 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			mode = b.cfg.DefaultQType
 		}
 	}
-	if mode == "MAXDNS" && pubKey == "" {
+	isMaxMode := mode == "MAXDNS" || mode == "MAX80"
+	if isMaxMode && pubKey == "" {
 		mode = b.cfg.DefaultQType
+		isMaxMode = false
 	}
 
 	ipText := fmt.Sprintf("%d / Unlimited", a.ActiveSessions)
@@ -394,9 +396,14 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	}
 
 	var linkTitle, uri string
-	if mode == "MAXDNS" {
-		linkTitle = "Link App MaxDNS (tap untuk salin):"
-		uri = b.buildMaxDNSURI(a, domain, ns, pubKey)
+	if mode == "MAX80" {
+		noTLS := false
+		linkTitle = "Link App MaxDNS Port 80 / No-TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 80, &noTLS)
+	} else if mode == "MAXDNS" {
+		yesTLS := true
+		linkTitle = "Link App MaxDNS Port 443 / TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 443, &yesTLS)
 	} else {
 		linkTitle = fmt.Sprintf("Link App DeemXray&amp;DnsVlessL / %s (tap untuk salin):", html.EscapeString(mode))
 		uri = b.buildProfileURI(a, domain, ns, mode)
@@ -436,7 +443,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	if pubKey != "" {
 		maxLabel := "⚡ App MaxDNS"
 		dnsttLabel := "🔗 App DeemXray&DnsVlessL"
-		if mode == "MAXDNS" {
+		if isMaxMode {
 			maxLabel = "✅ App MaxDNS"
 		} else {
 			dnsttLabel = "✅ App DeemXray&DnsVlessL"
@@ -445,8 +452,21 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			{Text: maxLabel, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
 			{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
 		})
+		if isMaxMode {
+			p80Label := "⚡ Port 80 (No-TLS)"
+			p443Label := "🔒 Port 443 (TLS)"
+			if mode == "MAX80" {
+				p80Label = "✅ Port 80 (No-TLS)"
+			} else {
+				p443Label = "✅ Port 443 (TLS)"
+			}
+			rows = append(rows, []tgButton{
+				{Text: p80Label, CallbackData: "u:acc:" + a.UUID + ":MAX80"},
+				{Text: p443Label, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
+			})
+		}
 	}
-	if mode != "MAXDNS" {
+	if !isMaxMode {
 		rows = append(rows,
 			[]tgButton{
 				{Text: qtypeBtnLabel("SPF", mode), CallbackData: "u:acc:" + a.UUID + ":SPF"},

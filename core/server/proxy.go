@@ -37,11 +37,11 @@ func publicIPv4(ip net.IP) bool {
 	return true
 }
 
-func (s *Server) dialPublicDNS(ctx context.Context, network string) (net.Conn, error) {
+func (s *Server) dialPublicDNS(ctx context.Context, network, port string) (net.Conn, error) {
 	s.stats.dnsRedirected.Add(1)
 	var last error
-	for _, resolver := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
-		conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, resolver)
+	for _, host := range []string{"1.1.1.1", "8.8.8.8"} {
+		conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, net.JoinHostPort(host, port))
 		if err == nil {
 			return conn, nil
 		}
@@ -57,11 +57,11 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if !publicIPv4(ip) || (s.self != nil && s.self.Equal(ip)) {
-			// Android VPN apps (e.g. App MaxDNS) often send DNS queries to their virtual TUN
-			// DNS address (such as 10.8.0.1:53). Safely redirect port 53 to public resolvers
-			// without ever dialing any private/local IP on the VPS.
-			if port == "53" {
-				return s.dialPublicDNS(ctx, network)
+			// Android VPN apps (e.g. App MaxDNS) send DNS/DoT queries to their virtual TUN
+			// DNS address (such as 10.8.0.1:53 or 10.8.0.1:853). Safely redirect DNS/DoT
+			// ports to public resolvers without ever dialing any private/local IP on the VPS.
+			if port == "53" || port == "853" {
+				return s.dialPublicDNS(ctx, network, port)
 			}
 			return nil, errors.New("target policy: " + address)
 		}
@@ -188,7 +188,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 			return
 		}
 	case 3:
-		if port == 53 {
+		if port == 53 || port == 853 {
 			size = 16
 		} else {
 			s.stats.dropped.Add(1)

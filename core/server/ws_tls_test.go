@@ -228,18 +228,26 @@ func TestPrivateVPNTunnelDNSRedirectPolicy(t *testing.T) {
 		}
 	}
 
-	// Port 53 on a private VPN TUN IP (like 10.8.0.1:53) must trigger public DNS redirect
-	// instead of target policy rejection.
-	before := s.Snapshot()["dnsRedirected"]
-	c, err := s.dialPublic(ctx, "udp4", "10.8.0.1:53")
-	if err != nil {
-		if strings.Contains(err.Error(), "target policy") {
-			t.Fatalf("10.8.0.1:53 must redirect instead of target policy error: %v", err)
+	// Port 53 and 853 on a private VPN TUN IP (like 10.8.0.1:53 / 10.8.0.1:853) must trigger
+	// public DNS/DoT redirect instead of target policy rejection.
+	for _, tc := range []struct {
+		net  string
+		addr string
+	}{
+		{"udp4", "10.8.0.1:53"},
+		{"tcp4", "10.8.0.1:853"},
+	} {
+		before := s.Snapshot()["dnsRedirected"]
+		c, err := s.dialPublic(ctx, tc.net, tc.addr)
+		if err != nil {
+			if strings.Contains(err.Error(), "target policy") {
+				t.Fatalf("%s must redirect instead of target policy error: %v", tc.addr, err)
+			}
+		} else {
+			_ = c.Close()
 		}
-	} else {
-		_ = c.Close()
-	}
-	if s.Snapshot()["dnsRedirected"] != before+1 {
-		t.Fatalf("expected dnsRedirected to increment for 10.8.0.1:53")
+		if s.Snapshot()["dnsRedirected"] != before+1 {
+			t.Fatalf("expected dnsRedirected to increment for %s", tc.addr)
+		}
 	}
 }

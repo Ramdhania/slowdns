@@ -22,6 +22,7 @@ BOT_UNIT=/etc/systemd/system/dns-vless-bot.service
 BIN=/usr/local/bin/dns-vless-server
 BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
+NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
 
 fail() { echo "GAGAL: $*" >&2; exit 1; }
 
@@ -404,6 +405,7 @@ install -o root -g root -m 755 "$TMP/dns-vless-bot" "${BOT_BIN}.new"
 mv -f "${BOT_BIN}.new" "$BOT_BIN"
 
 install -o root -g root -m 755 "$TMP/src/server/dns-vlessctl" "$CTL_BIN"
+install -o root -g root -m 755 "$TMP/src/server/notrack.sh" "$NOTRACK_BIN"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 

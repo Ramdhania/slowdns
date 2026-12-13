@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.3.5-multi-pubkey-stable"
+const version = "0.4.0-multi-pubkey-v3"
 
 func main() { os.Exit(run()) }
 

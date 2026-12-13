@@ -14,15 +14,17 @@ var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 func supported(q uint16) bool {
 	switch q {
-	case 10, 16, 48, 99, 256, 257:
+	case 1, 5, 10, 16, 28, 48, 64, 65, 99, 256, 257:
 		return true
 	}
 	return false
 }
+
 // fallbackType picks a qtype the server can always encode when the requested
 // qtype is not supported. TXT (16) is the most widely forwarded record type
 // by DNS resolvers, so it is the safest fallback for tunnel data.
 func fallbackType() uint16 { return 16 }
+
 func encodeRData(q uint16, p []byte) []byte {
 	switch q {
 	case 10:
@@ -38,6 +40,66 @@ func encodeRData(q uint16, p []byte) []byte {
 	}
 	return nil
 }
+
+func encodeBase32DomainName(p []byte, zone dns.Name) []byte {
+	enc := strings.ToLower(b32.EncodeToString(p))
+	var b []byte
+	for len(enc) > 0 {
+		n := len(enc)
+		if n > 63 {
+			n = 63
+		}
+		b = append(b, byte(n))
+		b = append(b, enc[:n]...)
+		enc = enc[n:]
+	}
+	return append(b, wireName(zone)...)
+}
+
+func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
+	switch q {
+	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
+		if len(p) == 0 {
+			return []dns.RR{{Name: qname, Type: 28, Class: 1, TTL: 60, Data: make([]byte, 16)}}
+		}
+		var out []dns.RR
+		seq := 0
+		for off := 0; off < len(p) && seq < 256; off += 15 {
+			var rec [16]byte
+			rec[0] = byte(seq)
+			copy(rec[1:], p[off:])
+			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 60, Data: rec[:]})
+			seq++
+		}
+		return out
+
+	case 1: // A: multi-record (1B seq + 3B data per 4-byte record)
+		if len(p) == 0 {
+			return []dns.RR{{Name: qname, Type: 1, Class: 1, TTL: 60, Data: make([]byte, 4)}}
+		}
+		var out []dns.RR
+		seq := 0
+		for off := 0; off < len(p) && seq < 256; off += 3 {
+			var rec [4]byte
+			rec[0] = byte(seq)
+			copy(rec[1:], p[off:])
+			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 60, Data: rec[:]})
+			seq++
+		}
+		return out
+
+	case 5: // CNAME: base32 labels + zone
+		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 60, Data: encodeBase32DomainName(p, s.zone)}}
+
+	case 64, 65: // SVCB / HTTPS: priority(0) + target base32 labels + zone
+		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
+
+	default:
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRData(q, p)}}
+	}
+}
+
 func wireName(n dns.Name) []byte {
 	var b []byte
 	for _, label := range n {
@@ -46,6 +108,7 @@ func wireName(n dns.Name) []byte {
 	}
 	return append(b, 0)
 }
+
 func (s *Server) soa() dns.RR {
 	n, _ := dns.ParseName("hostmaster." + s.cfg.Domain)
 	b := append(wireName(s.nameserver), wireName(n)...)
@@ -54,6 +117,7 @@ func (s *Server) soa() dns.RR {
 	}
 	return dns.RR{Name: s.zone, Type: 6, Class: 1, TTL: 0, Data: b}
 }
+
 func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) {
 	var id turbotunnel.ClientID
 	prefix, ok := q.TrimSuffix(zone)
@@ -106,6 +170,7 @@ func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) 
 	}
 	return id, packets, true
 }
+
 func (s *Server) response(query []byte, tcp bool) []byte {
 	m, e := dns.MessageFromWireFormat(query)
 	if e != nil || m.Flags&0x8000 != 0 {
@@ -191,7 +256,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	}
 	p := s.hub.get(id, len(packets) > 0)
 	if p == nil {
-		r.Answer = []dns.RR{{Name: q.Name, Type: effType, Class: 1, Data: encodeRData(effType, nil)}}
+		r.Answer = s.encodeAnswers(q.Name, effType, nil)
 		return finish()
 	}
 	for _, packet := range packets {
@@ -206,7 +271,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !p.authenticated.Load() && budget > 512 {
 		budget = 512
 	}
-	r.Answer = []dns.RR{{Name: q.Name, Type: effType, Class: 1}}
 	payload := make([]byte, 0, budget)
 	for {
 		packet := p.stash
@@ -216,10 +280,10 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 			case packet = <-p.outgoing:
 			default:
 				if len(payload) > 0 {
-					r.Answer[0].Data = encodeRData(effType, payload)
+					r.Answer = s.encodeAnswers(q.Name, effType, payload)
 					return finish()
 				}
-				timer := time.NewTimer(200 * time.Microsecond)
+				timer := time.NewTimer(1500 * time.Microsecond)
 				select {
 				case packet = <-p.outgoing:
 				case <-timer.C:
@@ -233,7 +297,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		candidate := append(payload, byte(len(packet)>>8), byte(len(packet)))
 		candidate = append(candidate, packet...)
-		r.Answer[0].Data = encodeRData(effType, candidate)
+		r.Answer = s.encodeAnswers(q.Name, effType, candidate)
 		wire := send()
 		if len(wire) > budget {
 			p.stash = packet
@@ -244,6 +308,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		payload = candidate
 	}
-	r.Answer[0].Data = encodeRData(effType, payload)
+	r.Answer = s.encodeAnswers(q.Name, effType, payload)
 	return finish()
 }

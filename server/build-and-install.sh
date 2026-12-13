@@ -37,6 +37,7 @@ fi
 
 install -d -o root -g dns-vless -m 770 /etc/dns-vless-server
 install -o root -g root -m 755 "$SCRIPT_DIR/dns-vlessctl" /usr/local/bin/dns-vlessctl
+install -o root -g root -m 755 "$SCRIPT_DIR/notrack.sh" /usr/local/bin/dns-vless-notrack
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-server.service" /etc/systemd/system/dns-vless-server.service
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-bot.service" /etc/systemd/system/dns-vless-bot.service
 

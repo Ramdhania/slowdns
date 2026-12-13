@@ -182,6 +182,14 @@ func New(c Config) (*Server, error) {
 		connections:  make(map[net.Conn]bool),
 	}
 	s.dial = s.dialPublic
+	s.accounts.SetStaleChecker(func(cid turbotunnel.ClientID) bool {
+		p := s.hub.get(cid, false)
+		if p == nil {
+			return true
+		}
+		last := p.last.Load()
+		return last > 0 && time.Since(time.Unix(0, last)) > 12*time.Second
+	})
 	if apiLn != nil {
 		s.apiServer = s.newAPIServer()
 	}
@@ -580,8 +588,35 @@ func (s *Server) acceptKCP() {
 				}
 				return
 			}
-			if pb := int(p.budget.Load()); pb > 0 {
+			pb := int(p.budget.Load())
+			if pb > 0 {
 				s.lastPeerBudget.Store(int64(pb))
+			}
+			if isNoise {
+				s.stats.noiseOK.Add(1)
+				p.authenticated.Store(true)
+				// Match EmbengDNS KCP responsiveness (nodelay=1, interval=10ms, resend=2, nc=1, wnd<=512)
+				// and choose MTU=440 on 1232B EDNS0 resolvers so TWO KCP packets (884B) pack into
+				// every single DNS answer instead of wasting ~48% capacity on a single 480B packet.
+				conn.SetNoDelay(1, 10, 2, 1)
+				conn.SetACKNoDelay(true)
+				noiseWin := s.cfg.Window
+				if noiseWin > 512 {
+					noiseWin = 512
+				}
+				conn.SetWindowSize(noiseWin, noiseWin)
+				if pb >= 2000 {
+					_ = conn.SetMtu(900)
+				} else if pb >= 1100 {
+					_ = conn.SetMtu(440)
+				} else if pb > 0 {
+					safeMTU := pb - 320
+					if safeMTU < 160 {
+						safeMTU = 160
+					}
+					_ = conn.SetMtu(safeMTU)
+				}
+			} else if pb > 0 {
 				safeMTU := pb - 320
 				if safeMTU < 160 {
 					safeMTU = 160
@@ -589,19 +624,6 @@ func (s *Server) acceptKCP() {
 				if safeMTU < s.cfg.MTU() {
 					_ = conn.SetMtu(safeMTU)
 				}
-			}
-			if isNoise {
-				s.stats.noiseOK.Add(1)
-				p.authenticated.Store(true)
-				// Keep KCP fast-retransmit enabled (nodelay=1, interval=20ms, resend=2, nc=1)
-				// so packet drops on operator resolvers recover immediately instead of stalling,
-				// while capping window at 512 to avoid flooding DNS queues.
-				conn.SetNoDelay(1, 20, 2, 1)
-				noiseWin := s.cfg.Window
-				if noiseWin > 512 {
-					noiseWin = 512
-				}
-				conn.SetWindowSize(noiseWin, noiseWin)
 			}
 
 			cfg := smux.DefaultConfig()
@@ -676,7 +698,7 @@ func (s *Server) acceptKCP() {
 						return
 					case <-idleCheck.C:
 						last := p.last.Load()
-						if last > 0 && time.Since(time.Unix(0, last)) > 40*time.Second {
+						if last > 0 && time.Since(time.Unix(0, last)) > 120*time.Second {
 							session.Close()
 							return
 						}

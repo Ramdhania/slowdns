@@ -177,6 +177,10 @@ if not c.get("altListen"):
     c["altListen"] = ip + ":5300"
 if not c.get("accountsFile"):
     c["accountsFile"] = "/etc/dns-vless-server/accounts.json"
+if not c.get("privKeyFile"):
+    c["privKeyFile"] = "/etc/dns-vless-server/server.key"
+if not c.get("pubKeyFile"):
+    c["pubKeyFile"] = "/etc/dns-vless-server/server.pub"
 if not c.get("apiListen"):
     c["apiListen"] = "127.0.0.1:8089"
 if not c.get("apiToken"):
@@ -221,6 +225,8 @@ c = {
     "domain": domain,
     "nameserver": ns,
     "accountsFile": "/etc/dns-vless-server/accounts.json",
+    "privKeyFile": "/etc/dns-vless-server/server.key",
+    "pubKeyFile": "/etc/dns-vless-server/server.pub",
     "apiListen": "127.0.0.1:8089",
     "apiToken": secrets.token_hex(24),
     "maxUDP": 1232,
@@ -308,7 +314,12 @@ bot["apiUrl"] = "http://" + srv.get("apiListen", "127.0.0.1:8089")
 bot["apiToken"] = srv.get("apiToken", "")
 bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
 bot.setdefault("defaultQtype", "SPF")
-bot.setdefault("defaultResolver", "1.1.1.1:53")
+if bot.get("defaultResolver") in ("", None, "1.1.1.1:53"):
+    bot["defaultResolver"] = "112.215.198.248:53"
+if bot.get("maxdnsMode") in ("", None, "max"):
+    bot["maxdnsMode"] = "SPF"
+if bot.get("maxdnsResolver") in ("", None, "auto"):
+    bot["maxdnsResolver"] = "112.215.198.248:53"
 with open(sys.argv[2], "w") as f:
     json.dump(bot, f, indent=2)
     f.write("\n")
@@ -346,7 +357,9 @@ bot = {
     "apiToken": srv.get("apiToken", ""),
     "stateFile": "/etc/dns-vless-server/bot_state.json",
     "defaultQtype": "SPF",
-    "defaultResolver": "1.1.1.1:53",
+    "defaultResolver": "112.215.198.248:53",
+    "maxdnsMode": "SPF",
+    "maxdnsResolver": "112.215.198.248:53",
 }
 with open(bot_path, "w") as f:
     json.dump(bot, f, indent=2)
@@ -378,10 +391,10 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
-    chmod 640 "$sf"
+    if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
   fi
 done
 
@@ -456,6 +469,10 @@ printf '============================================================\n'
 printf 'Atur dua record DNS berikut pada domain Anda:\n'
 printf '  A   %s   -> %s   (DNS only / jangan diproxy)\n' "$NAMESERVER" "$PUBLIC_IP"
 printf '  NS  %s   -> %s\n\n' "$TUNNEL" "$NAMESERVER"
+PUBKEY=$("$BIN" -config "$CONFIG" -pubkey 2>/dev/null || true)
+if [[ -n "$PUBKEY" ]]; then
+  printf 'Public Key (Noise/MaxDNS):\n  %s\n\n' "$PUBKEY"
+fi
 printf 'Buka UDP 53 & TCP 53 juga di firewall provider VPS Anda.\n'
 printf 'Jangan pasang record AAAA pada host nameserver ini.\n\n'
 

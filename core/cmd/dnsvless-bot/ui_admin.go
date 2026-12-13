@@ -45,6 +45,10 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 			"• 🔑 Akun VPN : %s\n"+
 			"• ⚡ Sesi Online : %s\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"🔐 <b>Kontrol Akses Bot</b>\n"+
+			"• Akses Publik : <b>%s</b>\n"+
+			"• Wajib Join : <b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"⚙️ <b>Setting Global Aktif</b>\n"+
 			"• 🌐 Limit IP : <b>%s</b>\n"+
 			"• 💾 Limit Kuota : <b>%s</b>\n"+
@@ -56,14 +60,29 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		totalUsers,
 		accLine,
 		sessLine,
+		formatPublicAccessBadge(cfg),
+		formatForceJoinBadge(cfg),
 		formatLimitIPText(cfg.MaxIP),
 		formatQuotaGBText(cfg.QuotaGB),
 		formatDaysText(cfg.Days),
 		cfg.DefaultUserSlots,
 	)
 
+	accessBtnLabel := "🟢 Akses Bot: ON"
+	if !cfg.IsPublicAccess() {
+		accessBtnLabel = "🔴 Akses Bot: OFF"
+	}
+	fsubBtnLabel := fmt.Sprintf("📣 Wajib Join (%d)", len(cfg.ForceJoinChannels))
+	if cfg.IsForceJoinEffective() {
+		fsubBtnLabel = fmt.Sprintf("📣 Wajib Join: ON (%d)", len(cfg.ForceJoinChannels))
+	}
+
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
+			{
+				{Text: accessBtnLabel, CallbackData: "a:togglepub"},
+				{Text: fsubBtnLabel, CallbackData: "a:fsub:0"},
+			},
 			{
 				{Text: "📋 List Akun", CallbackData: "a:accs:active:0"},
 				{Text: "👥 Kelola User", CallbackData: "a:users:0"},
@@ -89,10 +108,228 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
+// ==============================================================================
+// Force Join (Wajib Join Multi Channel / Grup)
+// ==============================================================================
+
+func (b *Bot) showAdminForceJoin(chatID, msgID int64, adminID int64, page int) {
+	b.clearPending(adminID)
+	cfg := b.store.Settings()
+	channels := cfg.ForceJoinChannels
+
+	totalPages := (len(channels) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+	if page < 0 {
+		page = 0
+	}
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+
+	toggleState := "🔴 OFF"
+	if cfg.ForceJoinEnabled {
+		toggleState = "🟢 ON"
+	}
+	effectiveState := "⚪ NONAKTIF"
+	if cfg.IsForceJoinEffective() {
+		effectiveState = fmt.Sprintf("🟢 AKTIF (%d wajib join)", len(channels))
+	} else if cfg.ForceJoinEnabled && len(channels) == 0 {
+		effectiveState = "🟡 DIANGGAP OFF (belum ada channel/grup)"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("📣 <b>PENGATURAN WAJIB JOIN CHANNEL / GRUP</b>\n")
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString(fmt.Sprintf("• 🔘 Saklar Admin : <b>%s</b>\n", toggleState))
+	sb.WriteString(fmt.Sprintf("• 📡 Status Efektif : <b>%s</b>\n", effectiveState))
+	sb.WriteString(fmt.Sprintf("• 📋 Total Channel/Grup : <b>%d</b>\n", len(channels)))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+
+	if len(channels) == 0 {
+		sb.WriteString("<i>Belum ada channel/grup yang ditambahkan.</i>\n")
+		sb.WriteString("<i>Catatan: Jika status ON namun daftar kosong, fitur otomatis dianggap OFF.</i>\n")
+	} else {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(channels) {
+			end = len(channels)
+		}
+		for i := start; i < end; i++ {
+			ch := channels[i]
+			sb.WriteString(fmt.Sprintf("%d. <b>%s</b>\n   🆔 <code>%s</code>\n   🔗 %s\n",
+				i+1, html.EscapeString(ch.Title), html.EscapeString(ch.ChatID), html.EscapeString(ch.URL)))
+		}
+	}
+
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString("<i>Tips: Pastikan bot sudah dijadikan <b>Admin</b> di setiap channel/grup agar pengecekan join berjalan akurat.</i>")
+
+	toggleBtnText := "🟢 Aktifkan Wajib Join"
+	if cfg.ForceJoinEnabled {
+		toggleBtnText = "🔴 Matikan Wajib Join"
+	}
+
+	rows := [][]tgButton{
+		{
+			{Text: toggleBtnText, CallbackData: "a:fsub:tog"},
+			{Text: "➕ Tambah Channel/Grup", CallbackData: "a:fsub:add"},
+		},
+	}
+
+	if len(channels) > 0 {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(channels) {
+			end = len(channels)
+		}
+		for i := start; i < end; i++ {
+			ch := channels[i]
+			title := ch.Title
+			if len([]rune(title)) > 24 {
+				title = string([]rune(title)[:24]) + "…"
+			}
+			rows = append(rows, []tgButton{
+				{Text: "🗑 Hapus: " + title, CallbackData: "a:fsub:del:" + ch.ID},
+			})
+		}
+	}
+
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "⬅️ Prev", CallbackData: fmt.Sprintf("a:fsub:%d", page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next ➡️", CallbackData: fmt.Sprintf("a:fsub:%d", page+1)})
+		}
+		rows = append(rows, nav)
+	}
+
+	if len(channels) > 0 {
+		rows = append(rows, []tgButton{
+			{Text: "🧹 Hapus Semua Channel/Grup", CallbackData: "a:fsub:clear"},
+		})
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:fsub:%d", page)},
+		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+	})
+
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) promptAdminAddForceJoin(chatID, msgID int64, adminID int64) {
+	b.setPending(adminID, PendingAction{Kind: "admin_fsub_add"})
+	text := "➕ <b>TAMBAH CHANNEL / GRUP WAJIB JOIN</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Kirim salah satu format berikut:\n\n" +
+		"<b>1. Channel/Grup Publik:</b>\n" +
+		"• <code>@namachannel</code>\n" +
+		"• <code>https://t.me/namachannel</code>\n\n" +
+		"<b>2. Channel/Grup Privat:</b>\n" +
+		"• <code>-1001234567890 https://t.me/+LinkInvite</code>\n" +
+		"• atau cukup <code>-1001234567890</code> (jika bot sudah jadi admin &amp; punya invite link)\n\n" +
+		"<i>Pastikan bot sudah masuk sebagai <b>Admin</b> di channel/grup tersebut.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:fsub:0"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmClearForceJoin(chatID, msgID int64) {
+	text := "🧹 <b>HAPUS SEMUA CHANNEL / GRUP WAJIB JOIN?</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Seluruh daftar channel/grup wajib join akan dikosongkan dan fitur wajib join akan otomatis dianggap OFF.\n\n" +
+		"Lanjutkan?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Hapus Semua", CallbackData: "a:fsub:clearok"},
+				{Text: "❌ Batal", CallbackData: "a:fsub:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func parseForceJoinInput(raw string) (chatID string, explicitURL string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", fmt.Errorf("input kosong")
+	}
+
+	// Dukungan pemisah "|" atau spasi untuk format privat: "-100123456 https://t.me/+xxx"
+	var parts []string
+	if strings.Contains(raw, "|") {
+		for _, p := range strings.Split(raw, "|") {
+			if t := strings.TrimSpace(p); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	} else {
+		parts = strings.Fields(raw)
+	}
+	if len(parts) == 0 {
+		return "", "", fmt.Errorf("format tidak dikenali")
+	}
+
+	first := parts[0]
+	if len(parts) >= 2 {
+		explicitURL = strings.TrimSpace(parts[1])
+		if !strings.HasPrefix(explicitURL, "https://") && !strings.HasPrefix(explicitURL, "http://") {
+			if strings.HasPrefix(explicitURL, "t.me/") {
+				explicitURL = "https://" + explicitURL
+			} else {
+				return "", "", fmt.Errorf("link invite harus diawali https://t.me/...")
+			}
+		}
+	}
+
+	// Kasus 1: numeric chat ID (-100xxxxxxxxxx)
+	if _, errNum := strconv.ParseInt(first, 10, 64); errNum == nil {
+		return first, explicitURL, nil
+	}
+
+	// Kasus 2: @username
+	if strings.HasPrefix(first, "@") {
+		uname := strings.TrimPrefix(first, "@")
+		if uname == "" || strings.ContainsAny(uname, " /?") {
+			return "", "", fmt.Errorf("username channel/grup tidak valid")
+		}
+		if explicitURL == "" {
+			explicitURL = "https://t.me/" + uname
+		}
+		return "@" + uname, explicitURL, nil
+	}
+
+	// Kasus 3: https://t.me/username atau t.me/username
+	lower := strings.ToLower(first)
+	if strings.HasPrefix(lower, "https://t.me/") || strings.HasPrefix(lower, "http://t.me/") || strings.HasPrefix(lower, "t.me/") {
+		trimmed := first
+		trimmed = strings.TrimPrefix(trimmed, "https://")
+		trimmed = strings.TrimPrefix(trimmed, "http://")
+		trimmed = strings.TrimPrefix(trimmed, "t.me/")
+		trimmed = strings.TrimPrefix(trimmed, "T.ME/")
+		trimmed = strings.SplitN(trimmed, "?", 2)[0]
+		trimmed = strings.Trim(trimmed, "/")
+		if trimmed == "" || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(strings.ToLower(trimmed), "joinchat/") {
+			return "", "", fmt.Errorf("untuk channel/grup privat, kirim format: <code>-100ID_CHAT https://t.me/+LinkInvite</code>")
+		}
+		return "@" + trimmed, "https://t.me/" + trimmed, nil
+	}
+
+	return "", "", fmt.Errorf("format tidak valid. Gunakan <code>@username</code>, <code>https://t.me/username</code>, atau <code>-100ID https://t.me/+invite</code>")
+}
+
 func (b *Bot) showAdminStatus(chatID, msgID int64) {
 	var resp struct {
 		Domain         string           `json:"domain"`
 		Nameserver     string           `json:"nameserver"`
+		PublicKey      string           `json:"publicKey"`
 		MaxSessions    int              `json:"maxSessions"`
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
@@ -108,11 +345,16 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 	}
 	txGB := float64(resp.Stats["txBytes"]) / float64(1024*1024*1024)
 	rxGB := float64(resp.Stats["rxBytes"]) / float64(1024*1024*1024)
+	pubLine := "⚪ Nonaktif (Mode 2 saja)"
+	if resp.PublicKey != "" {
+		pubLine = "<code>" + html.EscapeString(resp.PublicKey) + "</code>"
+	}
 	text := fmt.Sprintf(
 		"📊 <b>STATISTIK SERVER REAL-TIME</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🌍 Domain : <code>%s</code>\n"+
 			"• 🧭 Nameserver : <code>%s</code>\n"+
+			"• 🔐 Public Key : %s\n"+
 			"• 🔑 Akun : <b>%d aktif</b> / %d total\n"+
 			"• ⚡ Sesi Online : <b>%d</b> / %d\n"+
 			"• 👥 User Telegram : <b>%d</b>\n"+
@@ -120,15 +362,18 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 			"• ⬆️ Upload (TX) : <b>%.3f GB</b>\n"+
 			"• ⬇️ Download (RX) : <b>%.3f GB</b>\n"+
 			"• 📡 DNS Queries : <b>%d</b> (Answers: %d)\n"+
+			"• 🔐 Noise Sesi : OK <b>%d</b> | Fail <b>%d</b>\n"+
 			"• ✅ Auth OK : <b>%d</b> | ❌ Fail : <b>%d</b>\n"+
 			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>",
 		html.EscapeString(resp.Domain),
 		html.EscapeString(resp.Nameserver),
+		pubLine,
 		resp.ActiveAccounts, resp.TotalAccounts,
 		resp.OnlineSessions, resp.MaxSessions,
 		b.store.TotalUsers(b.admins),
 		txGB, rxGB,
 		resp.Stats["dnsQueries"], resp.Stats["dnsAnswers"],
+		resp.Stats["noiseSessionsOK"], resp.Stats["noiseSessionsFailed"],
 		resp.Stats["authenticatedStreams"], resp.Stats["authFailed"],
 		resp.Stats["limitRejected"], resp.Stats["quotaExceeded"],
 	)
@@ -390,6 +635,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 	var resp struct {
 		Domain     string      `json:"domain"`
 		Nameserver string      `json:"nameserver"`
+		PublicKey  string      `json:"publicKey"`
 		Account    AccountView `json:"account"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
@@ -431,7 +677,21 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		)
 	}
 
-	uri := b.buildProfileURI(a, resp.Domain, resp.Nameserver, b.cfg.DefaultQType)
+	dnsttURI := b.buildProfileURI(a, resp.Domain, resp.Nameserver, b.cfg.DefaultQType)
+	linkSection := fmt.Sprintf("🔗 <b>Link App DeemXray&amp;DnsVlessL (%s):</b>\n<code>%s</code>",
+		html.EscapeString(b.cfg.DefaultQType), html.EscapeString(dnsttURI))
+	if resp.PublicKey != "" {
+		maxURI := b.buildMaxDNSURI(a, resp.Domain, resp.Nameserver, resp.PublicKey)
+		linkSection = fmt.Sprintf(
+			"🔐 <b>Public Key:</b>\n<code>%s</code>\n\n"+
+				"⚡ <b>Link App MaxDNS:</b>\n<code>%s</code>\n\n"+
+				"🔗 <b>Link App DeemXray&amp;DnsVlessL (%s):</b>\n<code>%s</code>",
+			html.EscapeString(resp.PublicKey),
+			html.EscapeString(maxURI),
+			html.EscapeString(b.cfg.DefaultQType),
+			html.EscapeString(dnsttURI),
+		)
+	}
 	text := fmt.Sprintf(
 		"🔎 <b>DETAIL AKUN (ADMIN)</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
@@ -444,7 +704,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 			"%s"+
 			"• 📅 Expired : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"🔗 <b>Link Config (%s):</b>\n<code>%s</code>",
+			"%s",
 		html.EscapeString(a.Name),
 		formatStatusBadge(a.Status),
 		ownerText,
@@ -452,8 +712,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		ipText,
 		quotaBlock,
 		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
-		html.EscapeString(b.cfg.DefaultQType),
-		html.EscapeString(uri),
+		linkSection,
 	)
 
 	toggleLabel := "🔒 Nonaktifkan"
@@ -867,6 +1126,70 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.clearPending(user.ID)
 		b.executeUserCreateAccount(chatID, 0, user, clean)
+
+	case "admin_fsub_add":
+		parsedChatID, explicitURL, err := parseForceJoinInput(text)
+		if err != nil {
+			b.sendMessage(chatID, "⚠️ "+err.Error(),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		info, chatErr := b.getChat(parsedChatID)
+		if chatErr != nil {
+			b.sendMessage(chatID,
+				"❌ <b>Gagal memverifikasi channel/grup:</b>\n"+
+					"<code>"+html.EscapeString(chatErr.Error())+"</code>\n\n"+
+					"Pastikan username/ID benar dan bot sudah dimasukkan sebagai <b>Admin</b> di channel/grup tersebut.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		if info.Type != "channel" && info.Type != "group" && info.Type != "supergroup" {
+			b.sendMessage(chatID, "⚠️ Target harus berupa Channel atau Grup Telegram.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+
+		finalChatID := strconv.FormatInt(info.ID, 10)
+		finalURL := explicitURL
+		if finalURL == "" {
+			if info.Username != "" {
+				finalURL = "https://t.me/" + info.Username
+			} else if info.InviteLink != "" {
+				finalURL = info.InviteLink
+			}
+		}
+		if finalURL == "" {
+			b.sendMessage(chatID,
+				"⚠️ Channel/grup privat tidak memiliki link invite otomatis.\n"+
+					"Kirim ulang dengan format:\n<code>"+html.EscapeString(finalChatID)+" https://t.me/+LinkInviteAnda</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		title := strings.TrimSpace(info.Title)
+		if title == "" {
+			if info.Username != "" {
+				title = "@" + info.Username
+			} else {
+				title = finalChatID
+			}
+		}
+
+		b.clearPending(user.ID)
+		added, addErr := b.store.AddForceJoinChannel(ForceJoinChannel{
+			ChatID: finalChatID,
+			Title:  title,
+			URL:    finalURL,
+		})
+		if addErr != nil {
+			b.sendMessage(chatID, "⚠️ "+html.EscapeString(addErr.Error()), nil)
+			b.showAdminForceJoin(chatID, 0, user.ID, 0)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf(
+			"✅ <b>Channel/Grup Ditambahkan!</b>\n• 📛 Nama : <b>%s</b>\n• 🆔 ID : <code>%s</code>\n• 🔗 Link : %s",
+			html.EscapeString(added.Title), html.EscapeString(added.ChatID), html.EscapeString(added.URL),
+		), nil)
+		b.showAdminForceJoin(chatID, 0, user.ID, 0)
 
 	case "admin_set_ip":
 		val, err := strconv.Atoi(text)

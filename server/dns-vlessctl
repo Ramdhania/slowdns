@@ -119,6 +119,7 @@ case "${1:-status}" in
  status) systemctl --no-pager --full status "$SERVICE" ;;
  log) journalctl -u "$SERVICE" -n 60 --no-pager ;;
  restart) "$BIN" -config "$CONFIG" -check; systemctl restart "$SERVICE"; sleep 1; systemctl is-active "$SERVICE" ;;
+ pubkey) "$BIN" -config "$CONFIG" -pubkey ;;
  update)
   TMP_UPD=$(mktemp /var/tmp/slowdns-upd.XXXXXX.sh)
   trap 'rm -f "${TMP_UPD:-}"' EXIT
@@ -126,11 +127,23 @@ case "${1:-status}" in
   bash "$TMP_UPD" --update
   ;;
  profile)
-  if [[ -n "${3:-}" ]]; then
-   "$BIN" -config "$CONFIG" -profile -qtype "${2:-SPF}" -user "$3"
-  else
-   "$BIN" -config "$CONFIG" -profile -qtype "${2:-SPF}"
-  fi
+  ARG2="${2:-maxdns}"
+  case "$ARG2" in
+   maxdns|MAXDNS)
+    if [[ -n "${3:-}" ]]; then
+     "$BIN" -config "$CONFIG" -profile -format maxdns -user "$3"
+    else
+     "$BIN" -config "$CONFIG" -profile -format maxdns
+    fi
+    ;;
+   *)
+    if [[ -n "${3:-}" ]]; then
+     "$BIN" -config "$CONFIG" -profile -format dnstt -qtype "$ARG2" -user "$3"
+    else
+     "$BIN" -config "$CONFIG" -profile -format dnstt -qtype "$ARG2"
+    fi
+    ;;
+  esac
   ;;
  tune)
   MODE=${2:-};case "$MODE" in balanced|fast) ;; *) echo 'Pakai: dns-vlessctl tune balanced|fast';exit 2;;esac
@@ -162,7 +175,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | update | stats | profile [QTYPE] [nama|uuid] | tune balanced|fast
+  Server : status | log | restart | update | stats | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

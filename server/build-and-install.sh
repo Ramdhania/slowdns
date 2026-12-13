@@ -54,6 +54,12 @@ changed = False
 if not c.get("accountsFile"):
     c["accountsFile"] = "/etc/dns-vless-server/accounts.json"
     changed = True
+if not c.get("privKeyFile"):
+    c["privKeyFile"] = "/etc/dns-vless-server/server.key"
+    changed = True
+if not c.get("pubKeyFile"):
+    c["pubKeyFile"] = "/etc/dns-vless-server/server.pub"
+    changed = True
 if not c.get("apiListen"):
     c["apiListen"] = "127.0.0.1:8089"
     changed = True
@@ -96,6 +102,12 @@ bot = json.load(open(sys.argv[2]))
 bot["apiUrl"] = "http://" + srv.get("apiListen", "127.0.0.1:8089")
 bot["apiToken"] = srv.get("apiToken", "")
 bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
+if bot.get("defaultResolver") in ("", None, "1.1.1.1:53"):
+    bot["defaultResolver"] = "112.215.198.248:53"
+if bot.get("maxdnsMode") in ("", None, "max"):
+    bot["maxdnsMode"] = "SPF"
+if bot.get("maxdnsResolver") in ("", None, "auto"):
+    bot["maxdnsResolver"] = "112.215.198.248:53"
 with open(sys.argv[2], "w") as f:
     json.dump(bot, f, indent=2)
     f.write("\n")
@@ -104,10 +116,10 @@ PY
   chmod 640 "$BOT_CONFIG"
 fi
 
-for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json; do
+for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
-    chmod 640 "$sf"
+    if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
   fi
 done
 

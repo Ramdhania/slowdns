@@ -27,6 +27,14 @@ type BotConfig struct {
 	StateFile       string  `json:"stateFile"`
 	DefaultQType    string  `json:"defaultQtype"`
 	DefaultResolver string  `json:"defaultResolver"`
+	MaxDNSMode      string  `json:"maxdnsMode,omitempty"`
+	MaxDNSResolver  string  `json:"maxdnsResolver,omitempty"`
+	MaxDNSAddr      string  `json:"maxdnsAddr,omitempty"`
+	MaxDNSPort      int     `json:"maxdnsPort,omitempty"`
+	MaxDNSSNI       string  `json:"maxdnsSni,omitempty"`
+	MaxDNSPath      string  `json:"maxdnsPath,omitempty"`
+	MaxDNSNet       string  `json:"maxdnsNet,omitempty"`
+	MaxDNSTLS       *bool   `json:"maxdnsTls,omitempty"`
 }
 
 type AccountView struct {
@@ -93,7 +101,7 @@ func main() {
 	}
 	cfg.DefaultQType = strings.ToUpper(cfg.DefaultQType)
 	if cfg.DefaultResolver == "" {
-		cfg.DefaultResolver = "1.1.1.1:53"
+		cfg.DefaultResolver = "112.215.198.248:53"
 	}
 
 	store, err := NewBotStore(cfg.StateFile)
@@ -121,7 +129,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v2.1 aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v2.5 (Dual-Mode PubKey) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -178,6 +186,44 @@ func (b *Bot) pollLoop(ctx context.Context) {
 	}
 }
 
+// checkUserAccessGate memeriksa 2 gerbang akses untuk non-admin:
+// 1. Akses Bot ON/OFF (jika OFF -> hanya Admin).
+// 2. Wajib Join Multi Channel/Grup (jika ON & ada minimal 1 channel/grup -> wajib join semua).
+// Mengembalikan true jika user diizinkan lanjut.
+func (b *Bot) checkUserAccessGate(user BotUser, chatID, msgID int64, cbID string, isRecheck bool) bool {
+	if b.isAdmin(user.ID) {
+		return true
+	}
+
+	cfg := b.store.Settings()
+	if !cfg.IsPublicAccess() {
+		b.clearPending(user.ID)
+		if cbID != "" {
+			b.answerCallback(cbID, "🔒 Bot sedang mode privat (khusus Admin)")
+		}
+		b.showUserBotClosed(chatID, msgID)
+		return false
+	}
+
+	if cfg.IsForceJoinEffective() {
+		joined, statuses := b.checkUserForceJoin(user.ID)
+		if !joined {
+			b.clearPending(user.ID)
+			if cbID != "" {
+				if isRecheck {
+					b.answerCallback(cbID, "❌ Anda belum join semua channel/grup!")
+				} else {
+					b.answerCallback(cbID, "📣 Wajib join channel/grup terlebih dahulu")
+				}
+			}
+			b.showUserForceJoinScreen(chatID, msgID, statuses)
+			return false
+		}
+	}
+
+	return true
+}
+
 func (b *Bot) handleMessage(msg *tgMessage) {
 	if msg.From == nil {
 		return
@@ -185,6 +231,10 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 	user := b.store.TouchUser(msg.From.ID, msg.From.Username, msg.From.FirstName)
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
+		return
+	}
+
+	if !b.checkUserAccessGate(user, msg.Chat.ID, 0, "", false) {
 		return
 	}
 
@@ -234,6 +284,16 @@ func (b *Bot) handleCallback(cb *tgCallbackQuery) {
 		return
 	}
 
+	isRecheck := data == "u:fsub:check"
+	if !b.checkUserAccessGate(user, chatID, msgID, cb.ID, isRecheck) {
+		return
+	}
+	if isRecheck {
+		b.answerCallback(cb.ID, "✅ Verifikasi join berhasil!")
+		b.showUserHome(chatID, msgID, user)
+		return
+	}
+
 	b.handleUserCallback(cb.ID, chatID, msgID, user, data)
 }
 
@@ -266,7 +326,7 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 	case strings.HasPrefix(data, "u:acc:"):
 		parts := strings.SplitN(strings.TrimPrefix(data, "u:acc:"), ":", 2)
 		uuid := parts[0]
-		qt := b.cfg.DefaultQType
+		qt := "MAXDNS"
 		if len(parts) == 2 && parts[1] != "" {
 			qt = parts[1]
 		}
@@ -284,6 +344,63 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 	case data == "a:home":
 		b.answerCallback(cbID, "")
 		b.showAdminHome(chatID, msgID, admin.ID)
+
+	case data == "a:togglepub":
+		cur := b.store.Settings().IsPublicAccess()
+		next := !cur
+		if err := b.store.SetPublicAccess(next); err != nil {
+			b.answerCallback(cbID, "Gagal menyimpan pengaturan")
+		} else if next {
+			b.answerCallback(cbID, "🟢 Akses Bot ON (Semua orang bisa akses)")
+		} else {
+			b.answerCallback(cbID, "🔴 Akses Bot OFF (Hanya Admin)")
+		}
+		b.showAdminHome(chatID, msgID, admin.ID)
+
+	case data == "a:fsub:tog":
+		cfg := b.store.Settings()
+		next := !cfg.ForceJoinEnabled
+		if err := b.store.SetForceJoinEnabled(next); err != nil {
+			b.answerCallback(cbID, "Gagal menyimpan pengaturan")
+		} else if next && len(cfg.ForceJoinChannels) == 0 {
+			b.answerCallback(cbID, "🟡 ON, tapi 0 channel (dianggap OFF sampai tambah channel)")
+		} else if next {
+			b.answerCallback(cbID, "🟢 Wajib Join AKTIF")
+		} else {
+			b.answerCallback(cbID, "⚪ Wajib Join NONAKTIF")
+		}
+		b.showAdminForceJoin(chatID, msgID, admin.ID, 0)
+
+	case data == "a:fsub:add":
+		b.answerCallback(cbID, "")
+		b.promptAdminAddForceJoin(chatID, msgID, admin.ID)
+
+	case data == "a:fsub:clear":
+		b.answerCallback(cbID, "")
+		b.confirmClearForceJoin(chatID, msgID)
+
+	case data == "a:fsub:clearok":
+		n, err := b.store.ClearForceJoinChannels()
+		if err != nil {
+			b.answerCallback(cbID, "Gagal menghapus daftar")
+		} else {
+			b.answerCallback(cbID, fmt.Sprintf("🧹 %d channel/grup dihapus", n))
+		}
+		b.showAdminForceJoin(chatID, msgID, admin.ID, 0)
+
+	case strings.HasPrefix(data, "a:fsub:del:"):
+		id := strings.TrimPrefix(data, "a:fsub:del:")
+		if err := b.store.RemoveForceJoinChannel(id); err != nil {
+			b.answerCallback(cbID, "Channel tidak ditemukan")
+		} else {
+			b.answerCallback(cbID, "🗑 Channel/grup dihapus")
+		}
+		b.showAdminForceJoin(chatID, msgID, admin.ID, 0)
+
+	case strings.HasPrefix(data, "a:fsub:"):
+		page, _ := strconv.Atoi(strings.TrimPrefix(data, "a:fsub:"))
+		b.answerCallback(cbID, "")
+		b.showAdminForceJoin(chatID, msgID, admin.ID, page)
 
 	case data == "a:status":
 		b.answerCallback(cbID, "Memuat status...")

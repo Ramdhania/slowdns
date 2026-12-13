@@ -65,6 +65,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain":         s.cfg.Domain,
 		"nameserver":     s.cfg.Nameserver,
+		"publicKey":      s.PublicKeyHex(),
 		"listen":         s.Addr(),
 		"altListen":      s.AltAddr(),
 		"maxSessions":    s.cfg.MaxSessions,
@@ -102,6 +103,7 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"domain":     s.cfg.Domain,
 			"nameserver": s.cfg.Nameserver,
+			"publicKey":  s.PublicKeyHex(),
 			"accounts":   s.accounts.ListAccounts(),
 		})
 	case http.MethodPost:
@@ -128,6 +130,7 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"domain":     s.cfg.Domain,
 			"nameserver": s.cfg.Nameserver,
+			"publicKey":  s.PublicKeyHex(),
 			"account":    view,
 		})
 	case http.MethodDelete:
@@ -167,6 +170,7 @@ func (s *Server) handleAPIAccountItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"domain":     s.cfg.Domain,
 				"nameserver": s.cfg.Nameserver,
+				"publicKey":  s.PublicKeyHex(),
 				"account":    view,
 			})
 		case http.MethodDelete:

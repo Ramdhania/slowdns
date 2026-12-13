@@ -16,17 +16,19 @@ import (
 	"time"
 )
 
-const version = "0.2.1-multi"
+const version = "0.3.1-multi-pubkey"
 
 func main() { os.Exit(run()) }
 
 func run() int {
 	config := flag.String("config", "/etc/dns-vless-server/config.json", "private JSON config")
 	check := flag.Bool("check", false, "validate config without opening ports")
+	showPubKey := flag.Bool("pubkey", false, "print server Noise public key (hex)")
 	profile := flag.Bool("profile", false, "print private client profile; do not post it publicly")
+	format := flag.String("format", "maxdns", "profile format: maxdns or dnstt")
 	user := flag.String("user", "", "account name or UUID for -profile (optional)")
-	qtype := flag.String("qtype", "SPF", "profile QTYPE")
-	resolver := flag.String("resolver", "1.1.1.1:53", "profile recursive resolver")
+	qtype := flag.String("qtype", "SPF", "profile QTYPE (for dnstt format)")
+	resolver := flag.String("resolver", "112.215.198.248:53", "profile recursive resolver")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -62,24 +64,18 @@ func run() int {
 		fmt.Println("Config valid:", cfg.Summary())
 		return 0
 	}
+	if *showPubKey {
+		pk, err := server.ReadPublicKeyHex(cfg.PrivKeyFile, cfg.PubKeyFile)
+		if err != nil || pk == "" {
+			fmt.Fprintln(os.Stderr, "Public key not available (ensure privKeyFile is configured and server has started once)")
+			return 2
+		}
+		fmt.Println(pk)
+		return 0
+	}
 	if *profile {
-		kind := strings.ToUpper(*qtype)
-		ok := false
-		for _, v := range []string{"SPF", "URI", "CAA", "DNSKEY", "NULL", "TXT"} {
-			ok = ok || kind == v
-		}
-		host, port, e := net.SplitHostPort(*resolver)
-		if !ok || e != nil || host == "" || strings.Contains(host, ":") {
-			fmt.Fprintln(os.Stderr, "Unsupported profile settings")
-			return 2
-		}
-		if _, e = net.LookupPort("udp", port); e != nil {
-			fmt.Fprintln(os.Stderr, "Invalid resolver port")
-			return 2
-		}
-
 		uuidStr := cfg.UUID
-		label := "DNS-VLESS-Own-Server"
+		label := "MaxDNS"
 		if cfg.AccountsFile != "" {
 			mgr, err := server.NewAccountManagerReadOnly(cfg.AccountsFile, cfg.UUID)
 			if err != nil {
@@ -109,6 +105,46 @@ func run() int {
 			return 2
 		}
 
+		fmtMode := strings.ToLower(strings.TrimSpace(*format))
+		if fmtMode == "maxdns" {
+			pk, _ := server.ReadPublicKeyHex(cfg.PrivKeyFile, cfg.PubKeyFile)
+			if pk != "" {
+				rawQuery := fmt.Sprintf(
+					"domain=%s&mode=%s&resolver=%s&proto=vless&uuid=%s&addr=%s&port=443&sni=%s&path=%s&net=ws&tls=1",
+					url.QueryEscape(cfg.Domain),
+					url.QueryEscape(strings.ToUpper(strings.TrimSpace(*qtype))),
+					strings.ReplaceAll(url.QueryEscape(*resolver), "%3A", ":"),
+					url.QueryEscape(uuidStr),
+					url.QueryEscape(cfg.Nameserver),
+					url.QueryEscape(cfg.Nameserver),
+					url.QueryEscape("/vless"),
+				)
+				u := url.URL{
+					Scheme:   "maxdns",
+					User:     url.User(pk),
+					Host:     net.JoinHostPort(cfg.Nameserver, "53"),
+					RawQuery: rawQuery,
+					Fragment: label,
+				}
+				fmt.Println(u.String())
+				return 0
+			}
+		}
+
+		kind := strings.ToUpper(*qtype)
+		ok := false
+		for _, v := range []string{"SPF", "URI", "CAA", "DNSKEY", "NULL", "TXT"} {
+			ok = ok || kind == v
+		}
+		host, port, e := net.SplitHostPort(*resolver)
+		if !ok || e != nil || host == "" || strings.Contains(host, ":") {
+			fmt.Fprintln(os.Stderr, "Unsupported profile settings")
+			return 2
+		}
+		if _, e = net.LookupPort("udp", port); e != nil {
+			fmt.Fprintln(os.Stderr, "Invalid resolver port")
+			return 2
+		}
 		u := url.URL{
 			Scheme:   "dnstt",
 			User:     url.User(uuidStr),
@@ -123,7 +159,7 @@ func run() int {
 			"transport": {"udp"},
 			"utls":      {"none"},
 		}
-		u.RawQuery = values.Encode()
+		u.RawQuery = strings.ReplaceAll(values.Encode(), "%3A", ":")
 		fmt.Println(u.String())
 		return 0
 	}

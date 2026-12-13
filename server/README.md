@@ -12,7 +12,7 @@ Server mandiri yang cocok dengan DNS VLESS Lite APK v0.1.4, **Mode 2**. Native G
 ## Instalasi di VPS
 
 ```
-curl -fL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh -o install-dns-vless.sh && sudo bash install-dns-vless.sh
+curl -fL https://raw.githubusercontent.com/bangbung2/dns-vless-lite/server-v0.1.6/server/install.sh -o install-dns-vless.sh && bash install-dns-vless.sh
 ```
 
 Installer mengunduh binary siap pakai dan memeriksa SHA256; tidak mengompilasi Go di VPS 1 GB. Digest disajikan pada kanal HTTPS yang sama, bukan tanda tangan independen. Domain/IP dibaca interaktif; UUID baru dibuat pada VPS. Konfigurasi dan akun lama dipertahankan saat installer diulang.

@@ -17,6 +17,8 @@ type Config struct {
 	Nameserver   string `json:"nameserver"`
 	UUID         string `json:"uuid,omitempty"`
 	AccountsFile string `json:"accountsFile,omitempty"`
+	PrivKeyFile  string `json:"privKeyFile,omitempty"`
+	PubKeyFile   string `json:"pubKeyFile,omitempty"`
 	APIListen    string `json:"apiListen,omitempty"`
 	APIToken     string `json:"apiToken,omitempty"`
 	MaxUDP       int    `json:"maxUDP"`
@@ -56,6 +58,8 @@ func (c *Config) Defaults() {
 	c.Nameserver = strings.ToLower(strings.TrimSuffix(c.Nameserver, "."))
 	c.UUID = strings.ToLower(strings.TrimSpace(c.UUID))
 	c.AccountsFile = strings.TrimSpace(c.AccountsFile)
+	c.PrivKeyFile = strings.TrimSpace(c.PrivKeyFile)
+	c.PubKeyFile = strings.TrimSpace(c.PubKeyFile)
 	c.APIListen = strings.TrimSpace(c.APIListen)
 }
 
@@ -112,7 +116,7 @@ func (c Config) Validate() error {
 	if _, e = net.LookupPort("udp", altPort); e != nil {
 		return errors.New("invalid altListen port")
 	}
-	if c.Listen == c.AltListen {
+	if c.Listen == c.AltListen && port != "0" {
 		return errors.New("altListen must differ from listen")
 	}
 	if c.APIListen != "" {
@@ -175,6 +179,10 @@ func (c Config) Summary() string {
 	if c.APIListen != "" {
 		api = c.APIListen
 	}
-	return fmt.Sprintf("DNS/VLESS server (%s): UDP+TCP DNS (port %s + alias %s), api=%s, mode2, window=%d, maxUDP=%d, sessions=%d, streams=%d",
-		mode, c.Listen, c.AltListen, api, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
+	pk := "plain-only"
+	if c.PrivKeyFile != "" {
+		pk = "dual(plain+noise-pubkey)"
+	}
+	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
+		mode, pk, c.Listen, c.AltListen, api, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
 }

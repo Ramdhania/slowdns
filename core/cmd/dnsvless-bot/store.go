@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,11 +14,38 @@ import (
 	"time"
 )
 
+type ForceJoinChannel struct {
+	ID      string    `json:"id"`
+	ChatID  string    `json:"chatId"`
+	Title   string    `json:"title"`
+	URL     string    `json:"url"`
+	AddedAt time.Time `json:"addedAt"`
+}
+
 type GlobalSettings struct {
-	MaxIP            int     `json:"maxIP"`
-	QuotaGB          float64 `json:"quotaGB"`
-	Days             int     `json:"days"`
-	DefaultUserSlots int     `json:"defaultUserSlots"`
+	MaxIP             int                `json:"maxIP"`
+	QuotaGB           float64            `json:"quotaGB"`
+	Days              int                `json:"days"`
+	DefaultUserSlots  int                `json:"defaultUserSlots"`
+	PublicAccess      *bool              `json:"publicAccess,omitempty"`
+	ForceJoinEnabled  bool               `json:"forceJoinEnabled"`
+	ForceJoinChannels []ForceJoinChannel `json:"forceJoinChannels,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (g GlobalSettings) IsPublicAccess() bool {
+	if g.PublicAccess == nil {
+		return true
+	}
+	return *g.PublicAccess
+}
+
+// IsForceJoinEffective mengembalikan true hanya jika Wajib Join ON
+// DAN minimal ada 1 channel/grup yang ditambahkan admin.
+// Jika ON tetapi daftar channel/grup kosong, otomatis dianggap OFF.
+func (g GlobalSettings) IsForceJoinEffective() bool {
+	return g.ForceJoinEnabled && len(g.ForceJoinChannels) > 0
 }
 
 type BotUser struct {
@@ -65,7 +94,17 @@ func defaultGlobalSettings() GlobalSettings {
 		QuotaGB:          10,
 		Days:             30,
 		DefaultUserSlots: 1,
+		PublicAccess:     boolPtr(true),
+		ForceJoinEnabled: false,
 	}
+}
+
+func randomShortID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffff)
 }
 
 func NewBotStore(filePath string) (*BotStore, error) {
@@ -94,6 +133,14 @@ func NewBotStore(filePath string) (*BotStore, error) {
 			if loaded.Settings.DefaultUserSlots <= 0 {
 				loaded.Settings.DefaultUserSlots = 1
 			}
+			if loaded.Settings.PublicAccess == nil {
+				loaded.Settings.PublicAccess = boolPtr(true)
+			}
+			for i := range loaded.Settings.ForceJoinChannels {
+				if strings.TrimSpace(loaded.Settings.ForceJoinChannels[i].ID) == "" {
+					loaded.Settings.ForceJoinChannels[i].ID = randomShortID()
+				}
+			}
 			s.state = loaded
 		} else if os.IsNotExist(err) {
 			if err := s.persist(s.saveSnapshotLocked()); err != nil {
@@ -107,6 +154,18 @@ func NewBotStore(filePath string) (*BotStore, error) {
 	return s, nil
 }
 
+func cloneGlobalSettings(g GlobalSettings) GlobalSettings {
+	cp := g
+	cp.PublicAccess = boolPtr(g.IsPublicAccess())
+	if len(g.ForceJoinChannels) > 0 {
+		cp.ForceJoinChannels = make([]ForceJoinChannel, len(g.ForceJoinChannels))
+		copy(cp.ForceJoinChannels, g.ForceJoinChannels)
+	} else {
+		cp.ForceJoinChannels = nil
+	}
+	return cp
+}
+
 func (s *BotStore) saveSnapshotLocked() BotState {
 	usersCopy := make(map[int64]*BotUser, len(s.state.Users))
 	for id, u := range s.state.Users {
@@ -118,7 +177,7 @@ func (s *BotStore) saveSnapshotLocked() BotState {
 		ownersCopy[k] = v
 	}
 	return BotState{
-		Settings: s.state.Settings,
+		Settings: cloneGlobalSettings(s.state.Settings),
 		Users:    usersCopy,
 		Owners:   ownersCopy,
 	}
@@ -235,7 +294,7 @@ func (s *BotStore) TouchUser(id int64, username, firstName string) BotUser {
 func (s *BotStore) Settings() GlobalSettings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.Settings
+	return cloneGlobalSettings(s.state.Settings)
 }
 
 func (s *BotStore) UpdateGlobalMaxIP(maxIP int) error {
@@ -260,6 +319,84 @@ func (s *BotStore) UpdateGlobalDays(days int) error {
 	snap := s.saveSnapshotLocked()
 	s.mu.Unlock()
 	return s.persist(snap)
+}
+
+func (s *BotStore) SetPublicAccess(enabled bool) error {
+	s.mu.Lock()
+	s.state.Settings.PublicAccess = boolPtr(enabled)
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) SetForceJoinEnabled(enabled bool) error {
+	s.mu.Lock()
+	s.state.Settings.ForceJoinEnabled = enabled
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) AddForceJoinChannel(ch ForceJoinChannel) (ForceJoinChannel, error) {
+	ch.ChatID = strings.TrimSpace(ch.ChatID)
+	ch.Title = strings.TrimSpace(ch.Title)
+	ch.URL = strings.TrimSpace(ch.URL)
+	if ch.ChatID == "" || ch.URL == "" {
+		return ForceJoinChannel{}, fmt.Errorf("chatId dan URL wajib diisi")
+	}
+	if ch.Title == "" {
+		ch.Title = ch.ChatID
+	}
+	if ch.ID == "" {
+		ch.ID = randomShortID()
+	}
+	if ch.AddedAt.IsZero() {
+		ch.AddedAt = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	for _, existing := range s.state.Settings.ForceJoinChannels {
+		if strings.EqualFold(existing.ChatID, ch.ChatID) {
+			s.mu.Unlock()
+			return ForceJoinChannel{}, fmt.Errorf("channel/grup %s sudah ada di daftar", ch.ChatID)
+		}
+	}
+	s.state.Settings.ForceJoinChannels = append(s.state.Settings.ForceJoinChannels, ch)
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return ch, s.persist(snap)
+}
+
+func (s *BotStore) RemoveForceJoinChannel(id string) error {
+	id = strings.TrimSpace(id)
+	s.mu.Lock()
+	idx := -1
+	for i, ch := range s.state.Settings.ForceJoinChannels {
+		if ch.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("channel/grup tidak ditemukan")
+	}
+	s.state.Settings.ForceJoinChannels = append(
+		s.state.Settings.ForceJoinChannels[:idx],
+		s.state.Settings.ForceJoinChannels[idx+1:]...,
+	)
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) ClearForceJoinChannels() (int, error) {
+	s.mu.Lock()
+	n := len(s.state.Settings.ForceJoinChannels)
+	s.state.Settings.ForceJoinChannels = nil
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return n, s.persist(snap)
 }
 
 func (s *BotStore) GetUser(id int64) (BotUser, bool) {

@@ -48,9 +48,18 @@ type tgChat struct {
 	ID int64 `json:"id"`
 }
 
+type tgChatInfo struct {
+	ID         int64  `json:"id"`
+	Type       string `json:"type"`
+	Title      string `json:"title"`
+	Username   string `json:"username"`
+	InviteLink string `json:"invite_link"`
+}
+
 type tgButton struct {
 	Text         string `json:"text"`
-	CallbackData string `json:"callback_data"`
+	CallbackData string `json:"callback_data,omitempty"`
+	URL          string `json:"url,omitempty"`
 }
 
 type tgInlineKeyboard struct {
@@ -91,6 +100,97 @@ func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) 
 		return nil, fmt.Errorf("telegram error (HTTP %d): %s", resp.StatusCode, out.Description)
 	}
 	return out.Result, nil
+}
+
+func (b *Bot) getChat(chatID string) (*tgChatInfo, error) {
+	q := url.Values{}
+	q.Set("chat_id", chatID)
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getChat?%s", b.cfg.BotToken, q.Encode())
+	resp, err := b.tgClient.Get(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		OK          bool       `json:"ok"`
+		Description string     `json:"description"`
+		Result      tgChatInfo `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return nil, fmt.Errorf("%s", out.Description)
+	}
+	return &out.Result, nil
+}
+
+func (b *Bot) isUserMember(chatID string, userID int64) (bool, error) {
+	q := url.Values{}
+	q.Set("chat_id", chatID)
+	q.Set("user_id", fmt.Sprintf("%d", userID))
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getChatMember?%s", b.cfg.BotToken, q.Encode())
+	resp, err := b.tgClient.Get(endpoint)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+		Result      struct {
+			Status   string `json:"status"`
+			IsMember bool   `json:"is_member"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, err
+	}
+	if !out.OK {
+		return false, fmt.Errorf("%s", out.Description)
+	}
+	switch out.Result.Status {
+	case "creator", "administrator", "member":
+		return true, nil
+	case "restricted":
+		return out.Result.IsMember, nil
+	default:
+		return false, nil
+	}
+}
+
+type forceJoinStatus struct {
+	Channel ForceJoinChannel
+	Joined  bool
+	Err     string
+}
+
+func (b *Bot) checkUserForceJoin(userID int64) (allJoined bool, statuses []forceJoinStatus) {
+	cfg := b.store.Settings()
+	if !cfg.IsForceJoinEffective() {
+		return true, nil
+	}
+	allJoined = true
+	statuses = make([]forceJoinStatus, 0, len(cfg.ForceJoinChannels))
+	for _, ch := range cfg.ForceJoinChannels {
+		ok, err := b.isUserMember(ch.ChatID, userID)
+		st := forceJoinStatus{
+			Channel: ch,
+			Joined:  ok,
+		}
+		if err != nil {
+			log.Printf("getChatMember(%s, %d) error: %v", ch.ChatID, userID, err)
+			st.Err = err.Error()
+			st.Joined = false
+		}
+		if !st.Joined {
+			allJoined = false
+		}
+		statuses = append(statuses, st)
+	}
+	return allJoined, statuses
 }
 
 func (b *Bot) registerCommands() {
@@ -261,7 +361,72 @@ func (b *Bot) buildProfileURI(a AccountView, domain, ns, qtype string) string {
 		"transport": {"udp"},
 		"utls":      {"none"},
 	}
-	u.RawQuery = values.Encode()
+	u.RawQuery = strings.ReplaceAll(values.Encode(), "%3A", ":")
+	return u.String()
+}
+
+
+func (b *Bot) buildMaxDNSURI(a AccountView, domain, ns, pubKey string) string {
+	mode := strings.TrimSpace(b.cfg.MaxDNSMode)
+	if mode == "" {
+		mode = "SPF"
+	}
+	resolver := strings.TrimSpace(b.cfg.MaxDNSResolver)
+	if resolver == "" {
+		resolver = "112.215.198.248:53"
+	}
+	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
+	if addr == "" {
+		addr = ns
+	}
+	port := b.cfg.MaxDNSPort
+	if port <= 0 {
+		port = 443
+	}
+	sni := strings.TrimSpace(b.cfg.MaxDNSSNI)
+	if sni == "" {
+		sni = addr
+	}
+	path := strings.TrimSpace(b.cfg.MaxDNSPath)
+	if path == "" {
+		path = "/vless"
+	}
+	netType := strings.TrimSpace(b.cfg.MaxDNSNet)
+	if netType == "" {
+		netType = "ws"
+	}
+	tlsVal := 1
+	if b.cfg.MaxDNSTLS != nil {
+		if *b.cfg.MaxDNSTLS {
+			tlsVal = 1
+		} else {
+			tlsVal = 0
+		}
+	}
+	frag := strings.TrimSpace(a.Name)
+	if frag == "" {
+		frag = "MaxDNS"
+	}
+	rawQuery := fmt.Sprintf(
+		"domain=%s&mode=%s&resolver=%s&proto=vless&uuid=%s&addr=%s&port=%d&sni=%s&path=%s&net=%s&tls=%d",
+		url.QueryEscape(domain),
+		url.QueryEscape(mode),
+		strings.ReplaceAll(url.QueryEscape(resolver), "%3A", ":"),
+		url.QueryEscape(a.UUID),
+		url.QueryEscape(addr),
+		port,
+		url.QueryEscape(sni),
+		url.QueryEscape(path),
+		url.QueryEscape(netType),
+		tlsVal,
+	)
+	u := url.URL{
+		Scheme:   "maxdns",
+		User:     url.User(pubKey),
+		Host:     net.JoinHostPort(ns, "53"),
+		RawQuery: rawQuery,
+		Fragment: frag,
+	}
 	return u.String()
 }
 
@@ -375,4 +540,22 @@ func sanitizeAccountName(raw string) string {
 		}
 	}
 	return sb.String()
+}
+
+func formatPublicAccessBadge(cfg GlobalSettings) string {
+	if cfg.IsPublicAccess() {
+		return "🟢 ON (Semua User)"
+	}
+	return "🔴 OFF (Khusus Admin)"
+}
+
+func formatForceJoinBadge(cfg GlobalSettings) string {
+	n := len(cfg.ForceJoinChannels)
+	if !cfg.ForceJoinEnabled {
+		return fmt.Sprintf("⚪ OFF (%d channel/grup)", n)
+	}
+	if n == 0 {
+		return "🟡 ON tapi 0 channel (dianggap OFF)"
+	}
+	return fmt.Sprintf("🟢 ON (%d channel/grup)", n)
 }

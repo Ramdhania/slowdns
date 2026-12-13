@@ -5,6 +5,7 @@ import (
 	"dnsvlesslite/dns"
 	"dnsvlesslite/turbotunnel"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
@@ -17,7 +18,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
 }
 
 type dnsJob struct {
@@ -30,6 +31,8 @@ type Server struct {
 	cfg                                 Config
 	zone, nameserver                    dns.Name
 	accounts                            *AccountManager
+	noisePriv, noisePub                 []byte
+	pubKeyHex                           string
 	apiListener                         net.Listener
 	apiServer                           *http.Server
 	udp                                 *net.UDPConn
@@ -62,6 +65,15 @@ func New(c Config) (*Server, error) {
 	accounts, e := NewAccountManager(c.AccountsFile, c.UUID)
 	if e != nil {
 		return nil, e
+	}
+	var noisePriv, noisePub []byte
+	var pubKeyHex string
+	if c.PrivKeyFile != "" {
+		noisePriv, noisePub, e = LoadOrCreateNoiseKeypair(c.PrivKeyFile, c.PubKeyFile)
+		if e != nil {
+			return nil, e
+		}
+		pubKeyHex = hex.EncodeToString(noisePub)
 	}
 	addr, e := net.ResolveUDPAddr("udp4", c.Listen)
 	if e != nil {
@@ -134,6 +146,9 @@ func New(c Config) (*Server, error) {
 		zone:         zone,
 		nameserver:   ns,
 		accounts:     accounts,
+		noisePriv:    noisePriv,
+		noisePub:     noisePub,
+		pubKeyHex:    pubKeyHex,
 		apiListener:  apiLn,
 		udp:          udp,
 		udpAlt:       udpAlt,
@@ -174,6 +189,8 @@ func (s *Server) APIAddr() string {
 	return ""
 }
 
+func (s *Server) PublicKeyHex() string { return s.pubKeyHex }
+
 func (s *Server) Accounts() *AccountManager { return s.accounts }
 
 func (s *Server) Snapshot() map[string]int64 {
@@ -187,6 +204,8 @@ func (s *Server) Snapshot() map[string]int64 {
 		"authFailed":           s.stats.authFail.Load(),
 		"limitRejected":        s.stats.limitReject.Load(),
 		"quotaExceeded":        s.stats.quotaExceeded.Load(),
+		"noiseSessionsOK":      s.stats.noiseOK.Load(),
+		"noiseSessionsFailed":  s.stats.noiseFail.Load(),
 		"tcpStreams":           s.stats.tcp.Load(),
 		"udpStreams":           s.stats.udp.Load(),
 		"udpTX":                s.stats.udpTX.Load(),
@@ -428,32 +447,61 @@ func (s *Server) acceptKCP() {
 			<-s.sessionSlots
 			continue
 		}
-		cfg := smux.DefaultConfig()
-		cfg.Version = 2
-		cfg.KeepAliveInterval = 10 * time.Second
-		cfg.KeepAliveTimeout = 90 * time.Second
-		cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-		cfg.MaxStreamBuffer = 1024 * 1024
-		session, e := smux.Server(conn, cfg)
-		if e != nil {
-			conn.Close()
-			<-s.sessionSlots
-			continue
-		}
-		s.sessionsMu.Lock()
-		if s.ctx.Err() != nil {
-			s.sessionsMu.Unlock()
-			session.Close()
-			conn.Close()
-			<-s.sessionSlots
-			return
-		}
-		s.sessions[session] = true
-		s.sessionsMu.Unlock()
 
+		// Handle protocol auto-detection (Plain Mode 2 vs Noise PublicKey) in a goroutine
+		// so a slow client never blocks AcceptKCP for other users.
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer func() {
+				conn.Close()
+				<-s.sessionSlots
+			}()
+
+			s.connectionsMu.Lock()
+			if s.ctx.Err() != nil {
+				s.connectionsMu.Unlock()
+				return
+			}
+			s.connections[conn] = true
+			s.connectionsMu.Unlock()
+			defer func() {
+				s.connectionsMu.Lock()
+				delete(s.connections, conn)
+				s.connectionsMu.Unlock()
+			}()
+
+			sessionConn, smuxVer, isNoise, negErr := s.negotiateSessionConn(conn)
+			if negErr != nil {
+				if isNoise {
+					s.stats.noiseFail.Add(1)
+				}
+				return
+			}
+			if isNoise {
+				s.stats.noiseOK.Add(1)
+			}
+
+			cfg := smux.DefaultConfig()
+			cfg.Version = smuxVer
+			cfg.KeepAliveInterval = 10 * time.Second
+			cfg.KeepAliveTimeout = 90 * time.Second
+			cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+			cfg.MaxStreamBuffer = 1024 * 1024
+			session, e := smux.Server(sessionConn, cfg)
+			if e != nil {
+				return
+			}
+
+			s.sessionsMu.Lock()
+			if s.ctx.Err() != nil {
+				s.sessionsMu.Unlock()
+				session.Close()
+				return
+			}
+			s.sessions[session] = true
+			s.sessionsMu.Unlock()
+
 			authenticated := make(chan struct{})
 			var once sync.Once
 			authenticate := func() { once.Do(func() { close(authenticated) }) }
@@ -461,12 +509,11 @@ func (s *Server) acceptKCP() {
 				authenticate()
 				s.accounts.ReleaseSession(session)
 				session.Close()
-				conn.Close()
-				<-s.sessionSlots
 				s.sessionsMu.Lock()
 				delete(s.sessions, session)
 				s.sessionsMu.Unlock()
 			}()
+
 			go func() {
 				timer := time.NewTimer(20 * time.Second)
 				defer timer.Stop()
@@ -477,6 +524,7 @@ func (s *Server) acceptKCP() {
 				case <-s.ctx.Done():
 				}
 			}()
+
 			for {
 				stream, e := session.AcceptStream()
 				if e != nil {

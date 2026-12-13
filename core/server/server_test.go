@@ -19,7 +19,7 @@ import (
 )
 
 func fixtureConfig() Config {
-	return Config{Listen: "127.0.0.1:0", Domain: "tunnel.example.invalid", Nameserver: "ns1.example.invalid", UUID: "11111111-1111-1111-1111-111111111111"}
+	return Config{Listen: "127.0.0.1:0", AltListen: "127.0.0.1:0", Domain: "tunnel.example.invalid", Nameserver: "ns1.example.invalid", UUID: "11111111-1111-1111-1111-111111111111"}
 }
 func runFixture(t *testing.T, s *Server) {
 	t.Helper()

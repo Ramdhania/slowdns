@@ -7,5 +7,11 @@
   "apiToken": "GANTI_DENGAN_TOKEN_ACAK_PANJANG",
   "stateFile": "/etc/dns-vless-server/bot_state.json",
   "defaultQtype": "SPF",
-  "defaultResolver": "1.1.1.1:53"
+  "defaultResolver": "112.215.198.248:53",
+  "maxdnsMode": "SPF",
+  "maxdnsResolver": "112.215.198.248:53",
+  "maxdnsPort": 443,
+  "maxdnsPath": "/vless",
+  "maxdnsNet": "ws",
+  "maxdnsTls": true
 }

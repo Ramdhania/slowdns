@@ -4,6 +4,8 @@
   "domain": "dnstt.domainkamu.com",
   "nameserver": "dns.domainkamu.com",
   "accountsFile": "/etc/dns-vless-server/accounts.json",
+  "privKeyFile": "/etc/dns-vless-server/server.key",
+  "pubKeyFile": "/etc/dns-vless-server/server.pub",
   "apiListen": "127.0.0.1:8089",
   "apiToken": "GANTI_DENGAN_TOKEN_ACAK_PANJANG",
   "maxUDP": 1232,

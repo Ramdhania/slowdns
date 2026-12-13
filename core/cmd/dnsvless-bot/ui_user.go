@@ -10,6 +10,55 @@ import (
 	"time"
 )
 
+func (b *Bot) showUserBotClosed(chatID, msgID int64) {
+	text := "🔒 <b>BOT SEDANG MODE PRIVAT</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Saat ini akses publik bot sedang <b>dinonaktifkan</b> oleh Admin.\n" +
+		"Hanya Admin yang dapat menggunakan bot untuk sementara waktu.\n\n" +
+		"Silakan coba kembali nanti."
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "🔄 Cek Status Akses", CallbackData: "u:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showUserForceJoinScreen(chatID, msgID int64, statuses []forceJoinStatus) {
+	var sb strings.Builder
+	sb.WriteString("📣 <b>WAJIB JOIN CHANNEL / GRUP</b>\n")
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString("Sebelum menggunakan bot, silakan bergabung terlebih dahulu ke seluruh channel/grup berikut:\n\n")
+
+	var rows [][]tgButton
+	for i, st := range statuses {
+		icon := "❌"
+		label := "Belum Join"
+		if st.Joined {
+			icon = "✅"
+			label = "Sudah Join"
+		}
+		sb.WriteString(fmt.Sprintf("%d. %s <b>%s</b> <i>(%s)</i>\n",
+			i+1, icon, html.EscapeString(st.Channel.Title), label))
+		if !st.Joined && st.Channel.URL != "" {
+			rows = append(rows, []tgButton{
+				{
+					Text: "📢 Join " + st.Channel.Title,
+					URL:  st.Channel.URL,
+				},
+			})
+		}
+	}
+
+	sb.WriteString("\n━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString("Setelah bergabung semua, tekan tombol <b>Cek Ulang</b> di bawah ini:")
+
+	rows = append(rows, []tgButton{
+		{Text: "✅ Saya Sudah Join (Cek Ulang)", CallbackData: "u:fsub:check"},
+	})
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
 func (b *Bot) showUserHome(chatID, msgID int64, user BotUser) {
 	b.clearPending(user.ID)
 	cfg := b.store.Settings()
@@ -21,6 +70,9 @@ func (b *Bot) showUserHome(chatID, msgID int64, user BotUser) {
 	sb.WriteString(fmt.Sprintf("🆔 ID Telegram : <code>%d</code>\n", user.ID))
 	if b.isAdmin(user.ID) {
 		sb.WriteString("🎟 Kuota Buat Akun : <b>Unlimited (Mode Admin)</b>\n")
+		if !cfg.IsPublicAccess() {
+			sb.WriteString("⚠️ <i>Info: Akses Bot sedang OFF (hanya Admin).</i>\n")
+		}
 	} else {
 		sb.WriteString(fmt.Sprintf("🎟 Kuota Buat Akun : <b>%d</b> tersisa <i>(%d/%d terpakai)</i>\n",
 			user.RemainingSlots(), user.SlotUsed, user.SlotLimit))
@@ -147,6 +199,7 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 	var resp struct {
 		Domain     string      `json:"domain"`
 		Nameserver string      `json:"nameserver"`
+		PublicKey  string      `json:"publicKey"`
 		Account    AccountView `json:"account"`
 	}
 	err := b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
@@ -182,7 +235,11 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 	if err := b.store.RecordAccountCreated(resp.Account.UUID, resp.Account.Name, user, !isAdm); err != nil {
 		log.Printf("RecordAccountCreated error: %v", err)
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, b.cfg.DefaultQType, "✅ AKUN BERHASIL DIBUAT")
+	defaultMode := "MAXDNS"
+	if resp.PublicKey == "" {
+		defaultMode = b.cfg.DefaultQType
+	}
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, defaultMode, "✅ AKUN BERHASIL DIBUAT")
 }
 
 func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
@@ -190,6 +247,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 	var resp struct {
 		Domain     string        `json:"domain"`
 		Nameserver string        `json:"nameserver"`
+		PublicKey  string        `json:"publicKey"`
 		Accounts   []AccountView `json:"accounts"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
@@ -223,8 +281,12 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 		return
 	}
 
+	defaultMode := "MAXDNS"
+	if resp.PublicKey == "" {
+		defaultMode = b.cfg.DefaultQType
+	}
 	if len(mine) == 1 {
-		b.renderUserAccountDetail(chatID, msgID, mine[0], resp.Domain, resp.Nameserver, b.cfg.DefaultQType, "📋 DETAIL AKUN SAYA")
+		b.renderUserAccountDetail(chatID, msgID, mine[0], resp.Domain, resp.Nameserver, resp.PublicKey, defaultMode, "📋 DETAIL AKUN SAYA")
 		return
 	}
 
@@ -247,7 +309,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 		rows = append(rows, []tgButton{
 			{
 				Text:         fmt.Sprintf("%s %s (%s)", formatShortStatusIcon(a.Status), a.Name, quotaStr),
-				CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType,
+				CallbackData: "u:acc:" + a.UUID + ":" + defaultMode,
 			},
 		})
 	}
@@ -262,7 +324,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
-func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, qtype string) {
+func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, modeOrQType string) {
 	ow, ok := b.store.GetOwner(uuid)
 	if !ok || (ow.OwnerID != user.ID && !b.isAdmin(user.ID)) {
 		b.renderScreen(chatID, msgID,
@@ -275,6 +337,7 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, qty
 	var resp struct {
 		Domain     string      `json:"domain"`
 		Nameserver string      `json:"nameserver"`
+		PublicKey  string      `json:"publicKey"`
 		Account    AccountView `json:"account"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
@@ -284,14 +347,21 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, qty
 		)
 		return
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, qtype, "📋 DETAIL AKUN SAYA")
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, modeOrQType, "📋 DETAIL AKUN SAYA")
 }
 
-func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, qtype, title string) {
-	if qtype == "" {
-		qtype = b.cfg.DefaultQType
+func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, pubKey, modeOrQType, title string) {
+	mode := strings.ToUpper(strings.TrimSpace(modeOrQType))
+	if mode == "" {
+		if pubKey != "" {
+			mode = "MAXDNS"
+		} else {
+			mode = b.cfg.DefaultQType
+		}
 	}
-	qtype = strings.ToUpper(qtype)
+	if mode == "MAXDNS" && pubKey == "" {
+		mode = b.cfg.DefaultQType
+	}
 
 	ipText := fmt.Sprintf("%d / Unlimited", a.ActiveSessions)
 	if a.MaxIP > 0 {
@@ -318,7 +388,20 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		)
 	}
 
-	uri := b.buildProfileURI(a, domain, ns, qtype)
+	pubKeyBlock := ""
+	if pubKey != "" {
+		pubKeyBlock = fmt.Sprintf("• 🔐 Public Key : <code>%s</code>\n", html.EscapeString(pubKey))
+	}
+
+	var linkTitle, uri string
+	if mode == "MAXDNS" {
+		linkTitle = "Link App MaxDNS (tap untuk salin):"
+		uri = b.buildMaxDNSURI(a, domain, ns, pubKey)
+	} else {
+		linkTitle = fmt.Sprintf("Link App DeemXray&amp;DnsVlessL / %s (tap untuk salin):", html.EscapeString(mode))
+		uri = b.buildProfileURI(a, domain, ns, mode)
+	}
+
 	text := fmt.Sprintf(
 		"<b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
@@ -332,8 +415,8 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🌍 Domain Tunnel : <code>%s</code>\n"+
 			"• 🧭 Nameserver : <code>%s</code>\n"+
-			"• ⚙️ QTYPE Aktif : <b>%s</b>\n\n"+
-			"🔗 <b>Link Config (tap untuk salin):</b>\n"+
+			"%s\n"+
+			"🔗 <b>%s</b>\n"+
 			"<code>%s</code>",
 		title,
 		html.EscapeString(a.Name),
@@ -344,33 +427,50 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
 		html.EscapeString(domain),
 		html.EscapeString(ns),
-		html.EscapeString(qtype),
+		pubKeyBlock,
+		linkTitle,
 		html.EscapeString(uri),
 	)
 
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{
-				{Text: qtypeBtnLabel("SPF", qtype), CallbackData: "u:acc:" + a.UUID + ":SPF"},
-				{Text: qtypeBtnLabel("TXT", qtype), CallbackData: "u:acc:" + a.UUID + ":TXT"},
-				{Text: qtypeBtnLabel("NULL", qtype), CallbackData: "u:acc:" + a.UUID + ":NULL"},
-			},
-			{
-				{Text: qtypeBtnLabel("URI", qtype), CallbackData: "u:acc:" + a.UUID + ":URI"},
-				{Text: qtypeBtnLabel("CAA", qtype), CallbackData: "u:acc:" + a.UUID + ":CAA"},
-				{Text: qtypeBtnLabel("DNSKEY", qtype), CallbackData: "u:acc:" + a.UUID + ":DNSKEY"},
-			},
-			{
-				{Text: "🔄 Refresh Kuota", CallbackData: "u:acc:" + a.UUID + ":" + qtype},
-				{Text: "📖 Tutorial", CallbackData: "u:tutorial"},
-			},
-			{
-				{Text: "📋 Daftar Akun", CallbackData: "u:detail"},
-				{Text: "🔙 Menu Utama", CallbackData: "u:home"},
-			},
-		},
+	var rows [][]tgButton
+	if pubKey != "" {
+		maxLabel := "⚡ App MaxDNS"
+		dnsttLabel := "🔗 App DeemXray&DnsVlessL"
+		if mode == "MAXDNS" {
+			maxLabel = "✅ App MaxDNS"
+		} else {
+			dnsttLabel = "✅ App DeemXray&DnsVlessL"
+		}
+		rows = append(rows, []tgButton{
+			{Text: maxLabel, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
+			{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
+		})
 	}
-	b.renderScreen(chatID, msgID, text, kb)
+	if mode != "MAXDNS" {
+		rows = append(rows,
+			[]tgButton{
+				{Text: qtypeBtnLabel("SPF", mode), CallbackData: "u:acc:" + a.UUID + ":SPF"},
+				{Text: qtypeBtnLabel("TXT", mode), CallbackData: "u:acc:" + a.UUID + ":TXT"},
+				{Text: qtypeBtnLabel("NULL", mode), CallbackData: "u:acc:" + a.UUID + ":NULL"},
+			},
+			[]tgButton{
+				{Text: qtypeBtnLabel("URI", mode), CallbackData: "u:acc:" + a.UUID + ":URI"},
+				{Text: qtypeBtnLabel("CAA", mode), CallbackData: "u:acc:" + a.UUID + ":CAA"},
+				{Text: qtypeBtnLabel("DNSKEY", mode), CallbackData: "u:acc:" + a.UUID + ":DNSKEY"},
+			},
+		)
+	}
+	rows = append(rows,
+		[]tgButton{
+			{Text: "🔄 Refresh Kuota", CallbackData: "u:acc:" + a.UUID + ":" + mode},
+			{Text: "📖 Tutorial", CallbackData: "u:tutorial"},
+		},
+		[]tgButton{
+			{Text: "📋 Daftar Akun", CallbackData: "u:detail"},
+			{Text: "🔙 Menu Utama", CallbackData: "u:home"},
+		},
+	)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func qtypeBtnLabel(item, active string) string {
@@ -386,13 +486,13 @@ func (b *Bot) showUserTutorial(chatID, msgID int64) {
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"<b>1. Buat &amp; Salin Config</b>\n" +
 		"• Buka menu <b>➕ Buat Akun</b> atau <b>📋 Detail Akun</b>.\n" +
-		"• Tap pada link <code>dnstt://...</code> untuk menyalin otomatis.\n\n" +
+		"• Pilih format sesuai aplikasi Anda: <b>⚡ App MaxDNS</b> untuk link <code>maxdns://...</code> atau <b>🔗 App DeemXray&amp;DnsVlessL</b> untuk link <code>dnstt://...</code>.\n" +
+		"• Tap pada link config untuk menyalin otomatis.\n\n" +
 		"<b>2. Import ke Aplikasi Client</b>\n" +
-		"• Buka aplikasi DNS-VLESS / DeemXray (gunakan <b>Mode 2</b>).\n" +
-		"• Pilih menu <b>Import dari Clipboard / URI</b>, lalu tempel link yang sudah disalin.\n\n" +
-		"<b>3. Pilih QTYPE &amp; DNS Resolver Terbaik</b>\n" +
-		"• Default QTYPE yang disarankan: <b>" + html.EscapeString(b.cfg.DefaultQType) + "</b> atau <b>TXT</b>.\n" +
-		"• Jika koneksi lambat atau tidak tersambung di operator tertentu, coba ganti QTYPE di menu <b>Detail Akun</b> (SPF / TXT / NULL / URI / CAA / DNSKEY) atau ubah resolver ke <code>1.1.1.1:53</code> / <code>8.8.8.8:53</code>.\n\n" +
+		"• Buka aplikasi client Anda, pilih <b>Import dari Clipboard / URI</b>, lalu tempel link yang disalin.\n" +
+		"• Untuk client Mode 2 tanpa Public Key, pastikan mode diset ke <b>Mode 2</b>.\n\n" +
+		"<b>3. Optimasi Koneksi</b>\n" +
+		"• Jika memakai format <code>dnstt://</code> dan koneksi lambat di operator tertentu, coba ganti QTYPE di menu <b>Detail Akun</b> (SPF / TXT / NULL / URI / CAA / DNSKEY) atau gunakan resolver default <code>112.215.198.248:53</code> atau alternatif <code>1.1.1.1:53</code> / <code>8.8.8.8:53</code>.\n\n" +
 		"<b>4. Ketentuan Pemakaian</b>\n" +
 		fmt.Sprintf("• 🌐 Limit IP aktif: <b>%s</b>\n", formatLimitIPText(cfg.MaxIP)) +
 		fmt.Sprintf("• 💾 Limit Kuota: <b>%s</b>\n", formatQuotaGBText(cfg.QuotaGB)) +

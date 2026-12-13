@@ -561,7 +561,7 @@ func isPlainSmuxHeader(hdr [2]byte) bool {
 // negotiateSessionConn inspects the first 2 bytes of the KCP stream to transparently
 // support both Plain Mode 2 (smux v1/v2) and Noise PublicKey (smux v1/v2) on the same port.
 func (s *Server) negotiateSessionConn(raw net.Conn) (conn net.Conn, smuxVersion int, isNoise bool, err error) {
-	_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = raw.SetDeadline(time.Now().Add(35 * time.Second))
 	var hdr [2]byte
 	if _, err = io.ReadFull(raw, hdr[:]); err != nil {
 		return nil, 0, false, err

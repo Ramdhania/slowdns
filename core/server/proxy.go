@@ -4,6 +4,7 @@ import (
 	"context"
 	"dnsvlesslite/turbotunnel"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -41,9 +42,19 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 	if e != nil {
 		return nil, errors.New("target format")
 	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !publicIPv4(ip) || (s.self != nil && s.self.Equal(ip)) {
+			return nil, errors.New("target policy: " + host)
+		}
+		conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.To4().String(), port))
+		if err != nil {
+			return nil, fmt.Errorf("target connect %s: %w", address, err)
+		}
+		return conn, nil
+	}
 	ips, e := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if e != nil {
-		return nil, errors.New("target resolution")
+		return nil, fmt.Errorf("target resolution %s: %w", host, e)
 	}
 	var last error
 	for _, ip := range ips {
@@ -60,9 +71,9 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 		last = e
 	}
 	if last != nil {
-		return nil, errors.New("target connect")
+		return nil, fmt.Errorf("target connect %s: %w", address, last)
 	}
-	return nil, errors.New("target policy")
+	return nil, errors.New("target policy: " + host)
 }
 
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
@@ -79,6 +90,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	}
 	if firstByte != 0 {
 		s.stats.authFail.Add(1)
+		s.setLastAuthErr(fmt.Errorf("unexpected first byte 0x%02x", firstByte))
 		return
 	}
 	header := make([]byte, 17)
@@ -91,6 +103,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	acc, authErr := s.accounts.AuthenticateSession(rawUUID, sess, clientID)
 	if authErr != nil {
 		s.stats.authFail.Add(1)
+		s.setLastAuthErr(authErr)
 		if errors.Is(authErr, ErrIPLimitExceeded) ||
 			errors.Is(authErr, ErrAccountExpired) ||
 			errors.Is(authErr, ErrQuotaExceeded) ||
@@ -106,17 +119,44 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 			return
 		}
 	}
-	var request [4]byte
-	if _, e := io.ReadFull(rw, request[:]); e != nil {
+
+	var cmdBuf [1]byte
+	if _, e := io.ReadFull(rw, cmdBuf[:]); e != nil {
 		return
 	}
-	command := request[0]
-	port := int(request[1])<<8 | int(request[2])
-	if port == 0 || (command != 1 && command != 2) {
+	command := cmdBuf[0]
+
+	// Command 3: Xray/sing-box VLESS Mux / XUDP (used for UDP DNS & multiplexed traffic)
+	if command == 3 {
+		p.authenticated.Store(true)
+		authenticate()
+		s.stats.authOK.Add(1)
+		s.stats.mux.Add(1)
+		if _, e := rw.Write([]byte{0, 0}); e != nil {
+			return
+		}
+		s.handleMux(rw, acc)
+		return
+	}
+
+	if command != 1 && command != 2 {
+		s.stats.dropped.Add(1)
+		s.setLastDropReason(fmt.Sprintf("unsupported vless command %d", command))
+		return
+	}
+
+	var reqRest [3]byte
+	if _, e := io.ReadFull(rw, reqRest[:]); e != nil {
+		return
+	}
+	port := int(reqRest[0])<<8 | int(reqRest[1])
+	if port == 0 {
+		s.stats.dropped.Add(1)
+		s.setLastDropReason("vless port 0")
 		return
 	}
 	size := 0
-	switch request[3] {
+	switch reqRest[2] {
 	case 1:
 		size = 4
 	case 2:
@@ -129,8 +169,12 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 			return
 		}
 	case 3:
+		s.stats.dropped.Add(1)
+		s.setLastDropReason("ipv6 target rejected (ipv4-only)")
 		return
 	default:
+		s.stats.dropped.Add(1)
+		s.setLastDropReason(fmt.Sprintf("unsupported atyp %d", reqRest[2]))
 		return
 	}
 	raw := make([]byte, size)
@@ -138,7 +182,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 		return
 	}
 	host := string(raw)
-	if request[3] == 1 {
+	if reqRest[2] == 1 {
 		host = net.IP(raw).String()
 	}
 	if strings.ContainsAny(host, "\x00\r\n") || len(host) > 253 {
@@ -156,6 +200,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	remote, e := s.dial(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
 	if e != nil {
 		s.stats.connectFail.Add(1)
+		s.setLastConnectErr(e)
 		return
 	}
 	s.connectionsMu.Lock()
@@ -181,8 +226,8 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 		return
 	}
 	s.stats.tcp.Add(1)
-	_ = rw.SetDeadline(time.Now().Add(5 * time.Minute))
-	_ = remote.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = rw.SetDeadline(time.Now().Add(10 * time.Minute))
+	_ = remote.SetDeadline(time.Now().Add(10 * time.Minute))
 	done := make(chan struct{})
 	go func() {
 		_, err := s.copyWithQuota(remote, rw, acc, &s.stats.tx)

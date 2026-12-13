@@ -19,7 +19,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
 }
 
 type dnsJob struct {
@@ -60,6 +60,9 @@ type Server struct {
 	lastTLSErr                          string
 	lastWSErr                           string
 	lastNoiseErr                        string
+	lastAuthErr                         string
+	lastConnectErr                      string
+	lastDropReason                      string
 	lastPeerBudget                      atomic.Int64
 	dial                                func(context.Context, string, string) (net.Conn, error)
 }
@@ -230,22 +233,55 @@ func (s *Server) setLastNoiseErr(err error) {
 	s.diagMu.Unlock()
 }
 
+func (s *Server) setLastAuthErr(err error) {
+	if err == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastAuthErr = err.Error()
+	s.diagMu.Unlock()
+}
+
+func (s *Server) setLastConnectErr(err error) {
+	if err == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastConnectErr = err.Error()
+	s.diagMu.Unlock()
+}
+
+func (s *Server) setLastDropReason(reason string) {
+	if reason == "" {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastDropReason = reason
+	s.diagMu.Unlock()
+}
+
 func (s *Server) Diagnostics() map[string]any {
 	s.diagMu.RLock()
 	tlsErr := s.lastTLSErr
 	wsErr := s.lastWSErr
 	noiseErr := s.lastNoiseErr
+	authErr := s.lastAuthErr
+	connErr := s.lastConnectErr
+	dropReason := s.lastDropReason
 	s.diagMu.RUnlock()
 	tlsMode := "self-signed"
 	if s.cfg.TLSCertFile != "" {
 		tlsMode = "custom-cert"
 	}
 	return map[string]any{
-		"tlsMode":        tlsMode,
-		"lastPeerBudget": s.lastPeerBudget.Load(),
-		"lastTLSError":   tlsErr,
-		"lastWSError":    wsErr,
-		"lastNoiseError": noiseErr,
+		"tlsMode":          tlsMode,
+		"lastPeerBudget":   s.lastPeerBudget.Load(),
+		"lastTLSError":     tlsErr,
+		"lastWSError":      wsErr,
+		"lastNoiseError":   noiseErr,
+		"lastAuthError":    authErr,
+		"lastConnectError": connErr,
+		"lastDropReason":   dropReason,
 	}
 }
 
@@ -268,6 +304,8 @@ func (s *Server) Snapshot() map[string]int64 {
 		"tlsFailed":            s.stats.tlsFail.Load(),
 		"wsStreams":            s.stats.wsOK.Load(),
 		"wsFailed":             s.stats.wsFail.Load(),
+		"muxStreams":           s.stats.mux.Load(),
+		"droppedStreams":       s.stats.dropped.Load(),
 		"tcpStreams":           s.stats.tcp.Load(),
 		"udpStreams":           s.stats.udp.Load(),
 		"udpTX":                s.stats.udpTX.Load(),
@@ -556,12 +594,20 @@ func (s *Server) acceptKCP() {
 				// Lift the unauthenticated 512-byte DNS response cap once Noise NK handshake
 				// succeeds so inner TLS ServerHello + Certificate can be delivered without TC deadlock.
 				p.authenticated.Store(true)
+				// Prevent KCP retransmission storms on DNSTT/MaxDNS over high-RTT operator resolvers
+				// while leaving Mode 2 (plain) KCP tuning completely untouched.
+				conn.SetNoDelay(0, 40, 0, 1)
+				noiseWin := s.cfg.Window
+				if noiseWin > 256 {
+					noiseWin = 256
+				}
+				conn.SetWindowSize(noiseWin, noiseWin)
 			}
 
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
-			cfg.KeepAliveTimeout = 90 * time.Second
+			cfg.KeepAliveTimeout = 35 * time.Second
 			cfg.MaxReceiveBuffer = 8 * 1024 * 1024
 			cfg.MaxStreamBuffer = 1024 * 1024
 			session, e := smux.Server(sessionConn, cfg)

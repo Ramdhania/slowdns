@@ -292,6 +292,18 @@ func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
 	if !bytes.Equal(caa, wantCAA) {
 		t.Fatalf("CAA RDATA mismatch: got %q want %q", caa, wantCAA)
 	}
+	// Long payload (>39 bytes -> >63 base32 chars) must be split into <=63-char labels separated by '.'
+	longPayload := bytes.Repeat([]byte{0xab}, 80)
+	longCAA := encodeRData(257, longPayload)
+	caaVal := string(longCAA[7:])
+	if !strings.HasSuffix(caaVal, ".x") {
+		t.Fatalf("long CAA missing .x suffix: %q", caaVal)
+	}
+	for _, lbl := range strings.Split(caaVal, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			t.Fatalf("invalid CAA label length %d in %q", len(lbl), caaVal)
+		}
+	}
 
 	uri := encodeRData(256, payload)
 	wantURI := append([]byte{0, 10, 0, 1}, []byte("https://x/"+b32Str)...)

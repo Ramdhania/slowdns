@@ -175,8 +175,14 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, qtype uint16) []byte
 		if offset > len(answer.Data) {
 			return nil
 		}
-		val := bytes.TrimSuffix(answer.Data[offset:], []byte(".x"))
-		payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(val)))
+		val := answer.Data[offset:]
+		if bytes.Equal(val, []byte("x")) {
+			payload = nil
+		} else {
+			val = bytes.TrimSuffix(val, []byte(".x"))
+			val = bytes.ReplaceAll(val, []byte("."), nil)
+			payload, err = base32Encoding.DecodeString(string(bytes.ToUpper(val)))
+		}
 
 	default:
 		return nil

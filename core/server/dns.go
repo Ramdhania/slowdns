@@ -35,8 +35,25 @@ func encodeRData(q uint16, p []byte) []byte {
 		return append([]byte{1, 0, 3, 253}, p...)
 	case 256: // URI (MaxDNS / EmbengDNS format): priority(10), weight(1), "https://x/" + base32
 		return append([]byte{0, 10, 0, 1}, []byte("https://x/"+strings.ToLower(b32.EncodeToString(p)))...)
-	case 257: // CAA (MaxDNS / EmbengDNS / CUSTOM mode format): flags(0), taglen(5), "issue", base32 + ".x"
-		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(strings.ToLower(b32.EncodeToString(p))+".x")...)
+	case 257: // CAA (MaxDNS / EmbengDNS / CUSTOM mode format): flags(0), taglen(5), "issue", 63-char dot-separated base32 + ".x"
+		enc := strings.ToLower(b32.EncodeToString(p))
+		if enc == "" {
+			return []byte{0, 5, 'i', 's', 's', 'u', 'e', 'x'}
+		}
+		var sb strings.Builder
+		sb.Grow(len(enc) + len(enc)/63 + 2)
+		for i := 0; i < len(enc); i += 63 {
+			if i > 0 {
+				sb.WriteByte('.')
+			}
+			end := i + 63
+			if end > len(enc) {
+				end = len(enc)
+			}
+			sb.WriteString(enc[i:end])
+		}
+		sb.WriteString(".x")
+		return append([]byte{0, 5, 'i', 's', 's', 'u', 'e'}, []byte(sb.String())...)
 	}
 	return nil
 }
@@ -105,6 +122,9 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 		binary.BigEndian.PutUint16(data[5:7], uint16(len(p)))
 		copy(data[7:], p)
 		return []dns.RR{{Name: qname, Type: 65, Class: 1, TTL: 60, Data: data}}
+
+	case 257: // CAA with TTL=60 for resolver/MaxDNS CUSTOM compatibility
+		return []dns.RR{{Name: qname, Type: 257, Class: 1, TTL: 60, Data: encodeRData(257, p)}}
 
 	default:
 		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: encodeRData(q, p)}}

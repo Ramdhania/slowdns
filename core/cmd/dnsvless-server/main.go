@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.3.4-multi-pubkey-mux"
+const version = "0.3.5-multi-pubkey-stable"
 
 func main() { os.Exit(run()) }
 

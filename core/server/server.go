@@ -19,7 +19,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, dnsRedirected, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
 }
 
 type dnsJob struct {
@@ -306,6 +306,7 @@ func (s *Server) Snapshot() map[string]int64 {
 		"wsFailed":             s.stats.wsFail.Load(),
 		"muxStreams":           s.stats.mux.Load(),
 		"droppedStreams":       s.stats.dropped.Load(),
+		"dnsRedirected":        s.stats.dnsRedirected.Load(),
 		"tcpStreams":           s.stats.tcp.Load(),
 		"udpStreams":           s.stats.udp.Load(),
 		"udpTX":                s.stats.udpTX.Load(),
@@ -571,7 +572,7 @@ func (s *Server) acceptKCP() {
 				s.connectionsMu.Unlock()
 			}()
 
-			sessionConn, smuxVer, isNoise, negErr := s.negotiateSessionConn(conn)
+			sessionConn, smuxVer, isNoise, negErr := s.negotiateSessionConn(conn, p)
 			if negErr != nil {
 				if isNoise {
 					s.stats.noiseFail.Add(1)
@@ -591,25 +592,32 @@ func (s *Server) acceptKCP() {
 			}
 			if isNoise {
 				s.stats.noiseOK.Add(1)
-				// Lift the unauthenticated 512-byte DNS response cap once Noise NK handshake
-				// succeeds so inner TLS ServerHello + Certificate can be delivered without TC deadlock.
 				p.authenticated.Store(true)
-				// Prevent KCP retransmission storms on DNSTT/MaxDNS over high-RTT operator resolvers
-				// while leaving Mode 2 (plain) KCP tuning completely untouched.
-				conn.SetNoDelay(0, 40, 0, 1)
+				// Keep KCP fast-retransmit enabled (nodelay=1, interval=20ms, resend=2, nc=1)
+				// so packet drops on operator resolvers recover immediately instead of stalling,
+				// while capping window at 512 to avoid flooding DNS queues.
+				conn.SetNoDelay(1, 20, 2, 1)
 				noiseWin := s.cfg.Window
-				if noiseWin > 256 {
-					noiseWin = 256
+				if noiseWin > 512 {
+					noiseWin = 512
 				}
 				conn.SetWindowSize(noiseWin, noiseWin)
 			}
 
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
-			cfg.KeepAliveInterval = 10 * time.Second
-			cfg.KeepAliveTimeout = 35 * time.Second
-			cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-			cfg.MaxStreamBuffer = 1024 * 1024
+			cfg.KeepAliveInterval = 15 * time.Second
+			cfg.KeepAliveTimeout = 90 * time.Second
+			if isNoise {
+				// Use 2 KB smux frames on Noise tunnels so KeepAlive pings, DNS replies,
+				// and TLS handshakes interleave smoothly instead of stalling behind 32 KB chunks.
+				cfg.MaxFrameSize = 2048
+				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+				cfg.MaxStreamBuffer = 256 * 1024
+			} else {
+				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+				cfg.MaxStreamBuffer = 1024 * 1024
+			}
 			session, e := smux.Server(sessionConn, cfg)
 			if e != nil {
 				return
@@ -627,7 +635,9 @@ func (s *Server) acceptKCP() {
 			authenticated := make(chan struct{})
 			var once sync.Once
 			authenticate := func() { once.Do(func() { close(authenticated) }) }
+			sessionDone := make(chan struct{})
 			defer func() {
+				close(sessionDone)
 				authenticate()
 				s.accounts.ReleaseSession(session)
 				session.Close()
@@ -647,7 +657,30 @@ func (s *Server) acceptKCP() {
 				case <-authenticated:
 				case <-timer.C:
 					session.Close()
+					return
+				case <-sessionDone:
+					return
 				case <-s.ctx.Done():
+					return
+				}
+
+				// Peer inactivity watchdog: active clients poll at least every 10s, so 40s
+				// of zero DNS packets indicates a disconnected client; free its maxIP slot promptly.
+				idleCheck := time.NewTicker(10 * time.Second)
+				defer idleCheck.Stop()
+				for {
+					select {
+					case <-sessionDone:
+						return
+					case <-s.ctx.Done():
+						return
+					case <-idleCheck.C:
+						last := p.last.Load()
+						if last > 0 && time.Since(time.Unix(0, last)) > 40*time.Second {
+							session.Close()
+							return
+						}
+					}
 				}
 			}()
 

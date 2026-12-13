@@ -211,3 +211,35 @@ func TestNoiseMaxDNSTLSWebSocketAndPlainWebSocketVLESS(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", snap)
 	}
 }
+
+func TestPrivateVPNTunnelDNSRedirectPolicy(t *testing.T) {
+	s, err := New(fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Non-port-53 private/metadata targets must still be strictly rejected.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, blocked := range []string{"10.8.0.1:80", "10.8.0.1:443", "169.254.169.254:80", "127.0.0.1:8089"} {
+		if _, err := s.dialPublic(ctx, "tcp4", blocked); err == nil || !strings.Contains(err.Error(), "target policy") {
+			t.Fatalf("expected target policy rejection for %s, got: %v", blocked, err)
+		}
+	}
+
+	// Port 53 on a private VPN TUN IP (like 10.8.0.1:53) must trigger public DNS redirect
+	// instead of target policy rejection.
+	before := s.Snapshot()["dnsRedirected"]
+	c, err := s.dialPublic(ctx, "udp4", "10.8.0.1:53")
+	if err != nil {
+		if strings.Contains(err.Error(), "target policy") {
+			t.Fatalf("10.8.0.1:53 must redirect instead of target policy error: %v", err)
+		}
+	} else {
+		_ = c.Close()
+	}
+	if s.Snapshot()["dnsRedirected"] != before+1 {
+		t.Fatalf("expected dnsRedirected to increment for 10.8.0.1:53")
+	}
+}

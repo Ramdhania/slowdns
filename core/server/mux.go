@@ -79,7 +79,10 @@ func parseMuxTarget(meta []byte) (netType byte, host string, port int, ok bool) 
 			return 0, "", 0, false
 		}
 		return netType, host, port, true
-	case 3: // IPv6 (rejected by IPv4-only egress policy)
+	case 3: // IPv6: redirect DNS (port 53) to IPv4 public resolver; reject other IPv6
+		if port == 53 && len(rest) >= 16 {
+			return netType, "1.1.1.1", port, true
+		}
 		return netType, "", port, false
 	default:
 		return 0, "", 0, false

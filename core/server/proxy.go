@@ -37,6 +37,19 @@ func publicIPv4(ip net.IP) bool {
 	return true
 }
 
+func (s *Server) dialPublicDNS(ctx context.Context, network string) (net.Conn, error) {
+	s.stats.dnsRedirected.Add(1)
+	var last error
+	for _, resolver := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+		conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, resolver)
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+	}
+	return nil, fmt.Errorf("public dns redirect failed: %w", last)
+}
+
 func (s *Server) dialPublic(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, e := net.SplitHostPort(address)
 	if e != nil {
@@ -44,7 +57,13 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if !publicIPv4(ip) || (s.self != nil && s.self.Equal(ip)) {
-			return nil, errors.New("target policy: " + host)
+			// Android VPN apps (e.g. App MaxDNS) often send DNS queries to their virtual TUN
+			// DNS address (such as 10.8.0.1:53). Safely redirect port 53 to public resolvers
+			// without ever dialing any private/local IP on the VPS.
+			if port == "53" {
+				return s.dialPublicDNS(ctx, network)
+			}
+			return nil, errors.New("target policy: " + address)
 		}
 		conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.To4().String(), port))
 		if err != nil {
@@ -73,7 +92,7 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 	if last != nil {
 		return nil, fmt.Errorf("target connect %s: %w", address, last)
 	}
-	return nil, errors.New("target policy: " + host)
+	return nil, errors.New("target policy: " + address)
 }
 
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
@@ -169,9 +188,13 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 			return
 		}
 	case 3:
-		s.stats.dropped.Add(1)
-		s.setLastDropReason("ipv6 target rejected (ipv4-only)")
-		return
+		if port == 53 {
+			size = 16
+		} else {
+			s.stats.dropped.Add(1)
+			s.setLastDropReason(fmt.Sprintf("ipv6 target rejected port %d", port))
+			return
+		}
 	default:
 		s.stats.dropped.Add(1)
 		s.setLastDropReason(fmt.Sprintf("unsupported atyp %d", reqRest[2]))
@@ -184,6 +207,9 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	host := string(raw)
 	if reqRest[2] == 1 {
 		host = net.IP(raw).String()
+	} else if reqRest[2] == 3 {
+		// Redirect IPv6 DNS (port 53) to public IPv4 DNS resolver.
+		host = "1.1.1.1"
 	}
 	if strings.ContainsAny(host, "\x00\r\n") || len(host) > 253 {
 		return
@@ -245,7 +271,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 }
 
 func (s *Server) copyWithQuota(dst io.Writer, src io.Reader, acc *liveAccount, globalCounter *atomic.Int64) (int64, error) {
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 16*1024)
 	var total int64
 	for {
 		nr, er := src.Read(buf)

@@ -56,6 +56,11 @@ type Server struct {
 	sessions                            map[*smux.Session]bool
 	connectionsMu                       sync.Mutex
 	connections                         map[net.Conn]bool
+	diagMu                              sync.RWMutex
+	lastTLSErr                          string
+	lastWSErr                           string
+	lastNoiseErr                        string
+	lastPeerBudget                      atomic.Int64
 	dial                                func(context.Context, string, string) (net.Conn, error)
 }
 
@@ -197,6 +202,52 @@ func (s *Server) APIAddr() string {
 }
 
 func (s *Server) PublicKeyHex() string { return s.pubKeyHex }
+
+func (s *Server) setLastTLSErr(err error) {
+	if err == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastTLSErr = err.Error()
+	s.diagMu.Unlock()
+}
+
+func (s *Server) setLastWSErr(err error) {
+	if err == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastWSErr = err.Error()
+	s.diagMu.Unlock()
+}
+
+func (s *Server) setLastNoiseErr(err error) {
+	if err == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastNoiseErr = err.Error()
+	s.diagMu.Unlock()
+}
+
+func (s *Server) Diagnostics() map[string]any {
+	s.diagMu.RLock()
+	tlsErr := s.lastTLSErr
+	wsErr := s.lastWSErr
+	noiseErr := s.lastNoiseErr
+	s.diagMu.RUnlock()
+	tlsMode := "self-signed"
+	if s.cfg.TLSCertFile != "" {
+		tlsMode = "custom-cert"
+	}
+	return map[string]any{
+		"tlsMode":        tlsMode,
+		"lastPeerBudget": s.lastPeerBudget.Load(),
+		"lastTLSError":   tlsErr,
+		"lastWSError":    wsErr,
+		"lastNoiseError": noiseErr,
+	}
+}
 
 func (s *Server) Accounts() *AccountManager { return s.accounts }
 
@@ -486,11 +537,25 @@ func (s *Server) acceptKCP() {
 			if negErr != nil {
 				if isNoise {
 					s.stats.noiseFail.Add(1)
+					s.setLastNoiseErr(negErr)
 				}
 				return
 			}
+			if pb := int(p.budget.Load()); pb > 0 {
+				s.lastPeerBudget.Store(int64(pb))
+				safeMTU := pb - 320
+				if safeMTU < 160 {
+					safeMTU = 160
+				}
+				if safeMTU < s.cfg.MTU() {
+					_ = conn.SetMtu(safeMTU)
+				}
+			}
 			if isNoise {
 				s.stats.noiseOK.Add(1)
+				// Lift the unauthenticated 512-byte DNS response cap once Noise NK handshake
+				// succeeds so inner TLS ServerHello + Certificate can be delivered without TC deadlock.
+				p.authenticated.Store(true)
 			}
 
 			cfg := smux.DefaultConfig()
@@ -528,7 +593,7 @@ func (s *Server) acceptKCP() {
 			go func() {
 				authTimeout := 20 * time.Second
 				if isNoise {
-					authTimeout = 35 * time.Second
+					authTimeout = 60 * time.Second
 				}
 				timer := time.NewTimer(authTimeout)
 				defer timer.Stop()

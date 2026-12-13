@@ -13,6 +13,7 @@ type peer struct {
 	id            turbotunnel.ClientID
 	last          atomic.Int64
 	authenticated atomic.Bool
+	budget        atomic.Int32
 	outgoing      chan []byte
 	send          sync.Mutex
 	stash         []byte

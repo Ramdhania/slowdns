@@ -361,11 +361,12 @@ func (s *Server) unwrapStreamTransport(stream net.Conn) (net.Conn, byte, error) 
 	// Optional TLS wrapper (0x16 = TLS ClientHello, e.g. App MaxDNS port 443 tls=1)
 	if first[0] == 0x16 && s.tlsCfg != nil {
 		tlsConn := tls.Server(rw, s.tlsCfg)
-		hsCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+		hsCtx, cancel := context.WithTimeout(s.ctx, 40*time.Second)
 		err := tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if err != nil {
 			s.stats.tlsFail.Add(1)
+			s.setLastTLSErr(err)
 			return nil, 0, err
 		}
 		s.stats.tlsOK.Add(1)
@@ -385,6 +386,7 @@ func (s *Server) unwrapStreamTransport(stream net.Conn) (net.Conn, byte, error) 
 		ws, err := upgradeWebSocket(rw)
 		if err != nil {
 			s.stats.wsFail.Add(1)
+			s.setLastWSErr(err)
 			return nil, 0, err
 		}
 		s.stats.wsOK.Add(1)

@@ -72,6 +72,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"totalAccounts":  totalAcc,
 		"activeAccounts": activeAcc,
 		"onlineSessions": onlineSess,
+		"diagnostics":    s.Diagnostics(),
 		"stats":          s.Snapshot(),
 	})
 }

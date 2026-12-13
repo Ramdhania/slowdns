@@ -67,7 +67,7 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
 	defer stream.Close()
-	_ = stream.SetDeadline(time.Now().Add(25 * time.Second))
+	_ = stream.SetDeadline(time.Now().Add(45 * time.Second))
 
 	rw, firstByte, err := s.unwrapStreamTransport(stream)
 	if err != nil {

@@ -197,6 +197,9 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	for _, packet := range packets {
 		s.hub.feed(p, packet)
 	}
+	if !tcp && budget > 0 {
+		p.budget.Store(int32(budget))
+	}
 	// Never hold the state-map lock while waiting for KCP output.
 	p.send.Lock()
 	defer p.send.Unlock()

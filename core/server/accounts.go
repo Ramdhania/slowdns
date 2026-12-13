@@ -906,3 +906,110 @@ func (m *AccountManager) Save() error {
 	cleanup = false
 	return nil
 }
+
+// ExportRecords returns a sorted snapshot of all account records for backup.
+func (m *AccountManager) ExportRecords() []AccountRecord {
+	m.mu.RLock()
+	records := make([]AccountRecord, 0, len(m.byUUID))
+	for _, acc := range m.byUUID {
+		acc.mu.RLock()
+		rec := AccountRecord{
+			UUID:       acc.uuid,
+			Name:       acc.name,
+			CreatedAt:  acc.createdAt,
+			ExpiresAt:  acc.expiresAt,
+			MaxIP:      acc.maxIP,
+			QuotaBytes: acc.quotaBytes.Load(),
+			UsedBytes:  acc.usedBytes.Load(),
+			Enabled:    acc.enabled.Load(),
+		}
+		acc.mu.RUnlock()
+		records = append(records, rec)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].CreatedAt.Before(records[j].CreatedAt)
+	})
+	return records
+}
+
+// RestoreRecords validates all provided records first, then atomically replaces
+// all in-memory accounts, kicks old sessions, and persists to accounts.json.
+func (m *AccountManager) RestoreRecords(records []AccountRecord) (int, error) {
+	newByRaw := make(map[[16]byte]*liveAccount, len(records))
+	newByUUID := make(map[string]*liveAccount, len(records))
+	newByName := make(map[string]*liveAccount, len(records))
+
+	for i, rec := range records {
+		raw, err := parseUUIDBytes(rec.UUID)
+		if err != nil {
+			return 0, fmt.Errorf("record #%d: %w", i+1, err)
+		}
+		uuidStr := strings.ToLower(strings.TrimSpace(rec.UUID))
+		name := strings.TrimSpace(rec.Name)
+		if name == "" {
+			name = "user-" + uuidStr[:8]
+		}
+		if strings.ContainsAny(name, " /\t\r\n") {
+			return 0, fmt.Errorf("record #%d (%s): account name cannot contain spaces or slashes", i+1, name)
+		}
+		nameKey := strings.ToLower(name)
+		if _, exists := newByUUID[uuidStr]; exists {
+			return 0, fmt.Errorf("record #%d: duplicate uuid %s", i+1, uuidStr)
+		}
+		if _, exists := newByName[nameKey]; exists {
+			return 0, fmt.Errorf("record #%d: duplicate name %s", i+1, name)
+		}
+		createdAt := rec.CreatedAt.UTC()
+		if createdAt.IsZero() {
+			createdAt = time.Now().UTC()
+		}
+		maxIP := rec.MaxIP
+		if maxIP < 0 {
+			maxIP = 0
+		}
+		quotaBytes := rec.QuotaBytes
+		if quotaBytes < 0 {
+			quotaBytes = 0
+		}
+		usedBytes := rec.UsedBytes
+		if usedBytes < 0 {
+			usedBytes = 0
+		}
+
+		acc := &liveAccount{
+			rawUUID:   raw,
+			uuid:      uuidStr,
+			name:      name,
+			createdAt: createdAt,
+			expiresAt: rec.ExpiresAt.UTC(),
+			maxIP:     maxIP,
+		}
+		acc.quotaBytes.Store(quotaBytes)
+		acc.usedBytes.Store(usedBytes)
+		acc.enabled.Store(rec.Enabled)
+
+		newByRaw[raw] = acc
+		newByUUID[uuidStr] = acc
+		newByName[nameKey] = acc
+	}
+
+	m.mu.Lock()
+	oldUUIDs := make([]string, 0, len(m.byUUID))
+	for u := range m.byUUID {
+		oldUUIDs = append(oldUUIDs, u)
+	}
+	m.byRaw = newByRaw
+	m.byUUID = newByUUID
+	m.byName = newByName
+	m.mu.Unlock()
+
+	for _, u := range oldUUIDs {
+		m.KickAccount(u)
+	}
+	if err := m.Save(); err != nil {
+		return len(newByUUID), err
+	}
+	return len(newByUUID), nil
+}

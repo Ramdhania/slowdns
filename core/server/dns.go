@@ -91,9 +91,20 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
 	case 5: // CNAME: base32 labels + zone
 		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, s.zone)}}
 
-	case 64, 65: // SVCB / HTTPS: priority(0) + target base32 labels + zone
+	case 64: // SVCB: priority(0) + target base32 labels + zone
 		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: data}}
+		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 0, Data: data}}
+
+	case 65: // HTTPS (1FT2 mode): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
+		data := make([]byte, 7+len(p))
+		data[0] = 0x00
+		data[1] = 0x01
+		data[2] = 0x00
+		data[3] = 0xff
+		data[4] = 0x00
+		binary.BigEndian.PutUint16(data[5:7], uint16(len(p)))
+		copy(data[7:], p)
+		return []dns.RR{{Name: qname, Type: 65, Class: 1, TTL: 60, Data: data}}
 
 	default:
 		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 0, Data: encodeRData(q, p)}}

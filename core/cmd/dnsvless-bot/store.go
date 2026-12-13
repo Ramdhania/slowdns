@@ -564,3 +564,70 @@ func (s *BotStore) AddAllUsersQuota(addSlots int, excludeAdmins map[int64]bool) 
 	s.mu.Unlock()
 	return count, s.persist(snap)
 }
+
+func (s *BotStore) ExportState() BotState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.saveSnapshotLocked()
+}
+
+func (s *BotStore) RestoreState(loaded BotState) error {
+	if loaded.Users == nil {
+		loaded.Users = make(map[int64]*BotUser)
+	}
+	if loaded.Owners == nil {
+		loaded.Owners = make(map[string]AccountOwner)
+	}
+	if loaded.Settings.DefaultUserSlots <= 0 {
+		loaded.Settings.DefaultUserSlots = 1
+	}
+	if loaded.Settings.PublicAccess == nil {
+		loaded.Settings.PublicAccess = boolPtr(true)
+	}
+	for i := range loaded.Settings.ForceJoinChannels {
+		if strings.TrimSpace(loaded.Settings.ForceJoinChannels[i].ID) == "" {
+			loaded.Settings.ForceJoinChannels[i].ID = randomShortID()
+		}
+	}
+
+	usersCopy := make(map[int64]*BotUser, len(loaded.Users))
+	for id, u := range loaded.Users {
+		if u == nil {
+			continue
+		}
+		cp := *u
+		if cp.ID == 0 {
+			cp.ID = id
+		}
+		if cp.SlotLimit <= 0 {
+			cp.SlotLimit = loaded.Settings.DefaultUserSlots
+		}
+		if cp.SlotUsed < 0 {
+			cp.SlotUsed = 0
+		}
+		usersCopy[id] = &cp
+	}
+
+	ownersCopy := make(map[string]AccountOwner, len(loaded.Owners))
+	for k, v := range loaded.Owners {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(v.UUID))
+		}
+		if key == "" {
+			continue
+		}
+		v.UUID = key
+		ownersCopy[key] = v
+	}
+
+	s.mu.Lock()
+	s.state = BotState{
+		Settings: cloneGlobalSettings(loaded.Settings),
+		Users:    usersCopy,
+		Owners:   ownersCopy,
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}

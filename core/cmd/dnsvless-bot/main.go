@@ -56,10 +56,12 @@ type AccountView struct {
 }
 
 type PendingAction struct {
-	Kind       string
-	TargetID   int64
-	TargetUUID string
-	DraftText  string
+	Kind        string
+	TargetID    int64
+	TargetUUID  string
+	DraftText   string
+	RestoreData *BackupBundle
+	RestoreFile string
 }
 
 type Bot struct {
@@ -129,7 +131,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v3.1 (Dual-Mode PubKey + Anti-Bufferbloat) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v3.4 (Dual-Mode PubKey + 1FT2 + Backup/Restore) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -229,6 +231,12 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 		return
 	}
 	user := b.store.TouchUser(msg.From.ID, msg.From.Username, msg.From.FirstName)
+	if msg.Document != nil && b.isAdmin(user.ID) {
+		if act, ok := b.getPending(user.ID); ok && act.Kind == "admin_restore_file" {
+			b.handleAdminRestoreUpload(msg, user)
+			return
+		}
+	}
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
 		return
@@ -253,7 +261,7 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 		}
 	}
 
-	if act, ok := b.getPending(user.ID); ok && act.Kind != "admin_broadcast_confirm" {
+	if act, ok := b.getPending(user.ID); ok && act.Kind != "admin_broadcast_confirm" && act.Kind != "admin_restore_confirm" {
 		b.handlePendingInput(msg, user, act)
 		return
 	}
@@ -568,6 +576,29 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.clearPending(admin.ID)
 		b.answerCallback(cbID, "Mengirim broadcast...")
 		go b.executeAdminBroadcast(chatID, msgID, act.DraftText)
+
+	case data == "a:backup":
+		b.answerCallback(cbID, "")
+		b.showAdminBackupMenu(chatID, msgID, admin.ID)
+
+	case data == "a:backup:run":
+		b.answerCallback(cbID, "Membuat file backup JSON...")
+		go b.executeAdminBackup(chatID, msgID, admin.ID)
+
+	case data == "a:restore:prompt":
+		b.answerCallback(cbID, "")
+		b.promptAdminRestore(chatID, msgID, admin.ID)
+
+	case data == "a:restore:confirm":
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_restore_confirm" || act.RestoreData == nil {
+			b.answerCallback(cbID, "Sesi restore kedaluwarsa")
+			b.showAdminBackupMenu(chatID, msgID, admin.ID)
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Memulihkan data backup...")
+		b.executeAdminRestore(chatID, msgID, admin.ID, act.RestoreData, act.RestoreFile)
 
 	default:
 		b.answerCallback(cbID, "")

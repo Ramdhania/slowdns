@@ -120,6 +120,15 @@ case "${1:-status}" in
  log) journalctl -u "$SERVICE" -n 60 --no-pager ;;
  restart) "$BIN" -config "$CONFIG" -check; systemctl restart "$SERVICE"; sleep 1; systemctl is-active "$SERVICE" ;;
  pubkey) "$BIN" -config "$CONFIG" -pubkey ;;
+ ssl)
+  shift || true
+  if [[ -x /usr/local/bin/dns-vless-ssl ]]; then
+   /usr/local/bin/dns-vless-ssl "$CONFIG" "$@"
+  else
+   echo "Script SSL belum terpasang. Jalankan: sudo dns-vlessctl update" >&2
+   exit 1
+  fi
+  ;;
  update)
   TMP_UPD=$(mktemp /var/tmp/slowdns-upd.XXXXXX.sh)
   trap 'rm -f "${TMP_UPD:-}"' EXIT
@@ -175,7 +184,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | update | stats | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
+  Server : status | log | restart | update | ssl [--force] | stats | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

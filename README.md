@@ -29,6 +29,7 @@ curl -fL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install
 
 ```bash
 sudo dns-vlessctl update
+sudo dns-vlessctl ssl
 sudo dns-vlessctl status
 sudo dns-vlessctl pubkey
 sudo dns-vlessctl profile maxdns nama

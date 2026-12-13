@@ -359,7 +359,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			mode = b.cfg.DefaultQType
 		}
 	}
-	isMaxMode := mode == "MAXDNS" || mode == "MAX80"
+	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80"
 	if isMaxMode && pubKey == "" {
 		mode = b.cfg.DefaultQType
 		isMaxMode = false
@@ -396,14 +396,22 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	}
 
 	var linkTitle, uri string
-	if mode == "MAX80" {
+	if mode == "MAX1FT2_80" {
 		noTLS := false
-		linkTitle = "Link App MaxDNS Port 80 / No-TLS (tap untuk salin):"
-		uri = b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 80, &noTLS)
+		linkTitle = "Link App MaxDNS 1FT2 / Port 80 No-TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "1ft2", 80, &noTLS)
+	} else if mode == "MAX1FT2" {
+		yesTLS := true
+		linkTitle = "Link App MaxDNS 1FT2 / Port 443 TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "1ft2", 443, &yesTLS)
+	} else if mode == "MAX80" {
+		noTLS := false
+		linkTitle = "Link App MaxDNS SPF / Port 80 No-TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "SPF", 80, &noTLS)
 	} else if mode == "MAXDNS" {
 		yesTLS := true
-		linkTitle = "Link App MaxDNS Port 443 / TLS (tap untuk salin):"
-		uri = b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 443, &yesTLS)
+		linkTitle = "Link App MaxDNS SPF / Port 443 TLS (tap untuk salin):"
+		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "SPF", 443, &yesTLS)
 	} else {
 		linkTitle = fmt.Sprintf("Link App DeemXray&amp;DnsVlessL / %s (tap untuk salin):", html.EscapeString(mode))
 		uri = b.buildProfileURI(a, domain, ns, mode)
@@ -453,17 +461,30 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
 		})
 		if isMaxMode {
-			p80Label := "⚡ Port 80 (No-TLS)"
-			p443Label := "🔒 Port 443 (TLS)"
-			if mode == "MAX80" {
-				p80Label = "✅ Port 80 (No-TLS)"
-			} else {
-				p443Label = "✅ Port 443 (TLS)"
+			spf80 := "⚡ SPF :80"
+			spf443 := "🔒 SPF :443"
+			ft80 := "⚡ 1FT2 :80"
+			ft443 := "🔒 1FT2 :443"
+			switch mode {
+			case "MAX80":
+				spf80 = "✅ SPF :80"
+			case "MAXDNS":
+				spf443 = "✅ SPF :443"
+			case "MAX1FT2_80":
+				ft80 = "✅ 1FT2 :80"
+			case "MAX1FT2":
+				ft443 = "✅ 1FT2 :443"
 			}
-			rows = append(rows, []tgButton{
-				{Text: p80Label, CallbackData: "u:acc:" + a.UUID + ":MAX80"},
-				{Text: p443Label, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
-			})
+			rows = append(rows,
+				[]tgButton{
+					{Text: spf80, CallbackData: "u:acc:" + a.UUID + ":MAX80"},
+					{Text: spf443, CallbackData: "u:acc:" + a.UUID + ":MAXDNS"},
+				},
+				[]tgButton{
+					{Text: ft80, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2_80"},
+					{Text: ft443, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2"},
+				},
+			)
 		}
 	}
 	if !isMaxMode {

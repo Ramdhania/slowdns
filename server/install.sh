@@ -23,6 +23,7 @@ BIN=/usr/local/bin/dns-vless-server
 BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
+SSL_BIN=/usr/local/bin/dns-vless-ssl
 
 fail() { echo "GAGAL: $*" >&2; exit 1; }
 
@@ -52,9 +53,9 @@ esac
 
 for cmd in curl python3 ip tar; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo '==> Memasang dependensi dasar (curl, python3, iproute2, tar, ca-certificates)...'
+    echo '==> Memasang dependensi dasar (curl, python3, iproute2, tar, iptables, ca-certificates)...'
     apt-get update -qq
-    apt-get install -y -qq ca-certificates curl python3 iproute2 tar
+    apt-get install -y -qq ca-certificates curl python3 iproute2 tar iptables
     break
   fi
 done
@@ -398,6 +399,12 @@ for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
   fi
 done
+for tf in "$CONFIG_DIR/tls-cert.pem" "$CONFIG_DIR/tls-key.pem"; do
+  if [[ -f "$tf" ]]; then
+    chown root:dns-vless "$tf"
+    chmod 640 "$tf"
+  fi
+done
 
 install -o root -g root -m 755 "$TMP/dns-vless-server" "${BIN}.new"
 mv -f "${BIN}.new" "$BIN"
@@ -406,6 +413,7 @@ mv -f "${BOT_BIN}.new" "$BOT_BIN"
 
 install -o root -g root -m 755 "$TMP/src/server/dns-vlessctl" "$CTL_BIN"
 install -o root -g root -m 755 "$TMP/src/server/notrack.sh" "$NOTRACK_BIN"
+install -o root -g root -m 755 "$TMP/src/server/setup-ssl.sh" "$SSL_BIN"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
@@ -449,16 +457,39 @@ if [[ "$BOT_READY" == "1" ]]; then
 fi
 
 if [[ "$NONINTERACTIVE" == "0" && "$IS_UPGRADE" == "0" ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-  prompt_read 'UFW aktif. Tambahkan izin UDP+TCP port 53 dan 5300 (tanpa mengubah SSH)? [Y/n]: ' ALLOW
+  prompt_read 'UFW aktif. Tambahkan izin port 53, 5300 (UDP/TCP) dan 80/TCP untuk SSL (tanpa mengubah SSH)? [Y/n]: ' ALLOW
   case "$ALLOW" in
-    n|N|no|NO) echo 'Buka port 53/5300 sendiri sebelum menguji.' ;;
+    n|N|no|NO) echo 'Buka port 53/5300 dan 80/TCP sendiri sebelum menguji.' ;;
     *)
       ufw allow 53/udp comment 'DNS VLESS tunnel'
       ufw allow 53/tcp comment 'DNS VLESS TCP fallback'
       ufw allow 5300/udp comment 'DNS VLESS alias'
       ufw allow 5300/tcp comment 'DNS VLESS alias TCP'
+      ufw allow 80/tcp comment 'DNS VLESS LetsEncrypt'
       ;;
   esac
+fi
+
+# Pemasangan otomatis SSL Let's Encrypt (ECDSA) untuk App MaxDNS Port 443
+SSL_ACTIVE=0
+if [[ "$IS_UPGRADE" == "0" ]]; then
+  echo ""
+  echo "==> Memasang SSL Resmi Let's Encrypt (ECDSA) otomatis untuk $NAMESERVER (App MaxDNS Port 443)..."
+  if "$SSL_BIN" "$CONFIG"; then
+    SSL_ACTIVE=1
+  else
+    echo "==> SSL otomatis dilewati sementara (server tetap aktif). Pastikan record A $NAMESERVER -> $PUBLIC_IP dan port 80 TCP terbuka, lalu jalankan: sudo dns-vlessctl ssl"
+  fi
+else
+  if python3 - "$CONFIG" <<'PY' 2>/dev/null
+import json, os, sys
+c = json.load(open(sys.argv[1]))
+cert, key = c.get("tlsCertFile", ""), c.get("tlsKeyFile", "")
+sys.exit(0 if cert and key and os.path.isfile(cert) and os.path.isfile(key) else 1)
+PY
+  then
+    SSL_ACTIVE=1
+  fi
 fi
 
 printf '\n============================================================\n'
@@ -475,8 +506,14 @@ PUBKEY=$("$BIN" -config "$CONFIG" -pubkey 2>/dev/null || true)
 if [[ -n "$PUBKEY" ]]; then
   printf 'Public Key (Noise/MaxDNS):\n  %s\n\n' "$PUBKEY"
 fi
-printf 'Buka UDP 53 & TCP 53 juga di firewall provider VPS Anda.\n'
+printf 'Buka UDP 53, TCP 53, dan TCP 80 (SSL) di firewall provider VPS Anda.\n'
 printf 'Jangan pasang record AAAA pada host nameserver ini.\n\n'
+
+if [[ "$SSL_ACTIVE" == "1" ]]; then
+  printf "SSL Port 443 : AKTIF (Let's Encrypt ECDSA - %s)\n" "$NAMESERVER"
+else
+  printf 'SSL Port 443 : BELUM AKTIF (jalankan: sudo dns-vlessctl ssl setelah record A & port 80 siap)\n'
+fi
 
 if [[ "$BOT_READY" == "1" ]]; then
   printf 'Bot Telegram : AKTIF (kirim /start ke bot Anda)\n'
@@ -489,6 +526,7 @@ fi
 
 printf '\nPerintah cepat CLI:\n'
 printf '  dns-vlessctl status\n'
+printf "  dns-vlessctl ssl           (pasang / perbarui SSL Let's Encrypt Port 443)\n"
 printf '  dns-vlessctl update        (update langsung dari GitHub tanpa pertanyaan)\n'
 printf '  dns-vlessctl user-add budi 30 2 50\n'
 printf '  dns-vlessctl user-list\n'

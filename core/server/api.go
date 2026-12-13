@@ -13,6 +13,8 @@ import (
 func (s *Server) newAPIServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", s.withAPIAuth(s.handleAPIStatus))
+	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
+	mux.HandleFunc("/api/restore", s.withAPIAuth(s.handleAPIRestore))
 	mux.HandleFunc("/api/bulk/limit", s.withAPIAuth(s.handleAPIBulkLimit))
 	mux.HandleFunc("/api/accounts", s.withAPIAuth(s.handleAPIAccounts))
 	mux.HandleFunc("/api/accounts/", s.withAPIAuth(s.handleAPIAccountItem))
@@ -285,4 +287,46 @@ func writeAccountErr(w http.ResponseWriter, err error) {
 		return
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) handleAPIBackup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":     s.cfg.Domain,
+		"nameserver": s.cfg.Nameserver,
+		"publicKey":  s.PublicKeyHex(),
+		"exportedAt": time.Now().UTC(),
+		"accounts":   s.accounts.ExportRecords(),
+	})
+}
+
+func (s *Server) handleAPIRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+	var req struct {
+		Accounts []AccountRecord `json:"accounts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if req.Accounts == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing accounts array"})
+		return
+	}
+	restored, err := s.accounts.RestoreRecords(req.Accounts)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "restored",
+		"restored": restored,
+	})
 }

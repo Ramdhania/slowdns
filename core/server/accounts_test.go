@@ -194,3 +194,52 @@ func TestAdminHTTPAPIAndBulkOps(t *testing.T) {
 		t.Fatalf("expected deleted=2, got status=%d deleted=%d", resp.StatusCode, delRes.Deleted)
 	}
 }
+
+func TestAccountExportAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts.json")
+	m, err := NewAccountManager(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, err := m.CreateAccount("alice", "", 30, 2, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := m.CreateAccount("bob", "", 15, 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exported := m.ExportRecords()
+	if len(exported) != 2 {
+		t.Fatalf("expected 2 exported records, got %d", len(exported))
+	}
+
+	// Invalid restore must fail without wiping live accounts
+	if _, err := m.RestoreRecords([]AccountRecord{{UUID: "not-a-uuid", Name: "bad"}}); err == nil {
+		t.Fatal("expected error for invalid restore record")
+	}
+	if len(m.ListAccounts()) != 2 {
+		t.Fatalf("live accounts should remain intact after failed restore")
+	}
+
+	// Delete all, then restore exported snapshot
+	if _, err := m.DeleteAllAccounts(); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.ListAccounts()) != 0 {
+		t.Fatal("expected 0 accounts after DeleteAllAccounts")
+	}
+
+	n, err := m.RestoreRecords(exported)
+	if err != nil || n != 2 {
+		t.Fatalf("RestoreRecords failed: n=%d err=%v", n, err)
+	}
+	if _, err := m.GetAccount(a1.UUID); err != nil {
+		t.Fatalf("missing restored alice: %v", err)
+	}
+	if _, err := m.GetAccount(a2.UUID); err != nil {
+		t.Fatalf("missing restored bob: %v", err)
+	}
+}

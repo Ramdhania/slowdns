@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,11 +25,20 @@ type tgUpdate struct {
 	CallbackQuery *tgCallbackQuery `json:"callback_query"`
 }
 
+type tgDocument struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
+}
+
 type tgMessage struct {
-	MessageID int64   `json:"message_id"`
-	From      *tgUser `json:"from"`
-	Chat      tgChat  `json:"chat"`
-	Text      string  `json:"text"`
+	MessageID int64       `json:"message_id"`
+	From      *tgUser     `json:"from"`
+	Chat      tgChat      `json:"chat"`
+	Text      string      `json:"text"`
+	Caption   string      `json:"caption,omitempty"`
+	Document  *tgDocument `json:"document,omitempty"`
 }
 
 type tgCallbackQuery struct {
@@ -367,13 +377,20 @@ func (b *Bot) buildProfileURI(a AccountView, domain, ns, qtype string) string {
 
 
 func (b *Bot) buildMaxDNSURI(a AccountView, domain, ns, pubKey string) string {
-	return b.buildMaxDNSURIWithPort(a, domain, ns, pubKey, 0, nil)
+	return b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "", 0, nil)
 }
 
 func (b *Bot) buildMaxDNSURIWithPort(a AccountView, domain, ns, pubKey string, overridePort int, overrideTLS *bool) string {
+	return b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "", overridePort, overrideTLS)
+}
+
+func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overrideMode string, overridePort int, overrideTLS *bool) string {
 	mode := strings.TrimSpace(b.cfg.MaxDNSMode)
 	if mode == "" {
 		mode = "SPF"
+	}
+	if strings.TrimSpace(overrideMode) != "" {
+		mode = strings.TrimSpace(overrideMode)
 	}
 	resolver := strings.TrimSpace(b.cfg.MaxDNSResolver)
 	if resolver == "" {
@@ -571,4 +588,105 @@ func formatForceJoinBadge(cfg GlobalSettings) string {
 		return "🟡 ON tapi 0 channel (dianggap OFF)"
 	}
 	return fmt.Sprintf("🟢 ON (%d channel/grup)", n)
+}
+
+func (b *Bot) sendDocument(chatID int64, filename string, data []byte, caption string, kb *tgInlineKeyboard) error {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	_ = mw.WriteField("chat_id", fmt.Sprintf("%d", chatID))
+	if caption != "" {
+		_ = mw.WriteField("caption", caption)
+		_ = mw.WriteField("parse_mode", "HTML")
+	}
+	if kb != nil {
+		if kbJSON, err := json.Marshal(kb); err == nil {
+			_ = mw.WriteField("reply_markup", string(kbJSON))
+		}
+	}
+	part, err := mw.CreateFormFile("document", filename)
+	if err != nil {
+		return err
+	}
+	if _, err := part.Write(data); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/sendDocument", b.cfg.BotToken)
+	req, err := http.NewRequest(http.MethodPost, endpoint, &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := b.tgClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(resp.Body)
+	var out struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(raw, &out) == nil && !out.OK {
+		return fmt.Errorf("%s", out.Description)
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (b *Bot) downloadFile(fileID string, maxBytes int64) ([]byte, error) {
+	q := url.Values{}
+	q.Set("file_id", fileID)
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getFile?%s", b.cfg.BotToken, q.Encode())
+	resp, err := b.tgClient.Get(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var info struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+		Result      struct {
+			FilePath string `json:"file_path"`
+			FileSize int64  `json:"file_size"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return nil, err
+	}
+	if !info.OK || info.Result.FilePath == "" {
+		return nil, fmt.Errorf("getFile gagal: %s", info.Description)
+	}
+	if maxBytes > 0 && info.Result.FileSize > maxBytes {
+		return nil, fmt.Errorf("ukuran file terlalu besar (maks %d KB)", maxBytes/1024)
+	}
+
+	dlURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", b.cfg.BotToken, info.Result.FilePath)
+	dlResp, err := b.tgClient.Get(dlURL)
+	if err != nil {
+		return nil, err
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode >= 300 {
+		return nil, fmt.Errorf("gagal unduh file (HTTP %d)", dlResp.StatusCode)
+	}
+	if maxBytes <= 0 {
+		maxBytes = 5 << 20
+	}
+	raw, err := io.ReadAll(io.LimitReader(dlResp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("ukuran file melebihi batas %d MB", maxBytes/(1<<20))
+	}
+	return raw, nil
 }

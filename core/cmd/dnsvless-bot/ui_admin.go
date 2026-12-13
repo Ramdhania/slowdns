@@ -96,8 +96,11 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 				{Text: "📊 Status Server", CallbackData: "a:status"},
 			},
 			{
-				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
+				{Text: "💾 Backup & Restore", CallbackData: "a:backup"},
 				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+			},
+			{
+				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
 			},
 			{
 				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
@@ -1326,6 +1329,10 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 			},
 		}
 		b.sendMessage(chatID, preview, kb)
+
+	case "admin_restore_file":
+		b.sendMessage(chatID, "⚠️ Silakan <b>upload / kirim file backup .json</b> sebagai Document, bukan pesan teks.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:backup"}}}})
 
 	case "admin_acc_add_gb":
 		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)

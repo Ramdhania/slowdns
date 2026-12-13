@@ -120,3 +120,40 @@ func TestParseForceJoinInput(t *testing.T) {
 		t.Fatal("expected error for private invite link without chat ID")
 	}
 }
+
+func TestBotStoreExportAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewBotStore(filepath.Join(dir, "bot_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.TouchUser(1001, "budi", "Budi")
+	if err := st.SetPublicAccess(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddForceJoinChannel("-1001234567890", "Channel Test", "https://t.me/test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetOwner("11111111-1111-1111-1111-111111111111", "acc1", 1001, "budi", "Budi"); err != nil {
+		t.Fatal(err)
+	}
+
+	exported := st.ExportState()
+
+	st2, err := NewBotStore(filepath.Join(dir, "bot_state_restored.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.RestoreState(exported); err != nil {
+		t.Fatal(err)
+	}
+	if st2.Settings().IsPublicAccess() {
+		t.Fatal("expected restored PublicAccess=false")
+	}
+	if len(st2.Settings().ForceJoinChannels) != 1 {
+		t.Fatalf("expected 1 restored channel, got %d", len(st2.Settings().ForceJoinChannels))
+	}
+	if _, ok := st2.GetOwner("11111111-1111-1111-1111-111111111111"); !ok {
+		t.Fatal("expected restored account owner")
+	}
+}

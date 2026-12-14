@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.4.9-multi-pubkey-max4k"
+const version = "0.4.10-dual-max-deemxray"
 
 func main() { os.Exit(run()) }
 

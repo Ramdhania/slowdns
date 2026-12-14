@@ -58,6 +58,42 @@ func encodeRData(q uint16, p []byte) []byte {
 	return nil
 }
 
+// encodeRDataDeem encodes DNS RDATA matching nus.hackdeem.biz.id for App DeemXray & DnsVlessL (dx.<domain>).
+func encodeRDataDeem(q uint16, p []byte) []byte {
+	switch q {
+	case 10: // NULL: raw binary payload
+		return p
+	case 16, 99: // TXT / SPF: length-prefixed raw binary chunks (0x00 when empty)
+		return dns.EncodeRDataTXT(p)
+	case 48: // DNSKEY (DeemXray/hackdeem): flags=0, proto=3, algo=0 + raw binary payload
+		data := make([]byte, 4+len(p))
+		data[0] = 0x00
+		data[1] = 0x00
+		data[2] = 0x03
+		data[3] = 0x00
+		copy(data[4:], p)
+		return data
+	case 256: // URI (DeemXray/hackdeem): priority=10(0x000a), weight=1(0x0001) + TXT-framed UPPERCASE base32
+		txt := dns.EncodeRDataTXT([]byte(b32.EncodeToString(p)))
+		data := make([]byte, 4+len(txt))
+		data[0] = 0x00
+		data[1] = 0x0a
+		data[2] = 0x00
+		data[3] = 0x01
+		copy(data[4:], txt)
+		return data
+	case 257: // CAA (DeemXray/hackdeem): flags=0, taglen=5, tag="issue" + UPPERCASE base32
+		enc := b32.EncodeToString(p)
+		data := make([]byte, 7+len(enc))
+		data[0] = 0x00
+		data[1] = 0x05
+		copy(data[2:7], "issue")
+		copy(data[7:], enc)
+		return data
+	}
+	return encodeRData(q, p)
+}
+
 func encodeBase32DomainName(p []byte, zone dns.Name) []byte {
 	enc := strings.ToLower(b32.EncodeToString(p))
 	var b []byte
@@ -73,7 +109,13 @@ func encodeBase32DomainName(p []byte, zone dns.Name) []byte {
 	return append(b, wireName(zone)...)
 }
 
-func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte) []dns.RR {
+func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool) []dns.RR {
+	if deemMode {
+		switch q {
+		case 10, 16, 48, 99, 256, 257:
+			return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRDataDeem(q, p)}}
+		}
+	}
 	switch q {
 	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
 		if len(p) == 0 {
@@ -147,18 +189,28 @@ func (s *Server) soa() dns.RR {
 }
 
 func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) {
+	id, packets, _, ok := upstreamWithMode(q, zone)
+	return id, packets, ok
+}
+
+func upstreamWithMode(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool, bool) {
 	var id turbotunnel.ClientID
 	prefix, ok := q.TrimSuffix(zone)
 	if !ok || len(prefix) == 0 {
-		return id, nil, false
+		return id, nil, false, false
+	}
+	deemMode := false
+	if len(prefix) >= 2 && bytes.EqualFold(prefix[len(prefix)-1], []byte("dx")) {
+		deemMode = true
+		prefix = prefix[:len(prefix)-1]
 	}
 	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
 	if len(encoded) > 400 {
-		return id, nil, false
+		return id, nil, deemMode, false
 	}
 	decoded, e := b32.DecodeString(string(encoded))
 	if e != nil || len(decoded) < 9 {
-		return id, nil, false
+		return id, nil, deemMode, false
 	}
 	copy(id[:], decoded[:8])
 	b := decoded[8:]
@@ -169,34 +221,34 @@ func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) 
 		if n >= 224 {
 			n -= 224
 			if n > len(b) {
-				return id, nil, false
+				return id, nil, deemMode, false
 			}
 			b = b[n:]
 			continue
 		}
 		if n > len(b) {
-			return id, nil, false
+			return id, nil, deemMode, false
 		}
 		p := b[:n]
 		b = b[n:]
 		if len(p) < 24 || p[4] < 81 || p[4] > 84 {
-			return id, nil, false
+			return id, nil, deemMode, false
 		}
 		// Check every concatenated KCP segment's declared payload length.
 		remaining := p
 		for len(remaining) > 0 {
 			if len(remaining) < 24 || remaining[4] < 81 || remaining[4] > 84 {
-				return id, nil, false
+				return id, nil, deemMode, false
 			}
 			l := int(binary.LittleEndian.Uint32(remaining[20:24]))
 			if l > len(remaining)-24 {
-				return id, nil, false
+				return id, nil, deemMode, false
 			}
 			remaining = remaining[24+l:]
 		}
 		packets = append(packets, p)
 	}
-	return id, packets, true
+	return id, packets, deemMode, true
 }
 
 func (s *Server) response(query []byte, tcp bool) []byte {
@@ -277,14 +329,14 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !supported(effType) {
 		effType = fallbackType()
 	}
-	id, packets, ok := upstream(q.Name, s.zone)
+	id, packets, deemMode, ok := upstreamWithMode(q.Name, s.zone)
 	if !ok {
 		r.Flags |= 3
 		return finish()
 	}
 	p := s.hub.get(id, len(packets) > 0)
 	if p == nil {
-		r.Answer = s.encodeAnswers(q.Name, effType, nil)
+		r.Answer = s.encodeAnswers(q.Name, effType, nil, deemMode)
 		return finish()
 	}
 	for _, packet := range packets {
@@ -308,7 +360,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 			case packet = <-p.outgoing:
 			default:
 				if len(payload) > 0 {
-					r.Answer = s.encodeAnswers(q.Name, effType, payload)
+					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 					return finish()
 				}
 				if len(s.jobs) < 4 {
@@ -327,7 +379,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		candidate := append(payload, byte(len(packet)>>8), byte(len(packet)))
 		candidate = append(candidate, packet...)
-		r.Answer = s.encodeAnswers(q.Name, effType, candidate)
+		r.Answer = s.encodeAnswers(q.Name, effType, candidate, deemMode)
 		wire := send()
 		if len(wire) > budget {
 			p.stash = packet
@@ -338,6 +390,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		payload = candidate
 	}
-	r.Answer = s.encodeAnswers(q.Name, effType, payload)
+	r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 	return finish()
 }

@@ -429,8 +429,13 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		linkTitle = "Link App MaxDNS SPF / Port 443 TLS (tap untuk salin):"
 		uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "SPF", 443, &yesTLS)
 	} else {
+		deemDomain := domain
+		if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
+			deemDomain = "dx." + deemDomain
+		}
+		domain = deemDomain
 		linkTitle = fmt.Sprintf("Link App DeemXray&amp;DnsVlessL / %s (tap untuk salin):", html.EscapeString(mode))
-		uri = b.buildProfileURI(a, domain, ns, mode)
+		uri = b.buildProfileURI(a, deemDomain, ns, mode)
 	}
 
 	text := fmt.Sprintf(

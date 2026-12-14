@@ -309,3 +309,40 @@ func TestCAAAndURIMaxDNSEncoding(t *testing.T) {
 		t.Fatalf("DNSKEY RDATA mismatch: got %x want %x", dnskey, wantDNSKEY)
 	}
 }
+
+func TestDeemXrayHackdeemEncoding(t *testing.T) {
+	payload := []byte{0x00, 0x18, 0x01, 0x00, 0x00, 0x00, 0x52}
+	b32Upper := b32.EncodeToString(payload)
+
+	// DNSKEY (48): 00 00 03 00 + raw binary
+	dkEmpty := encodeRDataDeem(48, nil)
+	if !bytes.Equal(dkEmpty, []byte{0x00, 0x00, 0x03, 0x00}) {
+		t.Fatalf("Deem DNSKEY empty mismatch: %x", dkEmpty)
+	}
+	dk := encodeRDataDeem(48, payload)
+	if !bytes.Equal(dk, append([]byte{0x00, 0x00, 0x03, 0x00}, payload...)) {
+		t.Fatalf("Deem DNSKEY payload mismatch: %x", dk)
+	}
+
+	// URI (256): 00 0a 00 01 + TXT-framed UPPERCASE base32
+	uriEmpty := encodeRDataDeem(256, nil)
+	if !bytes.Equal(uriEmpty, []byte{0x00, 0x0a, 0x00, 0x01, 0x00}) {
+		t.Fatalf("Deem URI empty mismatch: %x", uriEmpty)
+	}
+	uri := encodeRDataDeem(256, payload)
+	wantURI := append([]byte{0x00, 0x0a, 0x00, 0x01, byte(len(b32Upper))}, []byte(b32Upper)...)
+	if !bytes.Equal(uri, wantURI) {
+		t.Fatalf("Deem URI payload mismatch: got %x want %x", uri, wantURI)
+	}
+
+	// CAA (257): 00 05 "issue" + UPPERCASE base32
+	caaEmpty := encodeRDataDeem(257, nil)
+	if !bytes.Equal(caaEmpty, []byte{0x00, 0x05, 'i', 's', 's', 'u', 'e'}) {
+		t.Fatalf("Deem CAA empty mismatch: %x", caaEmpty)
+	}
+	caa := encodeRDataDeem(257, payload)
+	wantCAA := append([]byte{0x00, 0x05, 'i', 's', 's', 'u', 'e'}, []byte(b32Upper)...)
+	if !bytes.Equal(caa, wantCAA) {
+		t.Fatalf("Deem CAA payload mismatch: got %x want %x", caa, wantCAA)
+	}
+}

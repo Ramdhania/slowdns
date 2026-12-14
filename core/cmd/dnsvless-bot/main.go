@@ -131,7 +131,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v4.1 (Dual MaxDNS + DeemXray/dx + Backup) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v4.2-strict (Dual MaxDNS/DeemXray + Stale 4s + Reset All User) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -561,6 +561,14 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 	case data == "a:uaddall":
 		b.answerCallback(cbID, "")
 		b.promptAddAllUsersQuota(chatID, msgID, admin.ID)
+
+	case data == "a:urstall":
+		b.answerCallback(cbID, "")
+		b.confirmResetAllUsersQuota(chatID, msgID, admin.ID)
+
+	case data == "a:urstall:yes":
+		b.answerCallback(cbID, "Mereset limit kuota semua user...")
+		b.executeResetAllUsersQuota(chatID, msgID)
 
 	case data == "a:bc":
 		b.answerCallback(cbID, "")

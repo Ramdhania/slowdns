@@ -565,6 +565,27 @@ func (s *BotStore) AddAllUsersQuota(addSlots int, excludeAdmins map[int64]bool) 
 	return count, s.persist(snap)
 }
 
+func (s *BotStore) ResetAllUsersQuota(excludeAdmins map[int64]bool) (int, error) {
+	s.mu.Lock()
+	count := 0
+	for id, u := range s.state.Users {
+		if excludeAdmins != nil && excludeAdmins[id] {
+			continue
+		}
+		u.SlotUsed = 0
+		if u.SlotLimit < s.state.Settings.DefaultUserSlots {
+			u.SlotLimit = s.state.Settings.DefaultUserSlots
+		}
+		if u.SlotLimit <= 0 {
+			u.SlotLimit = 1
+		}
+		count++
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return count, s.persist(snap)
+}
+
 func (s *BotStore) ExportState() BotState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

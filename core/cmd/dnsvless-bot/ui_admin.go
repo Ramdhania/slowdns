@@ -853,9 +853,14 @@ func (b *Bot) showAdminUsersList(chatID, msgID int64, page int) {
 	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
 
 	var rows [][]tgButton
-	rows = append(rows, []tgButton{
-		{Text: "🎁 Tambah Kuota SEMUA User", CallbackData: "a:uaddall"},
-	})
+	rows = append(rows,
+		[]tgButton{
+			{Text: "🎁 Tambah Kuota SEMUA User", CallbackData: "a:uaddall"},
+		},
+		[]tgButton{
+			{Text: "🔄 Reset Limit Kuota All User", CallbackData: "a:urstall"},
+		},
+	)
 
 	if len(users) == 0 {
 		sb.WriteString("Belum ada user non-admin yang memulai bot.\n")
@@ -1024,6 +1029,52 @@ func (b *Bot) promptAddAllUsersQuota(chatID, msgID int64, adminID int64) {
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{{Text: "❌ Batal", CallbackData: "a:users:0"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmResetAllUsersQuota(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	total := b.store.TotalUsers(b.admins)
+	text := fmt.Sprintf(
+		"🔄 <b>RESET LIMIT KUOTA ALL USER</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Total user terdaftar : <b>%d user</b>\n\n"+
+			"Tindakan ini akan mereset pemakaian kuota buat akun (<code>SlotUsed</code>) seluruh user non-admin menjadi <b>0</b>.\n"+
+			"Lanjutkan?",
+		total,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset Semua", CallbackData: "a:urstall:yes"},
+				{Text: "❌ Batal", CallbackData: "a:users:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeResetAllUsersQuota(chatID, msgID int64) {
+	count, err := b.store.ResetAllUsersQuota(b.admins)
+	if err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal mereset limit kuota semua user: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Daftar User", CallbackData: "a:users:0"}}}},
+		)
+		return
+	}
+	text := fmt.Sprintf(
+		"✅ <b>LIMIT KUOTA ALL USER DIRESET</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Sebanyak <b>%d user</b> telah direset kuota buat akunnya ke <b>0 terpakai</b>.",
+		count,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "👥 Lihat Daftar User", CallbackData: "a:users:0"}},
+			{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
 		},
 	}
 	b.renderScreen(chatID, msgID, text, kb)

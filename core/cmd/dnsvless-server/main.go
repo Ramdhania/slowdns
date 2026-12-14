@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.4.10-dual-max-deemxray"
+const version = "0.4.11-dual-strict-4s"
 
 func main() { os.Exit(run()) }
 

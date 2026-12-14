@@ -157,3 +157,38 @@ func TestBotStoreExportAndRestore(t *testing.T) {
 		t.Fatal("expected restored account owner")
 	}
 }
+
+func TestBotStoreResetAllUsersQuota(t *testing.T) {
+	st, err := NewBotStore(filepath.Join(t.TempDir(), "bot_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1 := st.TouchUser(2001, "user1", "User 1")
+	u2 := st.TouchUser(2002, "user2", "User 2")
+	uAdmin := st.TouchUser(9999, "admin", "Admin")
+	if err := st.RecordAccountCreated("uuid-1", "a1", u1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordAccountCreated("uuid-2", "a2", u2, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordAccountCreated("uuid-3", "a3", uAdmin, true); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.ResetAllUsersQuota(map[int64]bool{9999: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 non-admin users reset, got %d", n)
+	}
+	g1, _ := st.GetUser(2001)
+	g2, _ := st.GetUser(2002)
+	ga, _ := st.GetUser(9999)
+	if g1.SlotUsed != 0 || g2.SlotUsed != 0 {
+		t.Fatalf("expected SlotUsed=0 for reset users, got %d and %d", g1.SlotUsed, g2.SlotUsed)
+	}
+	if ga.SlotUsed != 1 {
+		t.Fatalf("expected admin SlotUsed untouched (1), got %d", ga.SlotUsed)
+	}
+}

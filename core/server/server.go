@@ -188,7 +188,7 @@ func New(c Config) (*Server, error) {
 			return true
 		}
 		last := p.last.Load()
-		return last > 0 && time.Since(time.Unix(0, last)) > 12*time.Second
+		return last > 0 && time.Since(time.Unix(0, last)) > 4*time.Second
 	})
 	if apiLn != nil {
 		s.apiServer = s.newAPIServer()
@@ -630,7 +630,7 @@ func (s *Server) acceptKCP() {
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
-			cfg.KeepAliveTimeout = 90 * time.Second
+			cfg.KeepAliveTimeout = 45 * time.Second
 			if isNoise {
 				// Use 2 KB smux frames on Noise tunnels so KeepAlive pings, DNS replies,
 				// and TLS handshakes interleave smoothly instead of stalling behind 32 KB chunks.
@@ -689,7 +689,7 @@ func (s *Server) acceptKCP() {
 
 				// Peer inactivity watchdog: active clients poll at least every 10s, so 40s
 				// of zero DNS packets indicates a disconnected client; free its maxIP slot promptly.
-				idleCheck := time.NewTicker(10 * time.Second)
+				idleCheck := time.NewTicker(5 * time.Second)
 				defer idleCheck.Stop()
 				for {
 					select {
@@ -699,7 +699,7 @@ func (s *Server) acceptKCP() {
 						return
 					case <-idleCheck.C:
 						last := p.last.Load()
-						if last > 0 && time.Since(time.Unix(0, last)) > 120*time.Second {
+						if last > 0 && time.Since(time.Unix(0, last)) > 30*time.Second {
 							session.Close()
 							return
 						}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -93,6 +94,8 @@ type AccountManager struct {
 	sessMu       sync.Mutex
 	sessByAcc    map[string]map[*smux.Session]turbotunnel.ClientID
 	accBySess    map[*smux.Session]string
+	localByAcc   map[string]map[net.Conn]struct{}
+	accByLocal   map[net.Conn]string
 	staleChecker func(turbotunnel.ClientID) bool
 
 	dirty atomic.Bool
@@ -122,8 +125,10 @@ func newAccountManager(filePath, legacyUUID string, readOnly bool) (*AccountMana
 		byRaw:     make(map[[16]byte]*liveAccount),
 		byUUID:    make(map[string]*liveAccount),
 		byName:    make(map[string]*liveAccount),
-		sessByAcc: make(map[string]map[*smux.Session]turbotunnel.ClientID),
-		accBySess: make(map[*smux.Session]string),
+		sessByAcc:  make(map[string]map[*smux.Session]turbotunnel.ClientID),
+		accBySess:  make(map[*smux.Session]string),
+		localByAcc: make(map[string]map[net.Conn]struct{}),
+		accByLocal: make(map[net.Conn]string),
 	}
 
 	loadedFromFile := false
@@ -363,6 +368,64 @@ func (m *AccountManager) ReleaseSession(sess *smux.Session) {
 	}
 }
 
+// AuthenticateLocalConn validates UUID, enabled status, expiry, and quota for
+// local loopback VLESS streams (e.g., HTTP Custom SlowDNS relay) without
+// counting individual TCP streams against smux maxIP limits.
+func (m *AccountManager) AuthenticateLocalConn(rawUUID [16]byte, conn net.Conn) (*liveAccount, error) {
+	m.mu.RLock()
+	acc := m.byRaw[rawUUID]
+	m.mu.RUnlock()
+	if acc == nil {
+		return nil, ErrAuthInvalid
+	}
+
+	if !acc.enabled.Load() {
+		return nil, ErrAccountDisabled
+	}
+
+	acc.mu.RLock()
+	expiresAt := acc.expiresAt
+	uuidStr := acc.uuid
+	acc.mu.RUnlock()
+
+	if !expiresAt.IsZero() && time.Now().UTC().After(expiresAt) {
+		return nil, ErrAccountExpired
+	}
+	if quota := acc.quotaBytes.Load(); quota > 0 && acc.usedBytes.Load() >= quota {
+		return nil, ErrQuotaExceeded
+	}
+
+	if conn != nil {
+		m.sessMu.Lock()
+		conns := m.localByAcc[uuidStr]
+		if conns == nil {
+			conns = make(map[net.Conn]struct{})
+			m.localByAcc[uuidStr] = conns
+		}
+		conns[conn] = struct{}{}
+		m.accByLocal[conn] = uuidStr
+		m.sessMu.Unlock()
+	}
+	return acc, nil
+}
+
+func (m *AccountManager) ReleaseLocalConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	if uuidStr, ok := m.accByLocal[conn]; ok {
+		delete(m.accByLocal, conn)
+		if conns, ok := m.localByAcc[uuidStr]; ok {
+			delete(conns, conn)
+			if len(conns) == 0 {
+				delete(m.localByAcc, uuidStr)
+			}
+		}
+	}
+}
+
 func (m *AccountManager) AddUsage(acc *liveAccount, n int64) bool {
 	if acc == nil || n <= 0 {
 		return true
@@ -387,12 +450,24 @@ func (m *AccountManager) KickAccount(uuidStr string) int {
 	for s := range sessions {
 		toClose = append(toClose, s)
 	}
+	localConns := m.localByAcc[uuidStr]
+	toCloseLocal := make([]net.Conn, 0, len(localConns))
+	for c := range localConns {
+		toCloseLocal = append(toCloseLocal, c)
+	}
 	m.sessMu.Unlock()
 
 	for _, s := range toClose {
 		_ = s.Close()
 	}
-	return len(toClose)
+	for _, c := range toCloseLocal {
+		_ = c.Close()
+	}
+	kicked := len(toClose)
+	if len(toCloseLocal) > 0 {
+		kicked++
+	}
+	return kicked
 }
 
 func (m *AccountManager) kickExcessSessions(uuidStr string, maxIP int) int {
@@ -463,6 +538,9 @@ func (m *AccountManager) activeSessionCount(uuidStr string) int {
 		}
 		count++
 	}
+	if len(m.localByAcc[uuidStr]) > 0 {
+		count++
+	}
 	return count
 }
 
@@ -489,6 +567,11 @@ func (m *AccountManager) Stats() (totalAccounts, activeAccounts, onlineSessions 
 			if !s.IsClosed() {
 				onlineSessions++
 			}
+		}
+	}
+	for _, conns := range m.localByAcc {
+		if len(conns) > 0 {
+			onlineSessions++
 		}
 	}
 	m.sessMu.Unlock()

@@ -39,6 +39,7 @@ install -d -o root -g dns-vless -m 770 /etc/dns-vless-server
 install -o root -g root -m 755 "$SCRIPT_DIR/dns-vlessctl" /usr/local/bin/dns-vlessctl
 install -o root -g root -m 755 "$SCRIPT_DIR/notrack.sh" /usr/local/bin/dns-vless-notrack
 install -o root -g root -m 755 "$SCRIPT_DIR/setup-ssl.sh" /usr/local/bin/dns-vless-ssl
+install -o root -g root -m 755 "$SCRIPT_DIR/setup-hc.sh" /usr/local/bin/dns-vless-hc
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-server.service" /etc/systemd/system/dns-vless-server.service
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-bot.service" /etc/systemd/system/dns-vless-bot.service
 
@@ -126,6 +127,10 @@ for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.js
 done
 
 systemctl daemon-reload
+if [[ "$(uname -m)" == "x86_64" && -f "$SCRIPT_DIR/bin/hc-slowdns-amd64" && ! -f /etc/dns-vless-server/hc/.disabled && -f "$CONFIG" ]]; then
+  echo "==> Memasang binary HTTP Custom SlowDNS Relay..."
+  /usr/local/bin/dns-vless-hc install "$SCRIPT_DIR/bin/hc-slowdns-amd64" || echo "HC Relay dilewati (server utama tetap aman)."
+fi
 echo ""
 echo "Selesai! Langkah selanjutnya:"
 echo "1. Cek/edit /etc/dns-vless-server/config.json lalu jalankan:"

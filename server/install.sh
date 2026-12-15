@@ -24,6 +24,7 @@ BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
 SSL_BIN=/usr/local/bin/dns-vless-ssl
+HC_BIN=/usr/local/bin/dns-vless-hc
 
 fail() { echo "GAGAL: $*" >&2; exit 1; }
 
@@ -414,6 +415,9 @@ mv -f "${BOT_BIN}.new" "$BOT_BIN"
 install -o root -g root -m 755 "$TMP/src/server/dns-vlessctl" "$CTL_BIN"
 install -o root -g root -m 755 "$TMP/src/server/notrack.sh" "$NOTRACK_BIN"
 install -o root -g root -m 755 "$TMP/src/server/setup-ssl.sh" "$SSL_BIN"
+if [[ -f "$TMP/src/server/setup-hc.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/setup-hc.sh" "$HC_BIN"
+fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
@@ -449,6 +453,14 @@ sleep 1
 if ! systemctl is-active --quiet dns-vless-server.service; then
   rollback
   fail 'Service server tidak aktif. Lihat: journalctl -u dns-vless-server -n 40 --no-pager'
+fi
+
+if [[ "$HC_ACTIVE" == "1" ]]; then
+  HC_PUBKEY=$("$HC_BIN" pubkey 2>/dev/null || true)
+  printf 'HC Relay     : AKTIF (NS: hc.%s)\n' "$TUNNEL"
+  if [[ -n "$HC_PUBKEY" ]]; then
+    printf 'HC PubKey    : %s\n' "$HC_PUBKEY"
+  fi
 fi
 
 if [[ "$BOT_READY" == "1" ]]; then
@@ -490,6 +502,21 @@ PY
   then
     SSL_ACTIVE=1
   fi
+fi
+
+
+# Pemasangan otomatis HTTP Custom SlowDNS Relay (loopback terisolasi) jika binary tersedia di repo
+HC_ACTIVE=0
+if [[ "$ARCH" == "amd64" && -f "$TMP/src/server/bin/hc-slowdns-amd64" && -x "$HC_BIN" && ! -f "$CONFIG_DIR/hc/.disabled" ]]; then
+  echo ""
+  echo "==> Memasang & mengaktifkan HTTP Custom SlowDNS Relay (hc.$TUNNEL -> 127.0.0.1:5353 -> 127.0.0.1:10080)..."
+  if "$HC_BIN" install "$TMP/src/server/bin/hc-slowdns-amd64"; then
+    HC_ACTIVE=1
+  else
+    echo "==> HC Relay dilewati sementara (server utama MaxDNS/DeemXray/1FTunnel tetap aktif)."
+  fi
+elif systemctl is-active --quiet dns-vless-hc.service 2>/dev/null; then
+  HC_ACTIVE=1
 fi
 
 printf '\n============================================================\n'

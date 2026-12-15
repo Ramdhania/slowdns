@@ -129,6 +129,16 @@ case "${1:-status}" in
    exit 1
   fi
   ;;
+ hc-install|hc-status|hc-pubkey|hc-uninstall)
+  HC_ACT="${1#hc-}"
+  shift || true
+  if [[ -x /usr/local/bin/dns-vless-hc ]]; then
+   /usr/local/bin/dns-vless-hc "$HC_ACT" "$@"
+  else
+   echo "Script HC Relay belum terpasang. Jalankan: sudo dns-vlessctl update" >&2
+   exit 1
+  fi
+  ;;
  update)
   TMP_UPD=$(mktemp /var/tmp/slowdns-upd.XXXXXX.sh)
   trap 'rm -f "${TMP_UPD:-}"' EXIT
@@ -194,6 +204,7 @@ Pakai: dns-vlessctl <perintah>
            user-reset <nama|uuid>
            user-enable <nama|uuid> | user-disable <nama|uuid>
            user-kick <nama|uuid> | user-del <nama|uuid>
+  HC     : hc-install [path_slowdns] | hc-status | hc-pubkey | hc-uninstall
   Bot    : bot-status | bot-restart | bot-log
 EOF
   exit 2

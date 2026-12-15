@@ -19,7 +19,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, dnsRedirected, tcp, udp, udpTX, udpRX, tx, rx, connectFail atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, dnsRedirected, tcp, udp, udpTX, udpRX, tx, rx, connectFail, hcLocalOK atomic.Int64
 }
 
 type dnsJob struct {
@@ -41,6 +41,8 @@ type Server struct {
 	udpAlt                              *net.UDPConn
 	tcp                                 net.Listener
 	tcpAlt                              net.Listener
+	hcRelay                             *hcRelay
+	hcVlessLn                           net.Listener
 	self                                net.IP
 	hub                                 *packetHub
 	listener                            *kcp.Listener
@@ -51,7 +53,7 @@ type Server struct {
 	jobs                                chan dnsJob
 	rate                                atomic.Int64
 	stats                               counters
-	sessionSlots, streamSlots, tcpSlots chan struct{}
+	sessionSlots, streamSlots, tcpSlots, hcStreamSlots chan struct{}
 	sessionsMu                          sync.Mutex
 	sessions                            map[*smux.Session]bool
 	connectionsMu                       sync.Mutex
@@ -152,9 +154,57 @@ func New(c Config) (*Server, error) {
 		udp.Close()
 		return nil, e
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	zone, _ := dns.ParseName(c.Domain)
 	ns, _ := dns.ParseName(c.Nameserver)
+	var relay *hcRelay
+	if c.HCRelayTarget != "" {
+		hcZone, ze := dns.ParseName(c.HCSubdomain + "." + c.Domain)
+		if ze != nil {
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, ze
+		}
+		relay, e = newHCRelay(hcZone, c.HCRelayTarget, c.MaxQPS)
+		if e != nil {
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, e
+		}
+	}
+	var hcVlessLn net.Listener
+	if c.HCVlessListen != "" {
+		hcVlessLn, e = net.Listen("tcp", c.HCVlessListen)
+		if e != nil {
+			if relay != nil {
+				relay.Close()
+			}
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, e
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          c,
 		zone:         zone,
@@ -169,15 +219,18 @@ func New(c Config) (*Server, error) {
 		udpAlt:       udpAlt,
 		tcp:          tcp,
 		tcpAlt:       tcpAlt,
+		hcRelay:      relay,
+		hcVlessLn:    hcVlessLn,
 		self:         addr.IP,
 		hub:          hub,
 		listener:     listener,
 		ctx:          ctx,
 		cancel:       cancel,
 		jobs:         make(chan dnsJob, 16384),
-		sessionSlots: make(chan struct{}, c.MaxSessions),
-		streamSlots:  make(chan struct{}, c.MaxStreams),
-		tcpSlots:     make(chan struct{}, 8),
+		sessionSlots:  make(chan struct{}, c.MaxSessions),
+		streamSlots:   make(chan struct{}, c.MaxStreams),
+		tcpSlots:      make(chan struct{}, 8),
+		hcStreamSlots: make(chan struct{}, c.MaxStreams),
 		sessions:     make(map[*smux.Session]bool),
 		connections:  make(map[net.Conn]bool),
 	}
@@ -208,6 +261,13 @@ func (s *Server) AltAddr() string {
 func (s *Server) APIAddr() string {
 	if s.apiListener != nil {
 		return s.apiListener.Addr().String()
+	}
+	return ""
+}
+
+func (s *Server) HCVlessAddr() string {
+	if s.hcVlessLn != nil {
+		return s.hcVlessLn.Addr().String()
 	}
 	return ""
 }
@@ -326,7 +386,32 @@ func (s *Server) Snapshot() map[string]int64 {
 		"totalAccounts":        totalAcc,
 		"activeAccounts":       activeAcc,
 		"onlineSessions":       onlineSess,
+		"hcRelayQueries":       s.hcRelayQueries(),
+		"hcRelayAnswers":       s.hcRelayAnswers(),
+		"hcRelayDrops":         s.hcRelayDrops(),
+		"hcLocalStreams":       s.stats.hcLocalOK.Load(),
 	}
+}
+
+func (s *Server) hcRelayQueries() int64 {
+	if s.hcRelay == nil {
+		return 0
+	}
+	return s.hcRelay.queries.Load()
+}
+
+func (s *Server) hcRelayAnswers() int64 {
+	if s.hcRelay == nil {
+		return 0
+	}
+	return s.hcRelay.answers.Load()
+}
+
+func (s *Server) hcRelayDrops() int64 {
+	if s.hcRelay == nil {
+		return 0
+	}
+	return s.hcRelay.drops.Load()
 }
 
 func (s *Server) Close() {
@@ -341,6 +426,12 @@ func (s *Server) Close() {
 		s.udpAlt.Close()
 		s.tcp.Close()
 		s.tcpAlt.Close()
+		if s.hcRelay != nil {
+			s.hcRelay.Close()
+		}
+		if s.hcVlessLn != nil {
+			_ = s.hcVlessLn.Close()
+		}
 		s.listener.Close()
 		s.hub.Close()
 		s.sessionsMu.Lock()
@@ -383,6 +474,9 @@ func (s *Server) Run(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				s.rate.Store(0)
+				if s.hcRelay != nil {
+					s.hcRelay.ResetRate()
+				}
 			}
 		}
 	}()
@@ -410,6 +504,16 @@ func (s *Server) Run(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			_ = s.apiServer.Serve(s.apiListener)
+		}()
+	}
+	if s.hcRelay != nil {
+		s.hcRelay.Start(s.ctx, &s.wg)
+	}
+	if s.hcVlessLn != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.acceptLocalVLESS(s.hcVlessLn)
 		}()
 	}
 	for i := 0; i < s.cfg.Workers; i++ {
@@ -451,7 +555,14 @@ func (s *Server) readUDP(sock *net.UDPConn) {
 		if e != nil {
 			return
 		}
-		if n > 4096 || !s.allowQuery() {
+		if n > 4096 {
+			continue
+		}
+		if s.hcRelay != nil && s.hcRelay.MatchesQuery(b[:n]) {
+			s.hcRelay.Enqueue(append([]byte(nil), b[:n]...), addr, sock)
+			continue
+		}
+		if !s.allowQuery() {
 			continue
 		}
 		job := dnsJob{append([]byte(nil), b[:n]...), addr, sock}
@@ -507,10 +618,18 @@ func (s *Server) acceptTCP(l net.Listener) {
 					return
 				}
 				b := make([]byte, n)
-				if _, e := io.ReadFull(conn, b); e != nil || !s.allowQuery() {
+				if _, e := io.ReadFull(conn, b); e != nil {
 					return
 				}
-				answer := s.response(b, true)
+				var answer []byte
+				if s.hcRelay != nil && s.hcRelay.MatchesQuery(b) {
+					answer = s.hcRelay.ExchangeTCP(s.ctx, b)
+				} else {
+					if !s.allowQuery() {
+						return
+					}
+					answer = s.response(b, true)
+				}
 				if len(answer) == 0 {
 					return
 				}
@@ -518,7 +637,9 @@ func (s *Server) acceptTCP(l net.Listener) {
 				if _, e := conn.Write(frame); e != nil {
 					return
 				}
-				s.stats.answers.Add(1)
+				if s.hcRelay == nil || !s.hcRelay.MatchesQuery(b) {
+					s.stats.answers.Add(1)
+				}
 			}
 		}()
 	}

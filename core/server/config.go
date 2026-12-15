@@ -21,8 +21,11 @@ type Config struct {
 	PubKeyFile   string `json:"pubKeyFile,omitempty"`
 	TLSCertFile  string `json:"tlsCertFile,omitempty"`
 	TLSKeyFile   string `json:"tlsKeyFile,omitempty"`
-	APIListen    string `json:"apiListen,omitempty"`
-	APIToken     string `json:"apiToken,omitempty"`
+	APIListen     string `json:"apiListen,omitempty"`
+	APIToken      string `json:"apiToken,omitempty"`
+	HCSubdomain   string `json:"hcSubdomain,omitempty"`
+	HCRelayTarget string `json:"hcRelayTarget,omitempty"`
+	HCVlessListen string `json:"hcVlessListen,omitempty"`
 	MaxUDP       int    `json:"maxUDP"`
 	Window       int    `json:"window"`
 	MaxSessions  int    `json:"maxSessions"`
@@ -65,6 +68,12 @@ func (c *Config) Defaults() {
 	c.TLSCertFile = strings.TrimSpace(c.TLSCertFile)
 	c.TLSKeyFile = strings.TrimSpace(c.TLSKeyFile)
 	c.APIListen = strings.TrimSpace(c.APIListen)
+	c.HCSubdomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.HCSubdomain), "."))
+	c.HCRelayTarget = strings.TrimSpace(c.HCRelayTarget)
+	c.HCVlessListen = strings.TrimSpace(c.HCVlessListen)
+	if c.HCRelayTarget != "" && c.HCSubdomain == "" {
+		c.HCSubdomain = "hc"
+	}
 }
 
 func (c Config) Validate() error {
@@ -139,6 +148,42 @@ func (c Config) Validate() error {
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return errors.New("tlsCertFile and tlsKeyFile must both be set together")
 	}
+	if c.HCSubdomain != "" {
+		if strings.Contains(c.HCSubdomain, ".") || len(c.HCSubdomain) > 63 || c.HCSubdomain[0] == '-' || c.HCSubdomain[len(c.HCSubdomain)-1] == '-' {
+			return errors.New("hcSubdomain must be a single valid DNS label")
+		}
+		for _, ch := range c.HCSubdomain {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return errors.New("hcSubdomain must use ASCII letters, digits, or hyphen")
+			}
+		}
+		if c.HCSubdomain == "dx" {
+			return errors.New("hcSubdomain cannot be dx (reserved for DeemXray)")
+		}
+	}
+	if c.HCRelayTarget != "" {
+		hcHost, hcPort, e := net.SplitHostPort(c.HCRelayTarget)
+		hcIP := net.ParseIP(hcHost)
+		if e != nil || hcIP == nil || hcIP.To4() == nil {
+			return errors.New("hcRelayTarget must be an IPv4 address and port")
+		}
+		if pNum, e := net.LookupPort("udp", hcPort); e != nil || pNum < 1 || pNum > 65535 {
+			return errors.New("invalid hcRelayTarget port")
+		}
+		if c.HCRelayTarget == c.Listen || c.HCRelayTarget == c.AltListen {
+			return errors.New("hcRelayTarget must differ from listen and altListen")
+		}
+	}
+	if c.HCVlessListen != "" {
+		vlHost, vlPort, e := net.SplitHostPort(c.HCVlessListen)
+		vlIP := net.ParseIP(vlHost)
+		if e != nil || vlIP == nil || !vlIP.IsLoopback() {
+			return errors.New("hcVlessListen must be a loopback IP address and port")
+		}
+		if _, e = net.LookupPort("tcp", vlPort); e != nil {
+			return errors.New("invalid hcVlessListen port")
+		}
+	}
 	if c.MaxUDP < 1232 || c.MaxUDP > 4096 {
 		return errors.New("maxUDP must be 1232..4096")
 	}
@@ -190,6 +235,10 @@ func (c Config) Summary() string {
 	if c.PrivKeyFile != "" {
 		pk = "dual(plain+noise-pubkey)"
 	}
-	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
-		mode, pk, c.Listen, c.AltListen, api, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
+	hc := "off"
+	if c.HCRelayTarget != "" {
+		hc = fmt.Sprintf("%s.%s->%s", c.HCSubdomain, c.Domain, c.HCRelayTarget)
+	}
+	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, hc=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
+		mode, pk, c.Listen, c.AltListen, api, hc, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
 }

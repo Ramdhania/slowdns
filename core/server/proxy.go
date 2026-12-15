@@ -96,7 +96,14 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 }
 
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
+	s.handleVLESSConn(stream, sess, clientID, p, authenticate)
+}
+
+func (s *Server) handleVLESSConn(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
 	defer stream.Close()
+	if sess == nil {
+		defer s.accounts.ReleaseLocalConn(stream)
+	}
 	_ = stream.SetDeadline(time.Now().Add(45 * time.Second))
 
 	rw, firstByte, err := s.unwrapStreamTransport(stream)
@@ -119,7 +126,13 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 
 	var rawUUID [16]byte
 	copy(rawUUID[:], header[:16])
-	acc, authErr := s.accounts.AuthenticateSession(rawUUID, sess, clientID)
+	var acc *liveAccount
+	var authErr error
+	if sess != nil {
+		acc, authErr = s.accounts.AuthenticateSession(rawUUID, sess, clientID)
+	} else {
+		acc, authErr = s.accounts.AuthenticateLocalConn(rawUUID, stream)
+	}
 	if authErr != nil {
 		s.stats.authFail.Add(1)
 		s.setLastAuthErr(authErr)
@@ -128,7 +141,9 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 			errors.Is(authErr, ErrQuotaExceeded) ||
 			errors.Is(authErr, ErrAccountDisabled) {
 			s.stats.limitReject.Add(1)
-			_ = sess.Close()
+			if sess != nil {
+				_ = sess.Close()
+			}
 		}
 		return
 	}
@@ -147,9 +162,16 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 
 	// Command 3: Xray/sing-box VLESS Mux / XUDP (used for UDP DNS & multiplexed traffic)
 	if command == 3 {
-		p.authenticated.Store(true)
-		authenticate()
+		if p != nil {
+			p.authenticated.Store(true)
+		}
+		if authenticate != nil {
+			authenticate()
+		}
 		s.stats.authOK.Add(1)
+		if sess == nil {
+			s.stats.hcLocalOK.Add(1)
+		}
 		s.stats.mux.Add(1)
 		if _, e := rw.Write([]byte{0, 0}); e != nil {
 			return
@@ -214,9 +236,16 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	if strings.ContainsAny(host, "\x00\r\n") || len(host) > 253 {
 		return
 	}
-	p.authenticated.Store(true)
-	authenticate()
+	if p != nil {
+		p.authenticated.Store(true)
+	}
+	if authenticate != nil {
+		authenticate()
+	}
 	s.stats.authOK.Add(1)
+	if sess == nil {
+		s.stats.hcLocalOK.Add(1)
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 	defer cancel()
 	network := "tcp4"
@@ -257,7 +286,7 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 	done := make(chan struct{})
 	go func() {
 		_, err := s.copyWithQuota(remote, rw, acc, &s.stats.tx)
-		if errors.Is(err, ErrQuotaExceeded) || sess.IsClosed() {
+		if errors.Is(err, ErrQuotaExceeded) || (sess != nil && sess.IsClosed()) {
 			remote.Close()
 		} else if c, ok := remote.(interface{ CloseWrite() error }); ok {
 			c.CloseWrite()

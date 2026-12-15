@@ -366,8 +366,8 @@ func TestOptimalNoiseKCPMTUFitsWireBudget(t *testing.T) {
 	}
 	for _, qt := range []uint16{1, 5, 10, 16, 28, 48, 64, 65, 99, 256, 257} {
 		mtu := optimalNoiseKCPMTU(1232, qt, false, 1232)
-		if (qt == 16 || qt == 65 || qt == 99 || qt == 10) && mtu != 860 {
-			t.Fatalf("qtype %d expected 860B MTU on 1232B budget, got %d", qt, mtu)
+		if (qt == 16 || qt == 65 || qt == 99 || qt == 10) && mtu != 450 {
+			t.Fatalf("qtype %d expected 450B MTU on 1232B budget (1024B safe cap), got %d", qt, mtu)
 		}
 		payload := make([]byte, 2+mtu)
 		binary.BigEndian.PutUint16(payload[:2], uint16(mtu))
@@ -382,8 +382,8 @@ func TestOptimalNoiseKCPMTUFitsWireBudget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("qtype %d wire encode failed: %v", qt, err)
 		}
-		if len(wire) > 1232 {
-			t.Fatalf("qtype %d with MTU=%d produced %dB wire (>1232B)", qt, mtu, len(wire))
+		if len(wire) > 1024 {
+			t.Fatalf("qtype %d with MTU=%d produced %dB wire (>1024B)", qt, mtu, len(wire))
 		}
 	}
 	if got := optimalNoiseKCPMTU(512, 65, false, 1232); got != 160 {
@@ -403,8 +403,8 @@ func TestDNSCacheAndDeemXrayMTU(t *testing.T) {
 	}
 	// DeemXray SPF/TXT/NULL should get 860B MTU on 1232B budget (same as MaxDNS/1FTunnel),
 	// while Base32 URI/CAA stays safely <= 480B.
-	if got := optimalNoiseKCPMTU(1232, 99, true, 1232); got != 860 {
-		t.Fatalf("deemMode SPF expected 860B MTU, got %d", got)
+	if got := optimalNoiseKCPMTU(1232, 99, true, 1232); got != 450 {
+		t.Fatalf("deemMode SPF expected 450B MTU, got %d", got)
 	}
 	if got := optimalNoiseKCPMTU(1232, 256, true, 1232); got > 480 || got < 160 {
 		t.Fatalf("deemMode URI expected 160..480B MTU, got %d", got)

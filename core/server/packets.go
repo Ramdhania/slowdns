@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	maxPeerOutgoingQueue  = 256
+	maxPeerOutgoingQueue  = 1024
 	noiseMaxOutgoingQueue = maxPeerOutgoingQueue
 )
 
@@ -25,6 +25,7 @@ type peer struct {
 	outgoing      chan []byte
 	send          sync.Mutex
 	stash         []byte
+	stashFails    int
 }
 type tagged struct {
 	data []byte
@@ -66,7 +67,7 @@ func (h *packetHub) get(id turbotunnel.ClientID, create bool) *peer {
 		if len(h.peers) >= h.maxPeers {
 			return nil
 		}
-		p = &peer{id: id, outgoing: make(chan []byte, 512)}
+		p = &peer{id: id, outgoing: make(chan []byte, maxPeerOutgoingQueue)}
 		h.peers[id] = p
 	}
 	if p != nil {

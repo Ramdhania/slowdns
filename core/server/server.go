@@ -697,13 +697,14 @@ func (s *Server) acceptKCP() {
 			continue
 		}
 		initWin := s.cfg.Window
-		if initWin > 512 {
-			initWin = 512
+		if initWin > 256 {
+			initWin = 256
 		}
 		conn.SetStreamMode(true)
-		conn.SetNoDelay(1, 10, 2, 1)
+		conn.SetNoDelay(1, 20, 2, 1)
 		conn.SetWindowSize(initWin, initWin)
 		conn.SetACKNoDelay(true)
+		conn.SetWriteDelay(false)
 		if !conn.SetMtu(s.cfg.MTU()) {
 			conn.Close()
 			<-s.sessionSlots
@@ -746,21 +747,23 @@ func (s *Server) acceptKCP() {
 				s.lastPeerBudget.Store(int64(pb))
 			}
 			win := s.cfg.Window
-			if win > 512 {
-				win = 512
+			if win > 256 {
+				win = 256
 			}
 			qt := uint16(p.qtype.Load())
 			targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
+			p.authenticated.Store(true)
 			if isNoise {
 				s.stats.noiseOK.Add(1)
-				p.authenticated.Store(true)
 				p.isNoise.Store(true)
 			}
-			// Low-latency KCP tuning for BOTH Noise (MaxDNS/1FTunnel) and Plain Mode 2
-			// (DeemXray/DNSVless Lite): bounded window (<=512) + adaptive per-QTYPE MTU
-			// maximizes payload per DNS answer without multi-second FIFO bufferbloat.
-			conn.SetNoDelay(1, 10, 2, 1)
+			// Low-latency KCP tuning matching hc-slowdns + anti-drop queue ratio:
+			// SetWriteDelay(false) flushes writes immediately (0ms tick wait),
+			// interval=20ms stops premature retransmits on mobile RTT, and
+			// window<=256 vs queue=1024 eliminates self-inflicted queueDrops.
+			conn.SetNoDelay(1, 20, 2, 1)
 			conn.SetACKNoDelay(true)
+			conn.SetWriteDelay(false)
 			conn.SetWindowSize(win, win)
 			_ = conn.SetMtu(targetMTU)
 
@@ -768,9 +771,9 @@ func (s *Server) acceptKCP() {
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
-			// 4 KB smux frames on BOTH Noise and Plain tunnels prevent 16-32 KB
-			// head-of-line blocking so ping, DNS, and TLS handshakes interleave fast.
-			cfg.MaxFrameSize = 4096
+			// 2 KB smux frames interleave ping, DNS, and parallel web TLS handshakes
+			// cleanly without stalling behind large download chunks.
+			cfg.MaxFrameSize = 2048
 			cfg.MaxReceiveBuffer = 4 * 1024 * 1024
 			cfg.MaxStreamBuffer = 512 * 1024
 			session, e := smux.Server(sessionConn, cfg)
@@ -872,12 +875,22 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 	if budget < 512 {
 		budget = 512
 	}
+	// Match the 1024B safe UDP response cap on standard 1232B resolvers so
+	// every QTYPE stays well below operator >1050B UDP drop thresholds while
+	// packing 2x450B segments (900B) cleanly into short poll answers.
+	effBudget := budget
+	if maxUDP <= 1232 && effBudget > 1024 {
+		effBudget = 1024
+	}
 
 	// Base32-encoded DeemXray RDATA (URI/CAA) expands 1.6x.
 	if deemMode && (qtype == 256 || qtype == 257) {
-		mtu := ((budget - 310) * 5 / 8) - 16
+		mtu := ((effBudget - 310) * 5 / 8) - 16
 		if mtu < 160 {
 			mtu = 160
+		}
+		if effBudget <= 1024 && mtu > 390 {
+			mtu = 390
 		}
 		if mtu > 480 {
 			mtu = 480
@@ -887,26 +900,26 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 
 	switch qtype {
 	case 28: // AAAA: 28B wire per 15B data + 2B length prefix + 2B framing
-		recs := (budget - 340) / 28
+		recs := (effBudget - 340) / 28
 		mtu := recs*15 - 4
 		if mtu < 120 {
 			mtu = 120
 		}
-		if mtu > 440 && budget <= 1232 {
-			mtu = 440
+		if effBudget <= 1024 && mtu > 340 {
+			mtu = 340
 		}
 		if mtu > 1100 {
 			mtu = 1100
 		}
 		return mtu
 	case 1: // A: 16B wire per 3B data + 2B length prefix + 2B framing
-		recs := (budget - 320) / 16
+		recs := (effBudget - 320) / 16
 		mtu := recs*3 - 4
 		if mtu < 100 {
 			mtu = 100
 		}
-		if mtu > 150 && budget <= 1232 {
-			mtu = 150
+		if effBudget <= 1024 && mtu > 120 {
+			mtu = 120
 		}
 		if mtu > 480 {
 			mtu = 480
@@ -915,12 +928,12 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 	case 5: // CNAME: base32 domain name capped at 255B wire
 		return 120
 	default: // Raw binary records: HTTPS(1FT2), SVCB, TXT, SPF, NULL, DNSKEY, URI, CAA
-		mtu := budget - 360
+		mtu := effBudget - 360
 		if mtu < 160 {
 			mtu = 160
 		}
-		if budget <= 1232 && mtu > 860 {
-			mtu = 860
+		if effBudget <= 1024 && mtu > 450 {
+			mtu = 450
 		}
 		if mtu > 1200 {
 			mtu = 1200

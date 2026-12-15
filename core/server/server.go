@@ -99,8 +99,8 @@ func New(c Config) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	udp.SetReadBuffer(1024 * 1024)
-	udp.SetWriteBuffer(1024 * 1024)
+	udp.SetReadBuffer(4 * 1024 * 1024)
+	udp.SetWriteBuffer(4 * 1024 * 1024)
 	tcp, e := net.Listen("tcp4", udp.LocalAddr().String())
 	if e != nil {
 		udp.Close()
@@ -118,8 +118,8 @@ func New(c Config) (*Server, error) {
 		udp.Close()
 		return nil, e
 	}
-	udpAlt.SetReadBuffer(1024 * 1024)
-	udpAlt.SetWriteBuffer(1024 * 1024)
+	udpAlt.SetReadBuffer(4 * 1024 * 1024)
+	udpAlt.SetWriteBuffer(4 * 1024 * 1024)
 	tcpAlt, e := net.Listen("tcp4", udpAlt.LocalAddr().String())
 	if e != nil {
 		udpAlt.Close()
@@ -718,26 +718,19 @@ func (s *Server) acceptKCP() {
 				s.stats.noiseOK.Add(1)
 				p.authenticated.Store(true)
 				p.isNoise.Store(true)
-				// Keep proven v2.9 fast-retransmit KCP (nodelay=1, interval=20ms, resend=2, nc=1)
-				// with bounded 128-packet window (matching official DNSTT) and 480B MTU on 1232B
-				// resolvers so bursty page loads (Google) never cause multi-second bufferbloat
-				// or oversized >1050B UDP drops on operator resolvers.
+				// Fast-retransmit KCP tuned for 1FTunnel & MaxDNS:
+				// Match window (<=1024) with noiseMaxOutgoingQueue (1024) to prevent
+				// FIFO retransmit bufferbloat while maximizing per-answer MTU.
 				conn.SetNoDelay(1, 10, 2, 1)
 				conn.SetACKNoDelay(true)
 				noiseWin := s.cfg.Window
-				if noiseWin > 4096 {
-					noiseWin = 4096
+				if noiseWin > noiseMaxOutgoingQueue {
+					noiseWin = noiseMaxOutgoingQueue
 				}
 				conn.SetWindowSize(noiseWin, noiseWin)
-				if pb > 0 {
-					safeMTU := pb - 320
-					if safeMTU < 160 {
-						safeMTU = 160
-					}
-					if safeMTU < s.cfg.MTU() {
-						_ = conn.SetMtu(safeMTU)
-					}
-				}
+				qt := uint16(p.qtype.Load())
+				targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
+				_ = conn.SetMtu(targetMTU)
 			} else if pb > 0 {
 				safeMTU := pb - 320
 				if safeMTU < 160 {
@@ -753,11 +746,11 @@ func (s *Server) acceptKCP() {
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
 			if isNoise {
-				// Use 2 KB smux frames on Noise tunnels so KeepAlive pings, DNS replies,
-				// and TLS handshakes interleave smoothly instead of stalling behind 32 KB chunks.
-				cfg.MaxFrameSize = 2048
-				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
-				cfg.MaxStreamBuffer = 256 * 1024
+				// 16 KB smux frames + 1 MB stream buffer cut AEAD/header overhead 8x
+				// on 1FTunnel & MaxDNS while staying responsive for keepalive pings.
+				cfg.MaxFrameSize = 16384
+				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+				cfg.MaxStreamBuffer = 1024 * 1024
 			} else {
 				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
 				cfg.MaxStreamBuffer = 1024 * 1024
@@ -847,5 +840,73 @@ func (s *Server) acceptKCP() {
 				}()
 			}
 		}()
+	}
+}
+
+// optimalNoiseKCPMTU picks the largest KCP segment MTU that fits cleanly into a
+// single DNS answer for the negotiated EDNS0 budget and QTYPE without triggering
+// truncation/stash overhead, even with a maximum 254-byte upstream QNAME.
+func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int) int {
+	budget := peerBudget
+	if budget <= 0 || budget > maxUDP {
+		budget = maxUDP
+	}
+	if budget < 512 {
+		budget = 512
+	}
+
+	// Base32-encoded DeemXray RDATA (URI/CAA) expands 1.6x.
+	if deemMode && (qtype == 256 || qtype == 257) {
+		mtu := ((budget - 310) * 5 / 8) - 16
+		if mtu < 160 {
+			mtu = 160
+		}
+		if mtu > 480 {
+			mtu = 480
+		}
+		return mtu
+	}
+
+	switch qtype {
+	case 28: // AAAA: 28B wire per 15B data + 2B length prefix + 2B framing
+		recs := (budget - 340) / 28
+		mtu := recs*15 - 4
+		if mtu < 120 {
+			mtu = 120
+		}
+		if mtu > 440 && budget <= 1232 {
+			mtu = 440
+		}
+		if mtu > 1100 {
+			mtu = 1100
+		}
+		return mtu
+	case 1: // A: 16B wire per 3B data + 2B length prefix + 2B framing
+		recs := (budget - 320) / 16
+		mtu := recs*3 - 4
+		if mtu < 100 {
+			mtu = 100
+		}
+		if mtu > 150 && budget <= 1232 {
+			mtu = 150
+		}
+		if mtu > 480 {
+			mtu = 480
+		}
+		return mtu
+	case 5: // CNAME: base32 domain name capped at 255B wire
+		return 120
+	default: // Raw binary records: HTTPS(1FT2), SVCB, TXT, SPF, NULL, DNSKEY, URI, CAA
+		mtu := budget - 360
+		if mtu < 160 {
+			mtu = 160
+		}
+		if budget <= 1232 && mtu > 860 {
+			mtu = 860
+		}
+		if mtu > 1200 {
+			mtu = 1200
+		}
+		return mtu
 	}
 }

@@ -75,6 +75,9 @@ if c.get("maxSessions", 16) < 256:
 if c.get("maxStreams", 256) < 2048:
     c["maxStreams"] = 2048
     changed = True
+if c.get("window", 512) < 1024:
+    c["window"] = 1024
+    changed = True
 if changed:
     with open(path, "w") as f:
         json.dump(c, f, indent=2)

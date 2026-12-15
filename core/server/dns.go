@@ -337,6 +337,8 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !tcp && budget > 0 {
 		p.budget.Store(int32(budget))
 	}
+	p.qtype.Store(uint32(effType))
+	p.deemMode.Store(deemMode)
 	// Never hold the state-map lock while waiting for KCP output.
 	p.send.Lock()
 	defer p.send.Unlock()
@@ -356,7 +358,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					return finish()
 				}
 				if len(s.jobs) < 4 {
-					timer := time.NewTimer(200 * time.Microsecond)
+					timer := time.NewTimer(2 * time.Millisecond)
 					select {
 					case packet = <-p.outgoing:
 					case <-timer.C:

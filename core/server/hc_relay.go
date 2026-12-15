@@ -61,8 +61,8 @@ func newHCRelay(zone dns.Name, targetAddr string, maxQPS int) (*hcRelay, error) 
 	if err != nil {
 		return nil, err
 	}
-	_ = sock.SetReadBuffer(1024 * 1024)
-	_ = sock.SetWriteBuffer(1024 * 1024)
+	_ = sock.SetReadBuffer(4 * 1024 * 1024)
+	_ = sock.SetWriteBuffer(4 * 1024 * 1024)
 	if maxQPS <= 0 {
 		maxQPS = 20000
 	}

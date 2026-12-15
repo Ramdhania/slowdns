@@ -173,7 +173,7 @@ case "${1:-status}" in
 import json,sys
 src,dst,mode=sys.argv[1:]
 with open(src) as f:c=json.load(f)
-c['window']=1024 if mode=='fast' else 512
+c['window']=2048 if mode=='fast' else 1024
 with open(dst,'w') as f:json.dump(c,f,indent=2);f.write('\n')
 PY
   "$BIN" -config "$TMP" -check

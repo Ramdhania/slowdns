@@ -9,14 +9,16 @@ import (
 	"time"
 )
 
-const noiseMaxOutgoingQueue = 4096
+const noiseMaxOutgoingQueue = 1024
 
 type peer struct {
 	id            turbotunnel.ClientID
 	last          atomic.Int64
 	authenticated atomic.Bool
 	isNoise       atomic.Bool
+	deemMode      atomic.Bool
 	budget        atomic.Int32
+	qtype         atomic.Uint32
 	outgoing      chan []byte
 	send          sync.Mutex
 	stash         []byte

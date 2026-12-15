@@ -351,3 +351,45 @@ func TestEncodeAnswers1FTunnelRecords(t *testing.T) {
 		}
 	}
 }
+
+func TestOptimalNoiseKCPMTUFitsWireBudget(t *testing.T) {
+	s, err := New(fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct a near-maximum-length upstream QNAME (~240 bytes wire)
+	// to ensure the chosen MTU never overflows the EDNS0 budget.
+	label := strings.Repeat("a", 58)
+	qname, err := dns.ParseName(label + "." + label + "." + label + "." + s.cfg.Domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, qt := range []uint16{1, 5, 10, 16, 28, 48, 64, 65, 99, 256, 257} {
+		mtu := optimalNoiseKCPMTU(1232, qt, false, 1232)
+		if (qt == 16 || qt == 65 || qt == 99 || qt == 10) && mtu != 860 {
+			t.Fatalf("qtype %d expected 860B MTU on 1232B budget, got %d", qt, mtu)
+		}
+		payload := make([]byte, 2+mtu)
+		binary.BigEndian.PutUint16(payload[:2], uint16(mtu))
+		m := dns.Message{
+			ID:         0x1234,
+			Flags:      0x8400,
+			Question:   []dns.Question{{Name: qname, Type: qt, Class: 1}},
+			Answer:     s.encodeAnswers(qname, qt, payload, false),
+			Additional: []dns.RR{{Type: 41, Class: 1232}},
+		}
+		wire, err := m.WireFormat()
+		if err != nil {
+			t.Fatalf("qtype %d wire encode failed: %v", qt, err)
+		}
+		if len(wire) > 1232 {
+			t.Fatalf("qtype %d with MTU=%d produced %dB wire (>1232B)", qt, mtu, len(wire))
+		}
+	}
+	if got := optimalNoiseKCPMTU(512, 65, false, 1232); got != 160 {
+		t.Fatalf("512B budget expected 160B MTU, got %d", got)
+	}
+	if got := optimalNoiseKCPMTU(1232, 257, true, 1232); got > 480 || got < 160 {
+		t.Fatalf("deemMode CAA expected 160..480B MTU, got %d", got)
+	}
+}

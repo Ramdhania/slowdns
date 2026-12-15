@@ -337,12 +337,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !tcp && budget > 0 {
 		p.budget.Store(int32(budget))
 	}
-	// Cap UDP DNS answers at 1024B on standard 1232B configs to avoid silent
-	// >1050B UDP drops/fragmentation on mobile operator resolvers while still
-	// packing 2x450B KCP segments (900B) cleanly into short poll answers.
-	if !tcp && s.cfg.MaxUDP <= 1232 && budget > 1024 {
-		budget = 1024
-	}
 	p.qtype.Store(uint32(effType))
 	p.deemMode.Store(deemMode)
 	// Never hold the state-map lock while waiting for KCP output.
@@ -363,11 +357,8 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 					return finish()
 				}
-				// Only coalesce briefly when this query delivered an upstream KCP packet
-				// that may trigger an immediate ACK; empty polls return immediately (0 ms)
-				// so burst polls never stall p.send.Lock() or starve worker goroutines.
-				if len(packets) > 0 && len(s.jobs) < 4 {
-					timer := time.NewTimer(200 * time.Microsecond)
+				if len(s.jobs) < 4 {
+					timer := time.NewTimer(2 * time.Millisecond)
 					select {
 					case packet = <-p.outgoing:
 					case <-timer.C:
@@ -385,22 +376,12 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		r.Answer = s.encodeAnswers(q.Name, effType, candidate, deemMode)
 		wire := send()
 		if len(wire) > budget {
+			p.stash = packet
 			if len(payload) == 0 {
-				p.stashFails++
-				if p.stashFails >= 3 {
-					p.stash = nil
-					p.stashFails = 0
-					s.hub.drops.Add(1)
-				} else {
-					p.stash = packet
-					r.Flags |= 0x0200
-				}
-			} else {
-				p.stash = packet
+				r.Flags |= 0x0200
 			}
 			break
 		}
-		p.stashFails = 0
 		payload = candidate
 	}
 	r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)

@@ -69,7 +69,6 @@ type Server struct {
 	lastConnectErr                      string
 	lastDropReason                      string
 	lastPeerBudget                      atomic.Int64
-	dnsCache                            *dnsIPv4Cache
 	dial                                func(context.Context, string, string) (net.Conn, error)
 }
 
@@ -238,7 +237,6 @@ func New(c Config) (*Server, error) {
 		sessions:     make(map[*smux.Session]bool),
 		connections:  make(map[net.Conn]bool),
 	}
-	s.dnsCache = newDNSIPv4Cache(120*time.Second, 2048)
 	s.dial = s.dialPublic
 	s.accounts.SetStaleChecker(func(cid turbotunnel.ClientID) bool {
 		p := s.hub.get(cid, false)
@@ -696,15 +694,10 @@ func (s *Server) acceptKCP() {
 			<-s.sessionSlots
 			continue
 		}
-		initWin := s.cfg.Window
-		if initWin > 256 {
-			initWin = 256
-		}
 		conn.SetStreamMode(true)
-		conn.SetNoDelay(1, 20, 2, 1)
-		conn.SetWindowSize(initWin, initWin)
+		conn.SetNoDelay(1, 10, 2, 1)
+		conn.SetWindowSize(s.cfg.Window, s.cfg.Window)
 		conn.SetACKNoDelay(true)
-		conn.SetWriteDelay(false)
 		if !conn.SetMtu(s.cfg.MTU()) {
 			conn.Close()
 			<-s.sessionSlots
@@ -746,36 +739,47 @@ func (s *Server) acceptKCP() {
 			if pb > 0 {
 				s.lastPeerBudget.Store(int64(pb))
 			}
-			win := s.cfg.Window
-			if win > 256 {
-				win = 256
-			}
-			qt := uint16(p.qtype.Load())
-			targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
-			p.authenticated.Store(true)
 			if isNoise {
 				s.stats.noiseOK.Add(1)
+				p.authenticated.Store(true)
 				p.isNoise.Store(true)
+				// Fast-retransmit KCP tuned for 1FTunnel & MaxDNS:
+				// Match window (<=1024) with noiseMaxOutgoingQueue (1024) to prevent
+				// FIFO retransmit bufferbloat while maximizing per-answer MTU.
+				conn.SetNoDelay(1, 10, 2, 1)
+				conn.SetACKNoDelay(true)
+				noiseWin := s.cfg.Window
+				if noiseWin > noiseMaxOutgoingQueue {
+					noiseWin = noiseMaxOutgoingQueue
+				}
+				conn.SetWindowSize(noiseWin, noiseWin)
+				qt := uint16(p.qtype.Load())
+				targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
+				_ = conn.SetMtu(targetMTU)
+			} else if pb > 0 {
+				safeMTU := pb - 320
+				if safeMTU < 160 {
+					safeMTU = 160
+				}
+				if safeMTU < s.cfg.MTU() {
+					_ = conn.SetMtu(safeMTU)
+				}
 			}
-			// Low-latency KCP tuning matching hc-slowdns + anti-drop queue ratio:
-			// SetWriteDelay(false) flushes writes immediately (0ms tick wait),
-			// interval=20ms stops premature retransmits on mobile RTT, and
-			// window<=256 vs queue=1024 eliminates self-inflicted queueDrops.
-			conn.SetNoDelay(1, 20, 2, 1)
-			conn.SetACKNoDelay(true)
-			conn.SetWriteDelay(false)
-			conn.SetWindowSize(win, win)
-			_ = conn.SetMtu(targetMTU)
 
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
-			// 2 KB smux frames interleave ping, DNS, and parallel web TLS handshakes
-			// cleanly without stalling behind large download chunks.
-			cfg.MaxFrameSize = 2048
-			cfg.MaxReceiveBuffer = 4 * 1024 * 1024
-			cfg.MaxStreamBuffer = 512 * 1024
+			if isNoise {
+				// 16 KB smux frames + 1 MB stream buffer cut AEAD/header overhead 8x
+				// on 1FTunnel & MaxDNS while staying responsive for keepalive pings.
+				cfg.MaxFrameSize = 16384
+				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+				cfg.MaxStreamBuffer = 1024 * 1024
+			} else {
+				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
+				cfg.MaxStreamBuffer = 1024 * 1024
+			}
 			session, e := smux.Server(sessionConn, cfg)
 			if e != nil {
 				return
@@ -875,22 +879,12 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 	if budget < 512 {
 		budget = 512
 	}
-	// Match the 1024B safe UDP response cap on standard 1232B resolvers so
-	// every QTYPE stays well below operator >1050B UDP drop thresholds while
-	// packing 2x450B segments (900B) cleanly into short poll answers.
-	effBudget := budget
-	if maxUDP <= 1232 && effBudget > 1024 {
-		effBudget = 1024
-	}
 
 	// Base32-encoded DeemXray RDATA (URI/CAA) expands 1.6x.
 	if deemMode && (qtype == 256 || qtype == 257) {
-		mtu := ((effBudget - 310) * 5 / 8) - 16
+		mtu := ((budget - 310) * 5 / 8) - 16
 		if mtu < 160 {
 			mtu = 160
-		}
-		if effBudget <= 1024 && mtu > 390 {
-			mtu = 390
 		}
 		if mtu > 480 {
 			mtu = 480
@@ -900,26 +894,26 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 
 	switch qtype {
 	case 28: // AAAA: 28B wire per 15B data + 2B length prefix + 2B framing
-		recs := (effBudget - 340) / 28
+		recs := (budget - 340) / 28
 		mtu := recs*15 - 4
 		if mtu < 120 {
 			mtu = 120
 		}
-		if effBudget <= 1024 && mtu > 340 {
-			mtu = 340
+		if mtu > 440 && budget <= 1232 {
+			mtu = 440
 		}
 		if mtu > 1100 {
 			mtu = 1100
 		}
 		return mtu
 	case 1: // A: 16B wire per 3B data + 2B length prefix + 2B framing
-		recs := (effBudget - 320) / 16
+		recs := (budget - 320) / 16
 		mtu := recs*3 - 4
 		if mtu < 100 {
 			mtu = 100
 		}
-		if effBudget <= 1024 && mtu > 120 {
-			mtu = 120
+		if mtu > 150 && budget <= 1232 {
+			mtu = 150
 		}
 		if mtu > 480 {
 			mtu = 480
@@ -928,12 +922,12 @@ func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int)
 	case 5: // CNAME: base32 domain name capped at 255B wire
 		return 120
 	default: // Raw binary records: HTTPS(1FT2), SVCB, TXT, SPF, NULL, DNSKEY, URI, CAA
-		mtu := effBudget - 360
+		mtu := budget - 360
 		if mtu < 160 {
 			mtu = 160
 		}
-		if effBudget <= 1024 && mtu > 450 {
-			mtu = 450
+		if budget <= 1232 && mtu > 860 {
+			mtu = 860
 		}
 		if mtu > 1200 {
 			mtu = 1200

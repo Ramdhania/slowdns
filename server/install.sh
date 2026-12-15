@@ -455,14 +455,6 @@ if ! systemctl is-active --quiet dns-vless-server.service; then
   fail 'Service server tidak aktif. Lihat: journalctl -u dns-vless-server -n 40 --no-pager'
 fi
 
-if [[ "$HC_ACTIVE" == "1" ]]; then
-  HC_PUBKEY=$("$HC_BIN" pubkey 2>/dev/null || true)
-  printf 'HC Relay     : AKTIF (NS: hc.%s)\n' "$TUNNEL"
-  if [[ -n "$HC_PUBKEY" ]]; then
-    printf 'HC PubKey    : %s\n' "$HC_PUBKEY"
-  fi
-fi
-
 if [[ "$BOT_READY" == "1" ]]; then
   systemctl enable dns-vless-bot.service >/dev/null 2>&1 || true
   systemctl restart dns-vless-bot.service || true
@@ -540,6 +532,14 @@ if [[ "$SSL_ACTIVE" == "1" ]]; then
   printf "SSL Port 443 : AKTIF (Let's Encrypt ECDSA - %s)\n" "$NAMESERVER"
 else
   printf 'SSL Port 443 : BELUM AKTIF (jalankan: sudo dns-vlessctl ssl setelah record A & port 80 siap)\n'
+fi
+
+if [[ "$HC_ACTIVE" == "1" ]]; then
+  HC_PUBKEY=$("$HC_BIN" pubkey 2>/dev/null || true)
+  printf 'HC Relay     : AKTIF (NS: hc.%s)\n' "$TUNNEL"
+  if [[ -n "$HC_PUBKEY" ]]; then
+    printf 'HC PubKey    : %s\n' "$HC_PUBKEY"
+  fi
 fi
 
 if [[ "$BOT_READY" == "1" ]]; then

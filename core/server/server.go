@@ -69,6 +69,7 @@ type Server struct {
 	lastConnectErr                      string
 	lastDropReason                      string
 	lastPeerBudget                      atomic.Int64
+	dnsCache                            *dnsIPv4Cache
 	dial                                func(context.Context, string, string) (net.Conn, error)
 }
 
@@ -237,6 +238,7 @@ func New(c Config) (*Server, error) {
 		sessions:     make(map[*smux.Session]bool),
 		connections:  make(map[net.Conn]bool),
 	}
+	s.dnsCache = newDNSIPv4Cache(120*time.Second, 2048)
 	s.dial = s.dialPublic
 	s.accounts.SetStaleChecker(func(cid turbotunnel.ClientID) bool {
 		p := s.hub.get(cid, false)
@@ -694,9 +696,13 @@ func (s *Server) acceptKCP() {
 			<-s.sessionSlots
 			continue
 		}
+		initWin := s.cfg.Window
+		if initWin > 512 {
+			initWin = 512
+		}
 		conn.SetStreamMode(true)
 		conn.SetNoDelay(1, 10, 2, 1)
-		conn.SetWindowSize(s.cfg.Window, s.cfg.Window)
+		conn.SetWindowSize(initWin, initWin)
 		conn.SetACKNoDelay(true)
 		if !conn.SetMtu(s.cfg.MTU()) {
 			conn.Close()
@@ -739,47 +745,34 @@ func (s *Server) acceptKCP() {
 			if pb > 0 {
 				s.lastPeerBudget.Store(int64(pb))
 			}
+			win := s.cfg.Window
+			if win > 512 {
+				win = 512
+			}
+			qt := uint16(p.qtype.Load())
+			targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
 			if isNoise {
 				s.stats.noiseOK.Add(1)
 				p.authenticated.Store(true)
 				p.isNoise.Store(true)
-				// Fast-retransmit KCP tuned for 1FTunnel & MaxDNS:
-				// Match window (<=1024) with noiseMaxOutgoingQueue (1024) to prevent
-				// FIFO retransmit bufferbloat while maximizing per-answer MTU.
-				conn.SetNoDelay(1, 10, 2, 1)
-				conn.SetACKNoDelay(true)
-				noiseWin := s.cfg.Window
-				if noiseWin > noiseMaxOutgoingQueue {
-					noiseWin = noiseMaxOutgoingQueue
-				}
-				conn.SetWindowSize(noiseWin, noiseWin)
-				qt := uint16(p.qtype.Load())
-				targetMTU := optimalNoiseKCPMTU(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP)
-				_ = conn.SetMtu(targetMTU)
-			} else if pb > 0 {
-				safeMTU := pb - 320
-				if safeMTU < 160 {
-					safeMTU = 160
-				}
-				if safeMTU < s.cfg.MTU() {
-					_ = conn.SetMtu(safeMTU)
-				}
 			}
+			// Low-latency KCP tuning for BOTH Noise (MaxDNS/1FTunnel) and Plain Mode 2
+			// (DeemXray/DNSVless Lite): bounded window (<=512) + adaptive per-QTYPE MTU
+			// maximizes payload per DNS answer without multi-second FIFO bufferbloat.
+			conn.SetNoDelay(1, 10, 2, 1)
+			conn.SetACKNoDelay(true)
+			conn.SetWindowSize(win, win)
+			_ = conn.SetMtu(targetMTU)
 
 			cfg := smux.DefaultConfig()
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
-			if isNoise {
-				// 16 KB smux frames + 1 MB stream buffer cut AEAD/header overhead 8x
-				// on 1FTunnel & MaxDNS while staying responsive for keepalive pings.
-				cfg.MaxFrameSize = 16384
-				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-				cfg.MaxStreamBuffer = 1024 * 1024
-			} else {
-				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-				cfg.MaxStreamBuffer = 1024 * 1024
-			}
+			// 4 KB smux frames on BOTH Noise and Plain tunnels prevent 16-32 KB
+			// head-of-line blocking so ping, DNS, and TLS handshakes interleave fast.
+			cfg.MaxFrameSize = 4096
+			cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+			cfg.MaxStreamBuffer = 512 * 1024
 			session, e := smux.Server(sessionConn, cfg)
 			if e != nil {
 				return

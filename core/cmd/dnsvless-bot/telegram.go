@@ -525,9 +525,10 @@ func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overr
 	return u.String()
 }
 
-// build1FTunnelURI builds the 1FTunnel-compatible VLESS SlowDNS import URI:
+// build1FTunnelURI builds the 1FTunnel-compatible VLESS SlowDNS WS import URI.
+// Port 80 and Port 443 share the exact same query format (only the port changes):
 // vless://UUID@ns:80?type=ws&path=%2Fvless&security=none&host=ns&encryption=none&slowdns=domain&slowdnskey=pubKey#name-slowdns
-func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey, transport string, port int, useTLS bool) string {
+func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey string, port int) string {
 	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
 	if addr == "" {
 		addr = ns
@@ -538,56 +539,32 @@ func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey, transport stri
 	}
 	if port <= 0 {
 		port = 80
-	}
-	tr := strings.ToLower(strings.TrimSpace(transport))
-	if tr == "" {
-		tr = "ws"
-	}
-	sec := "none"
-	sniPart := ""
-	if useTLS {
-		sec = "tls"
-		sniPart = "&sni=" + url.QueryEscape(addr)
 	}
 	frag := strings.TrimSpace(a.Name)
 	if frag == "" {
 		frag = "1ftunnel"
 	}
-	suffix := "-slowdns"
-	var rawQuery string
-	if tr == "tcp" || tr == "raw" {
-		suffix = "-slowdns-raw"
-		rawQuery = fmt.Sprintf(
-			"type=tcp&security=%s%s&encryption=none&slowdns=%s&slowdnskey=%s",
-			sec,
-			sniPart,
-			url.QueryEscape(domain),
-			url.QueryEscape(pubKey),
-		)
-	} else {
-		rawQuery = fmt.Sprintf(
-			"type=ws&path=%s&security=%s%s&host=%s&encryption=none&slowdns=%s&slowdnskey=%s",
-			url.QueryEscape(path),
-			sec,
-			sniPart,
-			url.QueryEscape(addr),
-			url.QueryEscape(domain),
-			url.QueryEscape(pubKey),
-		)
-	}
+	rawQuery := fmt.Sprintf(
+		"type=ws&path=%s&security=none&host=%s&encryption=none&slowdns=%s&slowdnskey=%s",
+		url.QueryEscape(path),
+		url.QueryEscape(addr),
+		url.QueryEscape(domain),
+		url.QueryEscape(pubKey),
+	)
 	u := url.URL{
 		Scheme:   "vless",
 		User:     url.User(a.UUID),
 		Host:     fmt.Sprintf("%s:%d", addr, port),
 		RawQuery: rawQuery,
-		Fragment: frag + suffix,
+		Fragment: frag + "-slowdns",
 	}
 	return u.String()
 }
 
-// buildHCVlessURI builds a standard VLESS import URI for HTTP Custom (HC)
-// (supports WS/RAW on Port 80 No-TLS and Port 443 TLS).
-func (b *Bot) buildHCVlessURI(a AccountView, ns, transport string, port int, useTLS bool) string {
+// buildHCVlessURI builds the HTTP Custom VLESS WS import URI.
+// Port 80 and Port 443 share the exact same query format (only the port changes):
+// vless://UUID@ns:80?type=ws&path=%2Fvless&security=none&host=ns&encryption=none#name-hc
+func (b *Bot) buildHCVlessURI(a AccountView, ns string, port int) string {
 	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
 	if addr == "" {
 		addr = ns
@@ -599,44 +576,21 @@ func (b *Bot) buildHCVlessURI(a AccountView, ns, transport string, port int, use
 	if port <= 0 {
 		port = 80
 	}
-	tr := strings.ToLower(strings.TrimSpace(transport))
-	if tr == "" {
-		tr = "ws"
-	}
-	sec := "none"
-	sniPart := ""
-	if useTLS {
-		sec = "tls"
-		sniPart = "&sni=" + url.QueryEscape(addr)
-	}
 	frag := strings.TrimSpace(a.Name)
 	if frag == "" {
 		frag = "hc"
 	}
-	suffix := "-hc"
-	var rawQuery string
-	if tr == "tcp" || tr == "raw" {
-		suffix = "-hc-raw"
-		rawQuery = fmt.Sprintf(
-			"type=tcp&security=%s%s&encryption=none",
-			sec,
-			sniPart,
-		)
-	} else {
-		rawQuery = fmt.Sprintf(
-			"type=ws&path=%s&security=%s%s&host=%s&encryption=none",
-			url.QueryEscape(path),
-			sec,
-			sniPart,
-			url.QueryEscape(addr),
-		)
-	}
+	rawQuery := fmt.Sprintf(
+		"type=ws&path=%s&security=none&host=%s&encryption=none",
+		url.QueryEscape(path),
+		url.QueryEscape(addr),
+	)
 	u := url.URL{
 		Scheme:   "vless",
 		User:     url.User(a.UUID),
 		Host:     fmt.Sprintf("%s:%d", addr, port),
 		RawQuery: rawQuery,
-		Fragment: frag + suffix,
+		Fragment: frag + "-hc",
 	}
 	return u.String()
 }
@@ -758,6 +712,20 @@ func formatPublicAccessBadge(cfg GlobalSettings) string {
 		return "🟢 ON (Semua User)"
 	}
 	return "🔴 OFF (Khusus Admin)"
+}
+
+func formatAdminContactBadge(cfg GlobalSettings) string {
+	u := strings.TrimSpace(cfg.AdminContactURL)
+	if u == "" {
+		return "⚪ Belum diatur"
+	}
+	if strings.HasPrefix(u, "https://t.me/") {
+		rest := strings.TrimPrefix(u, "https://t.me/")
+		if rest != "" && !strings.HasPrefix(rest, "+") && !strings.ContainsAny(rest, "/?") {
+			return "@" + html.EscapeString(rest)
+		}
+	}
+	return html.EscapeString(u)
 }
 
 func formatForceJoinBadge(cfg GlobalSettings) string {

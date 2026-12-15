@@ -132,7 +132,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v4.6-hc-allinone (MaxDNS/1FTunnel/HC/DeemXray + Broadcast Media) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v4.7-hc-allinone (MaxDNS/1FTunnel/HC/DeemXray + Chat Admin + Broadcast Media) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -242,6 +242,14 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 				b.handlePendingInput(msg, user, act)
 				return
 			}
+			if len(msg.Photo) > 0 && act.Kind == "admin_broadcast_addtext" {
+				b.sendMessage(msg.Chat.ID, "⚠️ Silakan kirim <b>pesan teks</b> untuk caption gambar, bukan foto.",
+					&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+						{{Text: "🗑 Hapus Teks (Gambar Saja)", CallbackData: "a:bc:cleartext"}},
+						{{Text: "❌ Batal", CallbackData: "a:home"}},
+					}})
+				return
+			}
 			if msg.Document != nil && strings.HasPrefix(strings.ToLower(msg.Document.MimeType), "image/") && (act.Kind == "admin_broadcast" || act.Kind == "admin_broadcast_addphoto") {
 				b.sendMessage(msg.Chat.ID, "⚠️ Kirim gambar sebagai <b>Foto (Photo)</b>, bukan File/Document, agar tampil langsung sebagai gambar.",
 					&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
@@ -343,6 +351,9 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 		b.answerCallback(cbID, "")
 		b.showUserTutorial(chatID, msgID)
 
+	case data == "u:chatadmin":
+		b.answerCallback(cbID, "ℹ️ Kontak Admin belum diatur oleh Admin.")
+
 	case strings.HasPrefix(data, "u:acc:"):
 		parts := strings.SplitN(strings.TrimPrefix(data, "u:acc:"), ":", 2)
 		uuid := parts[0]
@@ -428,6 +439,14 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case data == "a:global":
 		b.answerCallback(cbID, "")
+		b.showAdminGlobalSettings(chatID, msgID, admin.ID)
+
+	case data == "a:gset:contact:clear":
+		if err := b.store.UpdateAdminContactURL(""); err != nil {
+			b.answerCallback(cbID, "Gagal menghapus kontak admin")
+		} else {
+			b.answerCallback(cbID, "🗑 Kontak Chat Admin dihapus")
+		}
 		b.showAdminGlobalSettings(chatID, msgID, admin.ID)
 
 	case strings.HasPrefix(data, "a:gset:"):

@@ -10,18 +10,28 @@ import (
 	"time"
 )
 
+func (b *Bot) chatAdminButton(cfg GlobalSettings) tgButton {
+	u := strings.TrimSpace(cfg.AdminContactURL)
+	if u != "" {
+		return tgButton{Text: "💬 Chat Admin", URL: u}
+	}
+	return tgButton{Text: "💬 Chat Admin", CallbackData: "u:chatadmin"}
+}
+
 func (b *Bot) showUserBotClosed(chatID, msgID int64) {
+	cfg := b.store.Settings()
 	text := "🔒 <b>BOT SEDANG MODE PRIVAT</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"Saat ini akses publik bot sedang <b>dinonaktifkan</b> oleh Admin.\n" +
 		"Hanya Admin yang dapat menggunakan bot untuk sementara waktu.\n\n" +
 		"Silakan coba kembali nanti."
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{{Text: "🔄 Cek Status Akses", CallbackData: "u:home"}},
-		},
+	rows := [][]tgButton{
+		{{Text: "🔄 Cek Status Akses", CallbackData: "u:home"}},
 	}
-	b.renderScreen(chatID, msgID, text, kb)
+	if strings.TrimSpace(cfg.AdminContactURL) != "" {
+		rows = append(rows, []tgButton{b.chatAdminButton(cfg)})
+	}
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func (b *Bot) showUserForceJoinScreen(chatID, msgID int64, statuses []forceJoinStatus) {
@@ -92,6 +102,7 @@ func (b *Bot) showUserHome(chatID, msgID int64, user BotUser) {
 		},
 		{
 			{Text: "📖 Tutorial", CallbackData: "u:tutorial"},
+			b.chatAdminButton(cfg),
 		},
 	}
 	if b.isAdmin(user.ID) {
@@ -124,7 +135,7 @@ func (b *Bot) showUserCreateScreen(chatID, msgID int64, user BotUser) {
 		sb.WriteString("Hubungi admin jika ingin reset atau menambah kuota buat akun.")
 		kb := &tgInlineKeyboard{
 			InlineKeyboard: [][]tgButton{
-				{{Text: "📋 Lihat Detail Akun", CallbackData: "u:detail"}},
+				{{Text: "📋 Lihat Detail Akun", CallbackData: "u:detail"}, b.chatAdminButton(cfg)},
 				{{Text: "🔙 Kembali ke Menu", CallbackData: "u:home"}},
 			},
 		}
@@ -451,19 +462,17 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				"• ⚙️ Mode DNS : <b>1FT2</b> (Rekomendasi) • TXT • NULL • AAAA • A\n",
 			html.EscapeString(pubKey), html.EscapeString(resHost),
 		)
-		switch mode {
-		case "1FT_WS443":
-			linkTitle = "Link App 1FTunnel WS / Port 443 TLS (tap untuk salin):"
-			uri = b.build1FTunnelURI(a, domain, ns, pubKey, "ws", 443, true)
-		case "1FT_RAW80":
-			linkTitle = "Link App 1FTunnel RAW / Port 80 No-TLS (tap untuk salin):"
-			uri = b.build1FTunnelURI(a, domain, ns, pubKey, "tcp", 80, false)
-		case "1FT_RAW443":
-			linkTitle = "Link App 1FTunnel RAW / Port 443 TLS (tap untuk salin):"
-			uri = b.build1FTunnelURI(a, domain, ns, pubKey, "tcp", 443, true)
-		default: // 1FT_WS80
-			linkTitle = "Link App 1FTunnel WS / Port 80 No-TLS (tap untuk salin):"
-			uri = b.build1FTunnelURI(a, domain, ns, pubKey, "ws", 80, false)
+		if mode == "1FT_RAW443" {
+			mode = "1FT_WS443"
+		} else if mode != "1FT_WS443" {
+			mode = "1FT_WS80"
+		}
+		if mode == "1FT_WS443" {
+			linkTitle = "Link App 1FTunnel WS / Port 443 (tap untuk salin):"
+			uri = b.build1FTunnelURI(a, domain, ns, pubKey, 443)
+		} else {
+			linkTitle = "Link App 1FTunnel WS / Port 80 (tap untuk salin):"
+			uri = b.build1FTunnelURI(a, domain, ns, pubKey, 80)
 		}
 
 	case isHCMode:
@@ -479,19 +488,17 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		extraInfo = hcKeyLine +
 			fmt.Sprintf("• 📡 DNS Resolver : <code>%s</code>\n", html.EscapeString(resHost)) +
 			"• ⚙️ Mode HC : <b>RX / VX</b> (Rekomendasi) • TXT • NULL • ST • FT\n"
-		switch mode {
-		case "HC_WS443":
-			linkTitle = "Link VLESS HTTP Custom WS / Port 443 TLS (impor + isi SlowDNS HC di atas):"
-			uri = b.buildHCVlessURI(a, ns, "ws", 443, true)
-		case "HC_RAW80":
-			linkTitle = "Link VLESS HTTP Custom RAW / Port 80 No-TLS (impor + isi SlowDNS HC di atas):"
-			uri = b.buildHCVlessURI(a, ns, "tcp", 80, false)
-		case "HC_RAW443":
-			linkTitle = "Link VLESS HTTP Custom RAW / Port 443 TLS (impor + isi SlowDNS HC di atas):"
-			uri = b.buildHCVlessURI(a, ns, "tcp", 443, true)
-		default: // HC_WS80
-			linkTitle = "Link VLESS HTTP Custom WS / Port 80 No-TLS (impor + isi SlowDNS HC di atas):"
-			uri = b.buildHCVlessURI(a, ns, "ws", 80, false)
+		if mode == "HC_RAW443" {
+			mode = "HC_WS443"
+		} else if mode != "HC_WS443" {
+			mode = "HC_WS80"
+		}
+		if mode == "HC_WS443" {
+			linkTitle = "Link VLESS HTTP Custom WS / Port 443 (impor + isi SlowDNS HC di atas):"
+			uri = b.buildHCVlessURI(a, ns, 443)
+		} else {
+			linkTitle = "Link VLESS HTTP Custom WS / Port 80 (impor + isi SlowDNS HC di atas):"
+			uri = b.buildHCVlessURI(a, ns, 80)
 		}
 
 	default: // DeemXray & DnsVlessL
@@ -626,55 +633,29 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 
 	case is1FTMode:
 		ws80 := "🚀 WS :80"
-		ws443 := "🔒 WS :443"
-		raw80 := "⚡ RAW :80"
-		raw443 := "🔒 RAW :443"
-		switch mode {
-		case "1FT_WS80":
-			ws80 = "✅ WS :80"
-		case "1FT_WS443":
+		ws443 := "⚡ WS :443"
+		if mode == "1FT_WS443" {
 			ws443 = "✅ WS :443"
-		case "1FT_RAW80":
-			raw80 = "✅ RAW :80"
-		case "1FT_RAW443":
-			raw443 = "✅ RAW :443"
+		} else {
+			ws80 = "✅ WS :80"
 		}
-		rows = append(rows,
-			[]tgButton{
-				{Text: ws80, CallbackData: "u:acc:" + a.UUID + ":1FT_WS80"},
-				{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":1FT_WS443"},
-			},
-			[]tgButton{
-				{Text: raw80, CallbackData: "u:acc:" + a.UUID + ":1FT_RAW80"},
-				{Text: raw443, CallbackData: "u:acc:" + a.UUID + ":1FT_RAW443"},
-			},
-		)
+		rows = append(rows, []tgButton{
+			{Text: ws80, CallbackData: "u:acc:" + a.UUID + ":1FT_WS80"},
+			{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":1FT_WS443"},
+		})
 
 	case isHCMode:
 		ws80 := "🚀 WS :80"
-		ws443 := "🔒 WS :443"
-		raw80 := "⚡ RAW :80"
-		raw443 := "🔒 RAW :443"
-		switch mode {
-		case "HC_WS80":
-			ws80 = "✅ WS :80"
-		case "HC_WS443":
+		ws443 := "⚡ WS :443"
+		if mode == "HC_WS443" {
 			ws443 = "✅ WS :443"
-		case "HC_RAW80":
-			raw80 = "✅ RAW :80"
-		case "HC_RAW443":
-			raw443 = "✅ RAW :443"
+		} else {
+			ws80 = "✅ WS :80"
 		}
-		rows = append(rows,
-			[]tgButton{
-				{Text: ws80, CallbackData: "u:acc:" + a.UUID + ":HC_WS80"},
-				{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":HC_WS443"},
-			},
-			[]tgButton{
-				{Text: raw80, CallbackData: "u:acc:" + a.UUID + ":HC_RAW80"},
-				{Text: raw443, CallbackData: "u:acc:" + a.UUID + ":HC_RAW443"},
-			},
-		)
+		rows = append(rows, []tgButton{
+			{Text: ws80, CallbackData: "u:acc:" + a.UUID + ":HC_WS80"},
+			{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":HC_WS443"},
+		})
 
 	default:
 		rows = append(rows,
@@ -719,7 +700,7 @@ func (b *Bot) showUserTutorial(chatID, msgID int64) {
 		"• Buka menu <b>➕ Buat Akun</b> atau <b>📋 Detail Akun</b>.\n" +
 		"• <b>⚡ App MaxDNS:</b> Default <b>MAX :80</b> (<code>maxdns://...</code>), tinggal salin &amp; impor.\n" +
 		"• <b>🚀 1FTunnel:</b> Default <b>WS :80</b> (<code>vless://...&amp;slowdns=...&amp;slowdnskey=...</code>). Tap <b>Impor</b> di 1FTunnel, lalu pilih mode <b>1FT2</b> (rekomendasi) / TXT / NULL / AAAA.\n" +
-		"• <b>📱 HTTP Custom:</b> Impor link <code>vless://</code> (WS/RAW :80 atau :443), lalu aktifkan metode <b>SlowDNS</b> dengan NS <code>hc....</code>, Kunci Publik HC, dan Type <b>RX / VX</b>.\n" +
+		"• <b>📱 HTTP Custom:</b> Impor link <code>vless://</code> (WS :80 atau :443), lalu aktifkan metode <b>SlowDNS</b> dengan NS <code>hc....</code>, Kunci Publik HC, dan Type <b>RX / VX</b>.\n" +
 		"• <b>🔗 DeemXray:</b> Impor link <code>dnstt://...</code> (tersedia SPF / TXT / NULL / URI / CAA / DNSKEY).\n\n" +
 		"<b>2. Optimasi Koneksi</b>\n" +
 		"• Port <b>80 (No-TLS)</b> umumnya lebih cepat &amp; ringan; gunakan Port <b>443 (TLS)</b> jika operator membatasi port 80.\n" +

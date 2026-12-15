@@ -30,6 +30,7 @@ type GlobalSettings struct {
 	PublicAccess      *bool              `json:"publicAccess,omitempty"`
 	ForceJoinEnabled  bool               `json:"forceJoinEnabled"`
 	ForceJoinChannels []ForceJoinChannel `json:"forceJoinChannels,omitempty"`
+	AdminContactURL   string             `json:"adminContactUrl,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -316,6 +317,14 @@ func (s *BotStore) UpdateGlobalQuotaGB(quotaGB float64) error {
 func (s *BotStore) UpdateGlobalDays(days int) error {
 	s.mu.Lock()
 	s.state.Settings.Days = days
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) UpdateAdminContactURL(contactURL string) error {
+	s.mu.Lock()
+	s.state.Settings.AdminContactURL = strings.TrimSpace(contactURL)
 	snap := s.saveSnapshotLocked()
 	s.mu.Unlock()
 	return s.persist(snap)

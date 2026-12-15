@@ -48,6 +48,7 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 			"🔐 <b>Kontrol Akses Bot</b>\n"+
 			"• Akses Publik : <b>%s</b>\n"+
 			"• Wajib Join : <b>%s</b>\n"+
+			"• 💬 Chat Admin : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"⚙️ <b>Setting Global Aktif</b>\n"+
 			"• 🌐 Limit IP : <b>%s</b>\n"+
@@ -62,6 +63,7 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		sessLine,
 		formatPublicAccessBadge(cfg),
 		formatForceJoinBadge(cfg),
+		formatAdminContactBadge(cfg),
 		formatLimitIPText(cfg.MaxIP),
 		formatQuotaGBText(cfg.QuotaGB),
 		formatDaysText(cfg.Days),
@@ -101,6 +103,7 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 			},
 			{
 				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
+				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
 			},
 			{
 				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
@@ -413,12 +416,14 @@ func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
 			"• 💾 Kuota Global : <b>%s</b>\n"+
 			"• 📅 Masa Aktif Global : <b>%s</b>\n"+
 			"• 🎟 Default Kuota Buat Akun : <b>%d akun / ID Tele</b>\n"+
+			"• 💬 Kontak Chat Admin : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"<i>Catatan: Anda juga bisa menerapkan Limit IP &amp; Kuota GB global ini ke seluruh akun yang sudah ada sekaligus.</i>",
 		formatLimitIPText(cfg.MaxIP),
 		formatQuotaGBText(cfg.QuotaGB),
 		formatDaysText(cfg.Days),
 		cfg.DefaultUserSlots,
+		formatAdminContactBadge(cfg),
 	)
 
 	kb := &tgInlineKeyboard{
@@ -429,6 +434,7 @@ func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
 			},
 			{
 				{Text: "📅 Ubah Masa Aktif", CallbackData: "a:gset:days"},
+				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
 			},
 			{
 				{Text: "🔄 Terapkan ke Semua Akun Aktif", CallbackData: "a:gapply"},
@@ -456,17 +462,28 @@ func (b *Bot) promptGlobalSetting(chatID, msgID int64, adminID int64, field stri
 		b.setPending(adminID, PendingAction{Kind: "admin_set_days"})
 		title = "📅 UBAH MASA AKTIF GLOBAL (HARI)"
 		desc = "Kirim masa aktif akun dalam hari.\nContoh: <code>30</code> (kirim <code>0</code> untuk Unlimited)"
+	case "contact":
+		cfg := b.store.Settings()
+		b.setPending(adminID, PendingAction{Kind: "admin_set_contact"})
+		title = "💬 SET KONTAK CHAT ADMIN"
+		desc = fmt.Sprintf(
+			"Kontak saat ini : <b>%s</b>\n\n"+
+				"Kirim <b>username</b> atau <b>link Telegram</b> akun admin yang akan otomatis dibuka saat user menekan tombol <b>💬 Chat Admin</b>:\n"+
+				"• Contoh username : <code>@Ramadhann121</code> atau <code>Ramadhann121</code>\n"+
+				"• Contoh link : <code>https://t.me/Ramadhann121</code>",
+			formatAdminContactBadge(cfg),
+		)
 	default:
 		return
 	}
 
 	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{{Text: "❌ Batal", CallbackData: "a:global"}},
-		},
+	var rows [][]tgButton
+	if field == "contact" && strings.TrimSpace(b.store.Settings().AdminContactURL) != "" {
+		rows = append(rows, []tgButton{{Text: "🗑 Hapus Kontak Admin", CallbackData: "a:gset:contact:clear"}})
 	}
-	b.renderScreen(chatID, msgID, text, kb)
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:global"}})
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func (b *Bot) confirmApplyGlobalToAll(chatID, msgID int64) {
@@ -698,13 +715,13 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		deemDomain = "dx." + deemDomain
 	}
 	dnsttURI := b.buildProfileURI(a, deemDomain, resp.Nameserver, b.cfg.DefaultQType)
-	hcURI := b.buildHCVlessURI(a, resp.Nameserver, "ws", 80, false)
+	hcURI := b.buildHCVlessURI(a, resp.Nameserver, 80)
 	linkSection := fmt.Sprintf("🔗 <b>Link DeemXray (%s):</b>\n<code>%s</code>",
 		html.EscapeString(b.cfg.DefaultQType), html.EscapeString(dnsttURI))
 	if resp.PublicKey != "" {
 		noTLS := false
 		maxURI := b.buildMaxDNSURIWithOptions(a, resp.Domain, resp.Nameserver, resp.PublicKey, "max", 80, &noTLS)
-		oneFTURI := b.build1FTunnelURI(a, resp.Domain, resp.Nameserver, resp.PublicKey, "ws", 80, false)
+		oneFTURI := b.build1FTunnelURI(a, resp.Domain, resp.Nameserver, resp.PublicKey, 80)
 		hcExtra := ""
 		if resp.HCDomain != "" {
 			hcExtra = fmt.Sprintf("\n📱 <b>HTTP Custom (WS :80):</b>\n<code>%s</code>\n• NS HC: <code>%s</code>", html.EscapeString(hcURI), html.EscapeString(resp.HCDomain))
@@ -1171,13 +1188,14 @@ func (b *Bot) showAdminBroadcastPreview(chatID, adminID int64, draftText, draftP
 	total := b.store.TotalUsers(b.admins)
 
 	if draftPhotoID != "" && draftText != "" {
-		previewText := html.EscapeString(draftText)
-		runes := []rune(previewText)
+		rawRunes := []rune(draftText)
 		note := ""
-		if len(runes) > 750 {
-			previewText = string(runes[:750]) + "..."
+		previewSrc := draftText
+		if len(rawRunes) > 650 {
+			previewSrc = string(rawRunes[:650]) + "..."
 			note = "\n<i>(Teks panjang &gt;1024 karakter akan dikirim otomatis sebagai foto + pesan teks penuh.)</i>"
 		}
+		previewText := html.EscapeString(previewSrc)
 		capText := fmt.Sprintf(
 			"📢 <b>PRATINJAU BROADCAST (GAMBAR + TEKS)</b>\n"+
 				"━━━━━━━━━━━━━━━━━━━━\n"+
@@ -1468,6 +1486,23 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		b.sendMessage(chatID, fmt.Sprintf("✅ Masa Aktif Global diubah menjadi <b>%s</b>.", formatDaysText(val)), nil)
 		b.showAdminGlobalSettings(chatID, 0, user.ID)
 
+	case "admin_set_contact":
+		parsedURL, err := parseAdminContactInput(text)
+		if err != nil {
+			b.sendMessage(chatID, "⚠️ "+html.EscapeString(err.Error())+"\n\nContoh: <code>@usernameadmin</code> atau <code>https://t.me/usernameadmin</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:global"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateAdminContactURL(parsedURL); err != nil {
+			log.Printf("UpdateAdminContactURL error: %v", err)
+			b.sendMessage(chatID, "❌ Gagal menyimpan kontak admin: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Kontak <b>💬 Chat Admin</b> berhasil disimpan:\n<code>%s</code>", html.EscapeString(parsedURL)),
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "💬 Tes Buka Chat Admin", URL: parsedURL}}}})
+		b.showAdminGlobalSettings(chatID, 0, user.ID)
+
 	case "admin_add_slot_one":
 		val, err := strconv.Atoi(text)
 		if err != nil || val <= 0 || val > 1000 {
@@ -1590,4 +1625,61 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		b.sendMessage(chatID, fmt.Sprintf("✅ Berhasil menambahkan <b>+%.2f GB</b> ke akun.", val), nil)
 		b.showAdminAccountDetail(chatID, 0, user.ID, act.TargetUUID)
 	}
+}
+
+// parseAdminContactInput memvalidasi dan menormalkan username atau link Telegram admin
+// menjadi URL https://t.me/... yang valid untuk tombol inline URL Telegram.
+func parseAdminContactInput(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("Username atau link Telegram admin tidak boleh kosong.")
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("Username atau link tidak boleh mengandung spasi.")
+	}
+
+	// Bentuk link: https://t.me/..., http://t.me/..., t.me/..., telegram.me/...
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "t.me/") || strings.HasPrefix(lower, "telegram.me/") ||
+		strings.HasPrefix(lower, "www.t.me/") || strings.HasPrefix(lower, "www.telegram.me/") {
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("Format link Telegram tidak valid.")
+		}
+		host := strings.ToLower(u.Host)
+		if host != "t.me" && host != "www.t.me" && host != "telegram.me" && host != "www.telegram.me" {
+			return "", fmt.Errorf("Gunakan link resmi Telegram (https://t.me/username).")
+		}
+		path := strings.TrimPrefix(strings.Trim(u.Path, "/"), "@")
+		if path == "" {
+			return "", fmt.Errorf("Link t.me harus menyertakan username admin (contoh: https://t.me/namaadmin).")
+		}
+		// Normalisasi ke https://t.me/<path>
+		norm := "https://t.me/" + path
+		if u.RawQuery != "" {
+			norm += "?" + u.RawQuery
+		}
+		return norm, nil
+	}
+
+	// Bentuk username: @username atau username
+	uname := strings.TrimPrefix(s, "@")
+	if len(uname) < 5 || len(uname) > 32 {
+		return "", fmt.Errorf("Username Telegram harus 5–32 karakter (huruf, angka, atau garis bawah).")
+	}
+	for i, r := range uname {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 && !isLetter {
+			return "", fmt.Errorf("Username Telegram harus diawali huruf.")
+		}
+		if !isLetter && !isDigit && r != '_' {
+			return "", fmt.Errorf("Username Telegram hanya boleh berisi huruf, angka, dan garis bawah (_).")
+		}
+	}
+	return "https://t.me/" + uname, nil
 }

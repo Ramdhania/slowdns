@@ -131,10 +131,18 @@ func TestBotStoreExportAndRestore(t *testing.T) {
 	if err := st.SetPublicAccess(false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddForceJoinChannel("-1001234567890", "Channel Test", "https://t.me/test"); err != nil {
+	if _, err := st.AddForceJoinChannel(ForceJoinChannel{
+		ChatID: "-1001234567890",
+		Title:  "Channel Test",
+		URL:    "https://t.me/test",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetOwner("11111111-1111-1111-1111-111111111111", "acc1", 1001, "budi", "Budi"); err != nil {
+	uBudi, _ := st.GetUser(1001)
+	if err := st.RecordAccountCreated("11111111-1111-1111-1111-111111111111", "acc1", uBudi, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateAdminContactURL("https://t.me/admincontoh"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -155,6 +163,9 @@ func TestBotStoreExportAndRestore(t *testing.T) {
 	}
 	if _, ok := st2.GetOwner("11111111-1111-1111-1111-111111111111"); !ok {
 		t.Fatal("expected restored account owner")
+	}
+	if st2.Settings().AdminContactURL != "https://t.me/admincontoh" {
+		t.Fatalf("expected restored AdminContactURL, got %q", st2.Settings().AdminContactURL)
 	}
 }
 
@@ -213,27 +224,50 @@ func TestURIBuildersMaxDNS1FTunnelAndHC(t *testing.T) {
 		t.Fatalf("unexpected MaxDNS default URI: %s", maxURI)
 	}
 
-	// 2. 1FTunnel Port 80 WS: exact format check
-	oneFT80 := bot.build1FTunnelURI(acc, "nsx-sg4-1forcr.zivpn.site", "sg4-1forcr.zivpn.site", pub, "ws", 80, false)
+	// 2. 1FTunnel Port 80 & 443 WS: exact same format, only port changes
+	oneFT80 := bot.build1FTunnelURI(acc, "nsx-sg4-1forcr.zivpn.site", "sg4-1forcr.zivpn.site", pub, 80)
 	want1FT80 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:80?type=ws&path=%2Fvless&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
 	if oneFT80 != want1FT80 {
 		t.Fatalf("1FTunnel WS:80 mismatch:\n got: %s\nwant: %s", oneFT80, want1FT80)
 	}
-
-	// 3. 1FTunnel Port 443 WS TLS
-	oneFT443 := bot.build1FTunnelURI(acc, "dnstt.example.com", "dns.example.com", pub, "ws", 443, true)
-	want1FT443 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:443?type=ws&path=%2Fvless&security=tls&sni=dns.example.com&host=dns.example.com&encryption=none&slowdns=dnstt.example.com&slowdnskey=" + pub + "#trial4471-slowdns"
+	oneFT443 := bot.build1FTunnelURI(acc, "nsx-sg4-1forcr.zivpn.site", "sg4-1forcr.zivpn.site", pub, 443)
+	want1FT443 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:443?type=ws&path=%2Fvless&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
 	if oneFT443 != want1FT443 {
 		t.Fatalf("1FTunnel WS:443 mismatch:\n got: %s\nwant: %s", oneFT443, want1FT443)
 	}
 
-	// 4. HC VLESS Port 80 & Port 443
-	hc80 := bot.buildHCVlessURI(acc, "dns.example.com", "ws", 80, false)
+	// 3. HC VLESS Port 80 & Port 443: exact same format, only port changes
+	hc80 := bot.buildHCVlessURI(acc, "dns.example.com", 80)
 	if hc80 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:80?type=ws&path=%2Fvless&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
 		t.Fatalf("unexpected HC WS:80 URI: %s", hc80)
 	}
-	hc443 := bot.buildHCVlessURI(acc, "dns.example.com", "ws", 443, true)
-	if hc443 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:443?type=ws&path=%2Fvless&security=tls&sni=dns.example.com&host=dns.example.com&encryption=none#trial4471-hc" {
+	hc443 := bot.buildHCVlessURI(acc, "dns.example.com", 443)
+	if hc443 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:443?type=ws&path=%2Fvless&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
 		t.Fatalf("unexpected HC WS:443 URI: %s", hc443)
+	}
+}
+
+func TestParseAdminContactInput(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"@Ramadhann121", "https://t.me/Ramadhann121"},
+		{"Ramadhann121", "https://t.me/Ramadhann121"},
+		{"t.me/Ramadhann121", "https://t.me/Ramadhann121"},
+		{"https://t.me/Ramadhann121", "https://t.me/Ramadhann121"},
+		{"https://t.me/@Ramadhann121", "https://t.me/Ramadhann121"},
+		{"http://telegram.me/Ramadhann121?text=Halo", "https://t.me/Ramadhann121?text=Halo"},
+	}
+	for _, tc := range cases {
+		got, err := parseAdminContactInput(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("parseAdminContactInput(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "ab", "123456", "https://example.com/abc", "https://t.me/", "@bad name"} {
+		if _, err := parseAdminContactInput(bad); err == nil {
+			t.Fatalf("expected error for invalid admin contact %q", bad)
+		}
 	}
 }

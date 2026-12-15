@@ -431,6 +431,16 @@ fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
+# Optimasi buffer soket UDP kernel (mencegah UdpRcvbufErrors & lonjakan ping)
+cat >/etc/sysctl.d/99-slowdns-tuning.conf <<'SYSCTL'
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.rmem_default=4194304
+net.core.wmem_default=4194304
+net.core.netdev_max_backlog=16384
+SYSCTL
+sysctl -p /etc/sysctl.d/99-slowdns-tuning.conf >/dev/null 2>&1 || true
+
 systemctl daemon-reload
 systemctl enable dns-vless-server.service >/dev/null 2>&1 || true
 

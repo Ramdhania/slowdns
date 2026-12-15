@@ -25,7 +25,9 @@ import (
 
 const (
 	noiseProtocolName      = "Noise_NK_25519_ChaChaPoly_BLAKE2s"
+	noiseKKProtocolName    = "Noise_KK_25519_ChaChaPoly_BLAKE2s"
 	dnsttNoisePrologue     = "dnstt 2020-04-13"
+	oneFTunnelPeerPubHex   = "848322c49d9bf2205c4a301889fba6ac5478956237a1c7a512fb906a8d834b0a"
 	noiseKeyLen            = 32
 	noiseMaxWriteChunk     = 4096
 	noiseMaxHandshakeFrame = 4096
@@ -273,6 +275,26 @@ func newNoiseNKSymmetricState(responderPub, prologue []byte) *noiseSymmetricStat
 	return ss
 }
 
+func newNoiseKKSymmetricState(initiatorPub, responderPub, prologue []byte) *noiseSymmetricState {
+	nameBytes := []byte(noiseKKProtocolName)
+	var h []byte
+	if len(nameBytes) <= 32 {
+		h = make([]byte, 32)
+		copy(h, nameBytes)
+	} else {
+		h = blake2sHash(nameBytes)
+	}
+	ss := &noiseSymmetricState{
+		ck: append([]byte(nil), h...),
+		h:  h,
+	}
+	ss.mixHash(prologue)
+	// KK pre-messages: -> s (initiator static public key), <- s (responder static public key).
+	ss.mixHash(initiatorPub)
+	ss.mixHash(responderPub)
+	return ss
+}
+
 func (ss *noiseSymmetricState) mixHash(data []byte) {
 	ss.h = blake2sHash(ss.h, data)
 }
@@ -407,11 +429,23 @@ func readNoiseHandshakeFrame(r io.Reader) ([]byte, error) {
 	return msg, nil
 }
 
-// NewNoiseServerConn performs the responder side of Noise_NK_25519_ChaChaPoly_BLAKE2s.
-// It tries the official DNSTT prologue ("dnstt 2020-04-13") first and automatically
-// falls back to an empty prologue for custom Noise_NK clients.
+func defaultNoiseKKPeers() [][]byte {
+	peerPub, err := hex.DecodeString(oneFTunnelPeerPubHex)
+	if err != nil || len(peerPub) != noiseKeyLen {
+		return nil
+	}
+	return [][]byte{peerPub}
+}
+
+// NewNoiseServerConn performs the responder side of Noise_NK_25519_ChaChaPoly_BLAKE2s
+// (standard DNSTT / App MaxDNS) and falls back to Noise_KK_25519_ChaChaPoly_BLAKE2s
+// for 1FTunnel 0.7.22+ clients.
 func NewNoiseServerConn(rw net.Conn, serverPriv, serverPub []byte) (net.Conn, error) {
-	// Message 1: -> e, es
+	return newNoiseServerConnWithKKPeers(rw, serverPriv, serverPub, defaultNoiseKKPeers())
+}
+
+func newNoiseServerConnWithKKPeers(rw net.Conn, serverPriv, serverPub []byte, kkPeers [][]byte) (net.Conn, error) {
+	// Message 1: -> e, es (NK) or -> e, es, ss (KK)
 	msg1, err := readNoiseHandshakeFrame(rw)
 	if err != nil {
 		return nil, err
@@ -423,6 +457,9 @@ func NewNoiseServerConn(rw net.Conn, serverPriv, serverPub []byte) (net.Conn, er
 	}
 
 	var ss *noiseSymmetricState
+	var kkPeerPub []byte
+
+	// 1. Try Noise_NK (DNSTT standard prologue & empty prologue)
 	for _, prologue := range [][]byte{[]byte(dnsttNoisePrologue), nil} {
 		cand := newNoiseNKSymmetricState(serverPub, prologue)
 		cand.mixHash(remoteE)
@@ -434,11 +471,38 @@ func NewNoiseServerConn(rw net.Conn, serverPriv, serverPub []byte) (net.Conn, er
 			break
 		}
 	}
+
+	// 2. Fallback to Noise_KK (1FTunnel 0.7.22+ app-lock handshake)
+	if ss == nil {
+		for _, peerPub := range kkPeers {
+			if len(peerPub) != noiseKeyLen {
+				continue
+			}
+			staticSS, dhErr := curve25519.X25519(serverPriv, peerPub)
+			if dhErr != nil {
+				continue
+			}
+			cand := newNoiseKKSymmetricState(peerPub, serverPub, []byte(dnsttNoisePrologue))
+			cand.mixHash(remoteE)
+			if err := cand.mixKey(es); err != nil {
+				continue
+			}
+			if err := cand.mixKey(staticSS); err != nil {
+				continue
+			}
+			if _, err := cand.decryptAndHash(msg1[noiseKeyLen:]); err == nil {
+				ss = cand
+				kkPeerPub = peerPub
+				break
+			}
+		}
+	}
+
 	if ss == nil {
 		return nil, errors.New("noise message 1 auth failed")
 	}
 
-	// Message 2: <- e, ee
+	// Message 2: <- e, ee (NK) or <- e, ee, se (KK)
 	ephPriv, ephPub, err := GenerateNoiseKeypair()
 	if err != nil {
 		return nil, err
@@ -450,6 +514,15 @@ func NewNoiseServerConn(rw net.Conn, serverPriv, serverPub []byte) (net.Conn, er
 	}
 	if err := ss.mixKey(ee); err != nil {
 		return nil, err
+	}
+	if len(kkPeerPub) == noiseKeyLen {
+		se, err := curve25519.X25519(ephPriv, kkPeerPub)
+		if err != nil {
+			return nil, errors.New("noise se dh failed")
+		}
+		if err := ss.mixKey(se); err != nil {
+			return nil, err
+		}
 	}
 	tag, err := ss.encryptAndHash(nil)
 	if err != nil {
@@ -463,6 +536,78 @@ func NewNoiseServerConn(rw net.Conn, serverPriv, serverPub []byte) (net.Conn, er
 	}
 
 	recvCS, sendCS, err := ss.split()
+	if err != nil {
+		return nil, err
+	}
+	return &noiseConn{
+		Conn: rw,
+		recv: recvCS,
+		send: sendCS,
+	}, nil
+}
+
+// newNoiseKKClientConn performs the initiator side of Noise_KK_25519_ChaChaPoly_BLAKE2s
+// (used to verify 1FTunnel-compatible handshakes in unit tests).
+func newNoiseKKClientConn(rw net.Conn, clientPriv, clientPub, serverPub, prologue []byte) (net.Conn, error) {
+	ss := newNoiseKKSymmetricState(clientPub, serverPub, prologue)
+
+	// Message 1: -> e, es, ss
+	ephPriv, ephPub, err := GenerateNoiseKeypair()
+	if err != nil {
+		return nil, err
+	}
+	ss.mixHash(ephPub)
+	es, err := curve25519.X25519(ephPriv, serverPub)
+	if err != nil {
+		return nil, errors.New("noise es dh failed")
+	}
+	if err := ss.mixKey(es); err != nil {
+		return nil, err
+	}
+	staticSS, err := curve25519.X25519(clientPriv, serverPub)
+	if err != nil {
+		return nil, errors.New("noise ss dh failed")
+	}
+	if err := ss.mixKey(staticSS); err != nil {
+		return nil, err
+	}
+	tag, err := ss.encryptAndHash(nil)
+	if err != nil {
+		return nil, err
+	}
+	msg1 := make([]byte, len(ephPub)+len(tag))
+	copy(msg1, ephPub)
+	copy(msg1[len(ephPub):], tag)
+	if err := writeNoiseFrame(rw, msg1); err != nil {
+		return nil, err
+	}
+
+	// Message 2: <- e, ee, se
+	msg2, err := readNoiseHandshakeFrame(rw)
+	if err != nil {
+		return nil, err
+	}
+	remoteE := msg2[:noiseKeyLen]
+	ss.mixHash(remoteE)
+	ee, err := curve25519.X25519(ephPriv, remoteE)
+	if err != nil {
+		return nil, errors.New("noise ee dh failed")
+	}
+	if err := ss.mixKey(ee); err != nil {
+		return nil, err
+	}
+	se, err := curve25519.X25519(clientPriv, remoteE)
+	if err != nil {
+		return nil, errors.New("noise se dh failed")
+	}
+	if err := ss.mixKey(se); err != nil {
+		return nil, err
+	}
+	if _, err := ss.decryptAndHash(msg2[noiseKeyLen:]); err != nil {
+		return nil, errors.New("noise message 2 auth failed")
+	}
+
+	sendCS, recvCS, err := ss.split()
 	if err != nil {
 		return nil, err
 	}

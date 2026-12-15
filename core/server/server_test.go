@@ -295,3 +295,59 @@ func TestStopCancelsIdleOutbound(t *testing.T) {
 		t.Fatal("idle outbound prevented shutdown")
 	}
 }
+
+func TestEncodeAnswers1FTunnelRecords(t *testing.T) {
+	s, err := New(fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	qname, _ := dns.ParseName("abcd." + s.cfg.Domain)
+	payload := []byte("0123456789abcdef-1ftunnel")
+
+	// AAAA (28): 2-byte big-endian length prefix + 15B chunks per record
+	aaaaEmpty := s.encodeAnswers(qname, 28, nil, false)
+	if len(aaaaEmpty) != 1 || len(aaaaEmpty[0].Data) != 16 || aaaaEmpty[0].Data[0] != 0 || aaaaEmpty[0].Data[1] != 0 || aaaaEmpty[0].Data[2] != 0 {
+		t.Fatalf("unexpected empty AAAA encoding: %+v", aaaaEmpty)
+	}
+	aaaaRRs := s.encodeAnswers(qname, 28, payload, false)
+	if len(aaaaRRs) != 2 {
+		t.Fatalf("expected 2 AAAA records for %d bytes, got %d", len(payload), len(aaaaRRs))
+	}
+	var aaaaJoined []byte
+	for i, rr := range aaaaRRs {
+		if rr.Type != 28 || len(rr.Data) != 16 || int(rr.Data[0]) != i {
+			t.Fatalf("bad AAAA record %d: %+v", i, rr)
+		}
+		aaaaJoined = append(aaaaJoined, rr.Data[1:]...)
+	}
+	nAAAA := int(binary.BigEndian.Uint16(aaaaJoined[:2]))
+	if nAAAA != len(payload) || !bytes.Equal(aaaaJoined[2:2+nAAAA], payload) {
+		t.Fatalf("AAAA decode mismatch: len=%d got=%q", nAAAA, aaaaJoined[2:2+nAAAA])
+	}
+
+	// A (1): 2-byte big-endian length prefix + 3B chunks per record
+	aRRs := s.encodeAnswers(qname, 1, payload[:5], false)
+	var aJoined []byte
+	for i, rr := range aRRs {
+		if rr.Type != 1 || len(rr.Data) != 4 || int(rr.Data[0]) != i {
+			t.Fatalf("bad A record %d: %+v", i, rr)
+		}
+		aJoined = append(aJoined, rr.Data[1:]...)
+	}
+	nA := int(binary.BigEndian.Uint16(aJoined[:2]))
+	if nA != 5 || !bytes.Equal(aJoined[2:2+nA], payload[:5]) {
+		t.Fatalf("A decode mismatch: len=%d got=%q", nA, aJoined[2:2+nA])
+	}
+
+	// SVCB (64) & HTTPS (65): RFC 9460 ServiceMode prio=1, target=".", key=0xff00, uint16 len, payload
+	for _, qt := range []uint16{64, 65} {
+		rrs := s.encodeAnswers(qname, qt, payload, false)
+		if len(rrs) != 1 || rrs[0].Type != qt {
+			t.Fatalf("unexpected RR count/type for %d: %+v", qt, rrs)
+		}
+		d := rrs[0].Data
+		if len(d) != 7+len(payload) || !bytes.Equal(d[:5], []byte{0x00, 0x01, 0x00, 0xff, 0x00}) || int(binary.BigEndian.Uint16(d[5:7])) != len(payload) || !bytes.Equal(d[7:], payload) {
+			t.Fatalf("SVCB/HTTPS (%d) mismatch: %x", qt, d)
+		}
+	}
+}

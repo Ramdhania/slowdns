@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,7 +71,7 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 		}
 		return conn, nil
 	}
-	ips, e := s.lookupIPv4Cached(ctx, host)
+	ips, e := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if e != nil {
 		return nil, fmt.Errorf("target resolution %s: %w", host, e)
 	}
@@ -393,91 +392,4 @@ func (s *Server) proxyUDP(stream net.Conn, remote net.Conn, acc *liveAccount) {
 	remote.Close()
 	stream.Close()
 	<-done
-}
-
-type dnsCacheEntry struct {
-	ips     []net.IP
-	expires int64
-}
-
-type dnsIPv4Cache struct {
-	mu         sync.RWMutex
-	entries    map[string]dnsCacheEntry
-	ttl        time.Duration
-	maxEntries int
-}
-
-func newDNSIPv4Cache(ttl time.Duration, maxEntries int) *dnsIPv4Cache {
-	if ttl <= 0 {
-		ttl = 120 * time.Second
-	}
-	if maxEntries <= 0 {
-		maxEntries = 2048
-	}
-	return &dnsIPv4Cache{
-		entries:    make(map[string]dnsCacheEntry, 256),
-		ttl:        ttl,
-		maxEntries: maxEntries,
-	}
-}
-
-func (c *dnsIPv4Cache) get(host string) ([]net.IP, bool) {
-	if c == nil {
-		return nil, false
-	}
-	now := time.Now().UnixNano()
-	c.mu.RLock()
-	ent, ok := c.entries[host]
-	c.mu.RUnlock()
-	if !ok || now > ent.expires || len(ent.ips) == 0 {
-		return nil, false
-	}
-	return ent.ips, true
-}
-
-func (c *dnsIPv4Cache) set(host string, ips []net.IP) {
-	if c == nil || len(ips) == 0 {
-		return
-	}
-	copied := make([]net.IP, 0, len(ips))
-	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			cp := make(net.IP, 4)
-			copy(cp, v4)
-			copied = append(copied, cp)
-		}
-	}
-	if len(copied) == 0 {
-		return
-	}
-	now := time.Now().UnixNano()
-	c.mu.Lock()
-	if len(c.entries) >= c.maxEntries {
-		for k, v := range c.entries {
-			if now > v.expires {
-				delete(c.entries, k)
-			}
-		}
-		if len(c.entries) >= c.maxEntries {
-			c.entries = make(map[string]dnsCacheEntry, 256)
-		}
-	}
-	c.entries[host] = dnsCacheEntry{
-		ips:     copied,
-		expires: now + int64(c.ttl),
-	}
-	c.mu.Unlock()
-}
-
-func (s *Server) lookupIPv4Cached(ctx context.Context, host string) ([]net.IP, error) {
-	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if ips, ok := s.dnsCache.get(key); ok {
-		return ips, nil
-	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", key)
-	if err != nil {
-		return nil, err
-	}
-	s.dnsCache.set(key, ips)
-	return ips, nil
 }

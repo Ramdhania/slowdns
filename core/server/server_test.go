@@ -393,20 +393,3 @@ func TestOptimalNoiseKCPMTUFitsWireBudget(t *testing.T) {
 		t.Fatalf("deemMode CAA expected 160..480B MTU, got %d", got)
 	}
 }
-
-func TestDNSCacheAndDeemXrayMTU(t *testing.T) {
-	c := newDNSIPv4Cache(time.Minute, 8)
-	c.set("www.gstatic.com", []net.IP{net.IPv4(142, 251, 151, 120)})
-	ips, ok := c.get("www.gstatic.com")
-	if !ok || len(ips) != 1 || ips[0].String() != "142.251.151.120" {
-		t.Fatalf("unexpected cached ips: ok=%v ips=%v", ok, ips)
-	}
-	// DeemXray SPF/TXT/NULL should get 860B MTU on 1232B budget (same as MaxDNS/1FTunnel),
-	// while Base32 URI/CAA stays safely <= 480B.
-	if got := optimalNoiseKCPMTU(1232, 99, true, 1232); got != 860 {
-		t.Fatalf("deemMode SPF expected 860B MTU, got %d", got)
-	}
-	if got := optimalNoiseKCPMTU(1232, 256, true, 1232); got > 480 || got < 160 {
-		t.Fatalf("deemMode URI expected 160..480B MTU, got %d", got)
-	}
-}

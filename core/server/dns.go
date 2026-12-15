@@ -357,11 +357,8 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 					return finish()
 				}
-				// Only coalesce briefly when this query delivered an upstream KCP packet
-				// that may trigger an immediate ACK; empty polls return immediately (0 ms)
-				// so burst polls never stall p.send.Lock() or starve worker goroutines.
-				if len(packets) > 0 && len(s.jobs) < 4 {
-					timer := time.NewTimer(200 * time.Microsecond)
+				if len(s.jobs) < 4 {
+					timer := time.NewTimer(2 * time.Millisecond)
 					select {
 					case packet = <-p.outgoing:
 					case <-timer.C:

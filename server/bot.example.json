@@ -8,10 +8,10 @@
   "stateFile": "/etc/dns-vless-server/bot_state.json",
   "defaultQtype": "SPF",
   "defaultResolver": "112.215.198.248:53",
-  "maxdnsMode": "SPF",
-  "maxdnsResolver": "112.215.198.248:53",
-  "maxdnsPort": 443,
+  "maxdnsMode": "max",
+  "maxdnsResolver": "112.215.198.248",
+  "maxdnsPort": 80,
   "maxdnsPath": "/vless",
   "maxdnsNet": "ws",
-  "maxdnsTls": true
+  "maxdnsTls": false
 }

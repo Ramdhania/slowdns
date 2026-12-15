@@ -10,6 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -273,6 +276,28 @@ func (s *Server) HCVlessAddr() string {
 }
 
 func (s *Server) PublicKeyHex() string { return s.pubKeyHex }
+
+func (s *Server) HCDomain() string {
+	if s.cfg.HCRelayTarget == "" || s.cfg.HCSubdomain == "" || s.cfg.Domain == "" {
+		return ""
+	}
+	return s.cfg.HCSubdomain + "." + s.cfg.Domain
+}
+
+func (s *Server) HCPublicKeyHex() string {
+	if s.cfg.HCRelayTarget == "" {
+		return ""
+	}
+	baseDir := "/etc/dns-vless-server"
+	if s.cfg.PrivKeyFile != "" {
+		baseDir = filepath.Dir(s.cfg.PrivKeyFile)
+	}
+	raw, err := os.ReadFile(filepath.Join(baseDir, "hc", "server.pub"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
 
 func (s *Server) setLastTLSErr(err error) {
 	if err == nil {

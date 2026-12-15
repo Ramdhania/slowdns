@@ -32,13 +32,21 @@ type tgDocument struct {
 	FileSize int64  `json:"file_size"`
 }
 
+type tgPhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
 type tgMessage struct {
-	MessageID int64       `json:"message_id"`
-	From      *tgUser     `json:"from"`
-	Chat      tgChat      `json:"chat"`
-	Text      string      `json:"text"`
-	Caption   string      `json:"caption,omitempty"`
-	Document  *tgDocument `json:"document,omitempty"`
+	MessageID int64         `json:"message_id"`
+	From      *tgUser       `json:"from"`
+	Chat      tgChat        `json:"chat"`
+	Text      string        `json:"text"`
+	Caption   string        `json:"caption,omitempty"`
+	Photo     []tgPhotoSize `json:"photo,omitempty"`
+	Document  *tgDocument   `json:"document,omitempty"`
 }
 
 type tgCallbackQuery struct {
@@ -255,6 +263,45 @@ func (b *Bot) sendMessage(chatID int64, text string, kb *tgInlineKeyboard) {
 	}
 }
 
+func (b *Bot) sendPhotoErr(chatID int64, photoFileID, caption string, kb *tgInlineKeyboard) error {
+	payload := map[string]any{
+		"chat_id": chatID,
+		"photo":   photoFileID,
+	}
+	if strings.TrimSpace(caption) != "" {
+		payload["caption"] = caption
+		payload["parse_mode"] = "HTML"
+	}
+	if kb != nil {
+		payload["reply_markup"] = kb
+	}
+	data, _ := json.Marshal(payload)
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/sendPhoto", b.cfg.BotToken)
+	resp, err := b.tgClient.Post(endpoint, "application/json", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(raw, &out) == nil && !out.OK {
+		return fmt.Errorf("%s", out.Description)
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (b *Bot) sendPhoto(chatID int64, photoFileID, caption string, kb *tgInlineKeyboard) {
+	if err := b.sendPhotoErr(chatID, photoFileID, caption, kb); err != nil {
+		log.Printf("sendPhoto(%d) error: %v", chatID, err)
+	}
+}
+
 func (b *Bot) editMessage(chatID, msgID int64, text string, kb *tgInlineKeyboard) error {
 	payload := map[string]any{
 		"chat_id":                  chatID,
@@ -384,25 +431,40 @@ func (b *Bot) buildMaxDNSURIWithPort(a AccountView, domain, ns, pubKey string, o
 	return b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "", overridePort, overrideTLS)
 }
 
+func stripResolverPort(raw string) string {
+	res := strings.TrimSpace(raw)
+	if res == "" {
+		return "112.215.198.248"
+	}
+	if h, _, err := net.SplitHostPort(res); err == nil && h != "" {
+		return h
+	}
+	return res
+}
+
+func (b *Bot) maxdnsResolverHost() string {
+	if strings.TrimSpace(b.cfg.MaxDNSResolver) != "" {
+		return stripResolverPort(b.cfg.MaxDNSResolver)
+	}
+	return stripResolverPort(b.cfg.DefaultResolver)
+}
+
 func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overrideMode string, overridePort int, overrideTLS *bool) string {
 	mode := strings.TrimSpace(b.cfg.MaxDNSMode)
 	if mode == "" {
-		mode = "SPF"
+		mode = "max"
 	}
 	if strings.TrimSpace(overrideMode) != "" {
 		mode = strings.TrimSpace(overrideMode)
 	}
-	resolver := strings.TrimSpace(b.cfg.MaxDNSResolver)
-	if resolver == "" {
-		resolver = "112.215.198.248:53"
-	}
+	resolver := b.maxdnsResolverHost()
 	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
 	if addr == "" {
 		addr = ns
 	}
 	port := b.cfg.MaxDNSPort
 	if port <= 0 {
-		port = 443
+		port = 80
 	}
 	if overridePort > 0 {
 		port = overridePort
@@ -419,7 +481,10 @@ func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overr
 	if netType == "" {
 		netType = "ws"
 	}
-	tlsVal := 1
+	tlsVal := 0
+	if port == 443 {
+		tlsVal = 1
+	}
 	if overrideTLS != nil {
 		if *overrideTLS {
 			tlsVal = 1
@@ -441,7 +506,7 @@ func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overr
 		"domain=%s&mode=%s&resolver=%s&proto=vless&uuid=%s&addr=%s&port=%d&sni=%s&path=%s&net=%s&tls=%d",
 		url.QueryEscape(domain),
 		url.QueryEscape(mode),
-		strings.ReplaceAll(url.QueryEscape(resolver), "%3A", ":"),
+		url.QueryEscape(resolver),
 		url.QueryEscape(a.UUID),
 		url.QueryEscape(addr),
 		port,
@@ -456,6 +521,122 @@ func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overr
 		Host:     net.JoinHostPort(ns, "53"),
 		RawQuery: rawQuery,
 		Fragment: frag,
+	}
+	return u.String()
+}
+
+// build1FTunnelURI builds the 1FTunnel-compatible VLESS SlowDNS import URI:
+// vless://UUID@ns:80?type=ws&path=%2Fvless&security=none&host=ns&encryption=none&slowdns=domain&slowdnskey=pubKey#name-slowdns
+func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey, transport string, port int, useTLS bool) string {
+	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
+	if addr == "" {
+		addr = ns
+	}
+	path := strings.TrimSpace(b.cfg.MaxDNSPath)
+	if path == "" {
+		path = "/vless"
+	}
+	if port <= 0 {
+		port = 80
+	}
+	tr := strings.ToLower(strings.TrimSpace(transport))
+	if tr == "" {
+		tr = "ws"
+	}
+	sec := "none"
+	sniPart := ""
+	if useTLS {
+		sec = "tls"
+		sniPart = "&sni=" + url.QueryEscape(addr)
+	}
+	frag := strings.TrimSpace(a.Name)
+	if frag == "" {
+		frag = "1ftunnel"
+	}
+	suffix := "-slowdns"
+	var rawQuery string
+	if tr == "tcp" || tr == "raw" {
+		suffix = "-slowdns-raw"
+		rawQuery = fmt.Sprintf(
+			"type=tcp&security=%s%s&encryption=none&slowdns=%s&slowdnskey=%s",
+			sec,
+			sniPart,
+			url.QueryEscape(domain),
+			url.QueryEscape(pubKey),
+		)
+	} else {
+		rawQuery = fmt.Sprintf(
+			"type=ws&path=%s&security=%s%s&host=%s&encryption=none&slowdns=%s&slowdnskey=%s",
+			url.QueryEscape(path),
+			sec,
+			sniPart,
+			url.QueryEscape(addr),
+			url.QueryEscape(domain),
+			url.QueryEscape(pubKey),
+		)
+	}
+	u := url.URL{
+		Scheme:   "vless",
+		User:     url.User(a.UUID),
+		Host:     fmt.Sprintf("%s:%d", addr, port),
+		RawQuery: rawQuery,
+		Fragment: frag + suffix,
+	}
+	return u.String()
+}
+
+// buildHCVlessURI builds a standard VLESS import URI for HTTP Custom (HC)
+// (supports WS/RAW on Port 80 No-TLS and Port 443 TLS).
+func (b *Bot) buildHCVlessURI(a AccountView, ns, transport string, port int, useTLS bool) string {
+	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
+	if addr == "" {
+		addr = ns
+	}
+	path := strings.TrimSpace(b.cfg.MaxDNSPath)
+	if path == "" {
+		path = "/vless"
+	}
+	if port <= 0 {
+		port = 80
+	}
+	tr := strings.ToLower(strings.TrimSpace(transport))
+	if tr == "" {
+		tr = "ws"
+	}
+	sec := "none"
+	sniPart := ""
+	if useTLS {
+		sec = "tls"
+		sniPart = "&sni=" + url.QueryEscape(addr)
+	}
+	frag := strings.TrimSpace(a.Name)
+	if frag == "" {
+		frag = "hc"
+	}
+	suffix := "-hc"
+	var rawQuery string
+	if tr == "tcp" || tr == "raw" {
+		suffix = "-hc-raw"
+		rawQuery = fmt.Sprintf(
+			"type=tcp&security=%s%s&encryption=none",
+			sec,
+			sniPart,
+		)
+	} else {
+		rawQuery = fmt.Sprintf(
+			"type=ws&path=%s&security=%s%s&host=%s&encryption=none",
+			url.QueryEscape(path),
+			sec,
+			sniPart,
+			url.QueryEscape(addr),
+		)
+	}
+	u := url.URL{
+		Scheme:   "vless",
+		User:     url.User(a.UUID),
+		Host:     fmt.Sprintf("%s:%d", addr, port),
+		RawQuery: rawQuery,
+		Fragment: frag + suffix,
 	}
 	return u.String()
 }

@@ -321,10 +321,16 @@ bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
 bot.setdefault("defaultQtype", "SPF")
 if bot.get("defaultResolver") in ("", None, "1.1.1.1:53"):
     bot["defaultResolver"] = "112.215.198.248:53"
-if bot.get("maxdnsMode") in ("", None, "max"):
-    bot["maxdnsMode"] = "SPF"
-if bot.get("maxdnsResolver") in ("", None, "auto"):
-    bot["maxdnsResolver"] = "112.215.198.248:53"
+if bot.get("maxdnsMode") in ("", None, "SPF"):
+    bot["maxdnsMode"] = "max"
+mr = str(bot.get("maxdnsResolver") or "").strip()
+if mr in ("", "auto", "112.215.198.248:53"):
+    bot["maxdnsResolver"] = "112.215.198.248"
+elif mr.endswith(":53") and mr.count(":") == 1:
+    bot["maxdnsResolver"] = mr[:-3]
+if bot.get("maxdnsPort") in (None, 0, 443) and bot.get("maxdnsMode") == "max":
+    bot["maxdnsPort"] = 80
+    bot["maxdnsTls"] = False
 with open(sys.argv[2], "w") as f:
     json.dump(bot, f, indent=2)
     f.write("\n")
@@ -363,8 +369,10 @@ bot = {
     "stateFile": "/etc/dns-vless-server/bot_state.json",
     "defaultQtype": "SPF",
     "defaultResolver": "112.215.198.248:53",
-    "maxdnsMode": "SPF",
-    "maxdnsResolver": "112.215.198.248:53",
+    "maxdnsMode": "max",
+    "maxdnsResolver": "112.215.198.248",
+    "maxdnsPort": 80,
+    "maxdnsTls": False,
 }
 with open(bot_path, "w") as f:
     json.dump(bot, f, indent=2)

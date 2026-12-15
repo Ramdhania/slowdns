@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.4.13-dual-strict-4s-hc-fast"
+const version = "0.4.14-dual-strict-4s-hc-fast"
 
 func main() { os.Exit(run()) }
 
@@ -109,11 +109,15 @@ func run() int {
 		if fmtMode == "maxdns" {
 			pk, _ := server.ReadPublicKeyHex(cfg.PrivKeyFile, cfg.PubKeyFile)
 			if pk != "" {
+				maxRes := strings.TrimSpace(*resolver)
+				if h, _, err := net.SplitHostPort(maxRes); err == nil && h != "" {
+					maxRes = h
+				}
 				rawQuery := fmt.Sprintf(
-					"domain=%s&mode=%s&resolver=%s&proto=vless&uuid=%s&addr=%s&port=443&sni=%s&path=%s&net=ws&tls=1",
+					"domain=%s&mode=%s&resolver=%s&proto=vless&uuid=%s&addr=%s&port=80&sni=%s&path=%s&net=ws&tls=0",
 					url.QueryEscape(cfg.Domain),
-					url.QueryEscape(strings.ToUpper(strings.TrimSpace(*qtype))),
-					strings.ReplaceAll(url.QueryEscape(*resolver), "%3A", ":"),
+					url.QueryEscape("max"),
+					url.QueryEscape(maxRes),
 					url.QueryEscape(uuidStr),
 					url.QueryEscape(cfg.Nameserver),
 					url.QueryEscape(cfg.Nameserver),

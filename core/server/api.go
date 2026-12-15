@@ -68,6 +68,8 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"domain":         s.cfg.Domain,
 		"nameserver":     s.cfg.Nameserver,
 		"publicKey":      s.PublicKeyHex(),
+		"hcDomain":       s.HCDomain(),
+		"hcPublicKey":    s.HCPublicKeyHex(),
 		"listen":         s.Addr(),
 		"altListen":      s.AltAddr(),
 		"maxSessions":    s.cfg.MaxSessions,
@@ -104,10 +106,12 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"domain":     s.cfg.Domain,
-			"nameserver": s.cfg.Nameserver,
-			"publicKey":  s.PublicKeyHex(),
-			"accounts":   s.accounts.ListAccounts(),
+			"domain":      s.cfg.Domain,
+			"nameserver":  s.cfg.Nameserver,
+			"publicKey":   s.PublicKeyHex(),
+			"hcDomain":    s.HCDomain(),
+			"hcPublicKey": s.HCPublicKeyHex(),
+			"accounts":    s.accounts.ListAccounts(),
 		})
 	case http.MethodPost:
 		var req struct {
@@ -131,10 +135,12 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"domain":     s.cfg.Domain,
-			"nameserver": s.cfg.Nameserver,
-			"publicKey":  s.PublicKeyHex(),
-			"account":    view,
+			"domain":      s.cfg.Domain,
+			"nameserver":  s.cfg.Nameserver,
+			"publicKey":   s.PublicKeyHex(),
+			"hcDomain":    s.HCDomain(),
+			"hcPublicKey": s.HCPublicKeyHex(),
+			"account":     view,
 		})
 	case http.MethodDelete:
 		deleted, err := s.accounts.DeleteAllAccounts()
@@ -171,10 +177,12 @@ func (s *Server) handleAPIAccountItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
-				"domain":     s.cfg.Domain,
-				"nameserver": s.cfg.Nameserver,
-				"publicKey":  s.PublicKeyHex(),
-				"account":    view,
+				"domain":      s.cfg.Domain,
+				"nameserver":  s.cfg.Nameserver,
+				"publicKey":   s.PublicKeyHex(),
+				"hcDomain":    s.HCDomain(),
+				"hcPublicKey": s.HCPublicKeyHex(),
+				"account":     view,
 			})
 		case http.MethodDelete:
 			if err := s.accounts.DeleteAccount(id); err != nil {

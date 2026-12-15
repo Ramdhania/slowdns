@@ -56,12 +56,13 @@ type AccountView struct {
 }
 
 type PendingAction struct {
-	Kind        string
-	TargetID    int64
-	TargetUUID  string
-	DraftText   string
-	RestoreData *BackupBundle
-	RestoreFile string
+	Kind         string
+	TargetID     int64
+	TargetUUID   string
+	DraftText    string
+	DraftPhotoID string
+	RestoreData  *BackupBundle
+	RestoreFile  string
 }
 
 type Bot struct {
@@ -131,7 +132,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v4.2-strict (Dual MaxDNS/DeemXray + Stale 4s + Reset All User) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v4.6-hc-allinone (MaxDNS/1FTunnel/HC/DeemXray + Broadcast Media) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -231,10 +232,21 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 		return
 	}
 	user := b.store.TouchUser(msg.From.ID, msg.From.Username, msg.From.FirstName)
-	if msg.Document != nil && b.isAdmin(user.ID) {
-		if act, ok := b.getPending(user.ID); ok && act.Kind == "admin_restore_file" {
-			b.handleAdminRestoreUpload(msg, user)
-			return
+	if b.isAdmin(user.ID) {
+		if act, ok := b.getPending(user.ID); ok {
+			if msg.Document != nil && act.Kind == "admin_restore_file" {
+				b.handleAdminRestoreUpload(msg, user)
+				return
+			}
+			if len(msg.Photo) > 0 && (act.Kind == "admin_broadcast" || act.Kind == "admin_broadcast_addphoto") {
+				b.handlePendingInput(msg, user, act)
+				return
+			}
+			if msg.Document != nil && strings.HasPrefix(strings.ToLower(msg.Document.MimeType), "image/") && (act.Kind == "admin_broadcast" || act.Kind == "admin_broadcast_addphoto") {
+				b.sendMessage(msg.Chat.ID, "⚠️ Kirim gambar sebagai <b>Foto (Photo)</b>, bukan File/Document, agar tampil langsung sebagai gambar.",
+					&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+				return
+			}
 		}
 	}
 	text := strings.TrimSpace(msg.Text)
@@ -334,7 +346,7 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 	case strings.HasPrefix(data, "u:acc:"):
 		parts := strings.SplitN(strings.TrimPrefix(data, "u:acc:"), ":", 2)
 		uuid := parts[0]
-		qt := "MAXDNS"
+		qt := "MAXMULTI_80"
 		if len(parts) == 2 && parts[1] != "" {
 			qt = parts[1]
 		}
@@ -576,14 +588,44 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case data == "a:bc:send":
 		act, ok := b.getPending(admin.ID)
-		if !ok || act.Kind != "admin_broadcast_confirm" || act.DraftText == "" {
+		if !ok || act.Kind != "admin_broadcast_confirm" || (act.DraftText == "" && act.DraftPhotoID == "") {
 			b.answerCallback(cbID, "Sesi broadcast kedaluwarsa")
 			b.showAdminHome(chatID, msgID, admin.ID)
 			return
 		}
 		b.clearPending(admin.ID)
 		b.answerCallback(cbID, "Mengirim broadcast...")
-		go b.executeAdminBroadcast(chatID, msgID, act.DraftText)
+		go b.executeAdminBroadcast(chatID, msgID, act.DraftText, act.DraftPhotoID)
+
+	case data == "a:bc:addtext":
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_broadcast_confirm" || act.DraftPhotoID == "" {
+			b.answerCallback(cbID, "Sesi broadcast kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.promptAdminBroadcastAddText(chatID, msgID, admin.ID, act.DraftPhotoID, act.DraftText)
+
+	case data == "a:bc:cleartext":
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.DraftPhotoID == "" {
+			b.answerCallback(cbID, "Sesi broadcast kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		b.answerCallback(cbID, "Teks dihapus (mode gambar saja)")
+		b.showAdminBroadcastPreview(chatID, admin.ID, "", act.DraftPhotoID)
+
+	case data == "a:bc:addphoto":
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_broadcast_confirm" || (act.DraftText == "" && act.DraftPhotoID == "") {
+			b.answerCallback(cbID, "Sesi broadcast kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.promptAdminBroadcastAddPhoto(chatID, msgID, admin.ID, act.DraftText)
 
 	case data == "a:backup":
 		b.answerCallback(cbID, "")

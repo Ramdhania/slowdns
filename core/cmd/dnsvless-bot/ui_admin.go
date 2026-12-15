@@ -333,6 +333,8 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 		Domain         string           `json:"domain"`
 		Nameserver     string           `json:"nameserver"`
 		PublicKey      string           `json:"publicKey"`
+		HCDomain       string           `json:"hcDomain"`
+		HCPublicKey    string           `json:"hcPublicKey"`
 		MaxSessions    int              `json:"maxSessions"`
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
@@ -368,7 +370,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 			"• 🔐 Noise Sesi : OK <b>%d</b> | Fail <b>%d</b>\n"+
 			"• 🌐 TLS / WS : TLS <b>%d</b> (Fail %d) | WS <b>%d</b>\n"+
 			"• ✅ Auth OK : <b>%d</b> | ❌ Fail : <b>%d</b>\n"+
-			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>",
+			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>%s",
 		html.EscapeString(resp.Domain),
 		html.EscapeString(resp.Nameserver),
 		pubLine,
@@ -381,6 +383,13 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 		resp.Stats["tlsStreams"], resp.Stats["tlsFailed"], resp.Stats["wsStreams"],
 		resp.Stats["authenticatedStreams"], resp.Stats["authFailed"],
 		resp.Stats["limitRejected"], resp.Stats["quotaExceeded"],
+		func() string {
+			if resp.HCDomain == "" {
+				return ""
+			}
+			return fmt.Sprintf("\n• 📱 HC Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
+				html.EscapeString(resp.HCDomain), resp.Stats["hcRelayQueries"], resp.Stats["hcRelayAnswers"], resp.Stats["hcRelayDrops"])
+		}(),
 	)
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
@@ -638,10 +647,12 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid string) {
 	b.clearPending(adminID)
 	var resp struct {
-		Domain     string      `json:"domain"`
-		Nameserver string      `json:"nameserver"`
-		PublicKey  string      `json:"publicKey"`
-		Account    AccountView `json:"account"`
+		Domain      string      `json:"domain"`
+		Nameserver  string      `json:"nameserver"`
+		PublicKey   string      `json:"publicKey"`
+		HCDomain    string      `json:"hcDomain"`
+		HCPublicKey string      `json:"hcPublicKey"`
+		Account     AccountView `json:"account"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
@@ -682,17 +693,32 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		)
 	}
 
-	dnsttURI := b.buildProfileURI(a, resp.Domain, resp.Nameserver, b.cfg.DefaultQType)
-	linkSection := fmt.Sprintf("🔗 <b>Link App DeemXray&amp;DnsVlessL (%s):</b>\n<code>%s</code>",
+	deemDomain := resp.Domain
+	if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
+		deemDomain = "dx." + deemDomain
+	}
+	dnsttURI := b.buildProfileURI(a, deemDomain, resp.Nameserver, b.cfg.DefaultQType)
+	hcURI := b.buildHCVlessURI(a, resp.Nameserver, "ws", 80, false)
+	linkSection := fmt.Sprintf("🔗 <b>Link DeemXray (%s):</b>\n<code>%s</code>",
 		html.EscapeString(b.cfg.DefaultQType), html.EscapeString(dnsttURI))
 	if resp.PublicKey != "" {
-		maxURI := b.buildMaxDNSURI(a, resp.Domain, resp.Nameserver, resp.PublicKey)
+		noTLS := false
+		maxURI := b.buildMaxDNSURIWithOptions(a, resp.Domain, resp.Nameserver, resp.PublicKey, "max", 80, &noTLS)
+		oneFTURI := b.build1FTunnelURI(a, resp.Domain, resp.Nameserver, resp.PublicKey, "ws", 80, false)
+		hcExtra := ""
+		if resp.HCDomain != "" {
+			hcExtra = fmt.Sprintf("\n📱 <b>HTTP Custom (WS :80):</b>\n<code>%s</code>\n• NS HC: <code>%s</code>", html.EscapeString(hcURI), html.EscapeString(resp.HCDomain))
+			if resp.HCPublicKey != "" {
+				hcExtra += fmt.Sprintf("\n• PubKey HC: <code>%s</code>", html.EscapeString(resp.HCPublicKey))
+			}
+		}
 		linkSection = fmt.Sprintf(
-			"🔐 <b>Public Key:</b>\n<code>%s</code>\n\n"+
-				"⚡ <b>Link App MaxDNS:</b>\n<code>%s</code>\n\n"+
-				"🔗 <b>Link App DeemXray&amp;DnsVlessL (%s):</b>\n<code>%s</code>",
-			html.EscapeString(resp.PublicKey),
+			"⚡ <b>App MaxDNS (MAX :80):</b>\n<code>%s</code>\n\n"+
+				"🚀 <b>1FTunnel (WS :80):</b>\n<code>%s</code>%s\n\n"+
+				"🔗 <b>DeemXray (%s):</b>\n<code>%s</code>",
 			html.EscapeString(maxURI),
+			html.EscapeString(oneFTURI),
+			hcExtra,
 			html.EscapeString(b.cfg.DefaultQType),
 			html.EscapeString(dnsttURI),
 		)
@@ -728,6 +754,9 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 	}
 
 	rows := [][]tgButton{
+		{
+			{Text: "📱 Semua Mode Config (MaxDNS/1FT/HC/Deem)", CallbackData: "u:acc:" + a.UUID + ":MAXMULTI_80"},
+		},
 		{
 			{Text: "➕ Tambah Kuota GB", CallbackData: "a:accgb:" + a.UUID},
 			{Text: "🔄 Reset Kuota GB", CallbackData: "a:accrst:" + a.UUID},
@@ -1087,7 +1116,10 @@ func (b *Bot) promptAdminBroadcast(chatID, msgID int64, adminID int64) {
 		"📢 <b>BROADCAST PESAN KE SEMUA USER</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"Total penerima terdaftar : <b>%d user</b>\n\n"+
-			"Ketik pesan yang ingin dikirim ke semua user lalu kirim di chat ini.",
+			"Kirim konten broadcast di chat ini:\n"+
+			"• 📝 <b>Teks saja</b> — ketik &amp; kirim pesan\n"+
+			"• 🖼 <b>Gambar saja</b> — kirim foto tanpa caption\n"+
+			"• 🖼+📝 <b>Gambar + Teks</b> — kirim foto disertai caption (atau gabungkan di pratinjau)",
 		total,
 	)
 	kb := &tgInlineKeyboard{
@@ -1098,7 +1130,122 @@ func (b *Bot) promptAdminBroadcast(chatID, msgID int64, adminID int64) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeAdminBroadcast(chatID, msgID int64, rawText string) {
+func (b *Bot) promptAdminBroadcastAddText(chatID, msgID int64, adminID int64, photoID, currentText string) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_broadcast_addtext",
+		DraftPhotoID: photoID,
+		DraftText:    currentText,
+	})
+	text := "✏️ <b>TAMBAH / UBAH TEKS GAMBAR BROADCAST</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Ketik teks/caption yang ingin digabungkan dengan gambar broadcast, lalu kirim di chat ini."
+	rows := [][]tgButton{
+		{{Text: "🗑 Hapus Teks (Gambar Saja)", CallbackData: "a:bc:cleartext"}},
+		{{Text: "❌ Batal", CallbackData: "a:home"}},
+	}
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) promptAdminBroadcastAddPhoto(chatID, msgID int64, adminID int64, currentText string) {
+	b.setPending(adminID, PendingAction{
+		Kind:      "admin_broadcast_addphoto",
+		DraftText: currentText,
+	})
+	text := "🖼 <b>TAMBAH / GANTI GAMBAR BROADCAST</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Kirim <b>foto (gambar)</b> di chat ini untuk digabungkan dengan teks broadcast Anda."
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminBroadcastPreview(chatID, adminID int64, draftText, draftPhotoID string) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_broadcast_confirm",
+		DraftText:    draftText,
+		DraftPhotoID: draftPhotoID,
+	})
+	total := b.store.TotalUsers(b.admins)
+
+	if draftPhotoID != "" && draftText != "" {
+		previewText := html.EscapeString(draftText)
+		runes := []rune(previewText)
+		note := ""
+		if len(runes) > 750 {
+			previewText = string(runes[:750]) + "..."
+			note = "\n<i>(Teks panjang &gt;1024 karakter akan dikirim otomatis sebagai foto + pesan teks penuh.)</i>"
+		}
+		capText := fmt.Sprintf(
+			"📢 <b>PRATINJAU BROADCAST (GAMBAR + TEKS)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"%s%s\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"Kirim gambar + teks ini ke <b>%d user</b>?",
+			previewText, note, total,
+		)
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{
+					{Text: "✅ Kirim Gambar + Teks", CallbackData: "a:bc:send"},
+				},
+				{
+					{Text: "✏️ Ubah Teks", CallbackData: "a:bc:addtext"},
+					{Text: "🖼 Ganti Gambar", CallbackData: "a:bc:addphoto"},
+				},
+				{
+					{Text: "❌ Batal", CallbackData: "a:home"},
+				},
+			},
+		}
+		b.sendPhoto(chatID, draftPhotoID, capText, kb)
+		return
+	}
+
+	if draftPhotoID != "" {
+		capText := fmt.Sprintf(
+			"🖼 <b>PRATINJAU BROADCAST (GAMBAR SAJA)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"Kirim gambar ini (tanpa teks) ke <b>%d user</b>?",
+			total,
+		)
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{
+					{Text: "✅ Kirim Gambar Saja", CallbackData: "a:bc:send"},
+					{Text: "✏️ Tambah Teks", CallbackData: "a:bc:addtext"},
+				},
+				{
+					{Text: "❌ Batal", CallbackData: "a:home"},
+				},
+			},
+		}
+		b.sendPhoto(chatID, draftPhotoID, capText, kb)
+		return
+	}
+
+	preview := "📢 <b>PRATINJAU BROADCAST (TEKS SAJA)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		html.EscapeString(draftText) + "\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		fmt.Sprintf("Kirim pesan teks ini ke <b>%d user</b>?", total)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Kirim Teks Saja", CallbackData: "a:bc:send"},
+				{Text: "🖼 Tambah Gambar", CallbackData: "a:bc:addphoto"},
+			},
+			{
+				{Text: "❌ Batal", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.sendMessage(chatID, preview, kb)
+}
+
+func (b *Bot) executeAdminBroadcast(chatID, msgID int64, rawText, photoFileID string) {
 	if !b.broadcasting.CompareAndSwap(false, true) {
 		b.renderScreen(chatID, msgID,
 			"⏳ Broadcast lain sedang berjalan. Tunggu hingga selesai.",
@@ -1117,12 +1264,37 @@ func (b *Bot) executeAdminBroadcast(chatID, msgID int64, rawText string) {
 		return
 	}
 
-	b.renderScreen(chatID, msgID, fmt.Sprintf("⏳ Mengirim broadcast ke <b>%d user</b>...", len(users)), nil)
+	modeLabel := "Teks"
+	if photoFileID != "" && rawText != "" {
+		modeLabel = "Gambar + Teks"
+	} else if photoFileID != "" {
+		modeLabel = "Gambar"
+	}
+	b.renderScreen(chatID, msgID, fmt.Sprintf("⏳ Mengirim broadcast (<b>%s</b>) ke <b>%d user</b>...", modeLabel, len(users)), nil)
 
-	msgToSend := "📢 <b>PENGUMUMAN ADMIN</b>\n━━━━━━━━━━━━━━━━━━━━\n" + html.EscapeString(rawText)
+	var msgToSend string
+	if rawText != "" {
+		msgToSend = "📢 <b>PENGUMUMAN ADMIN</b>\n━━━━━━━━━━━━━━━━━━━━\n" + html.EscapeString(rawText)
+	}
 	sent, failed := 0, 0
 	for _, u := range users {
-		if err := b.sendMessageErr(u.ID, msgToSend, nil); err != nil {
+		var err error
+		switch {
+		case photoFileID != "" && rawText == "":
+			err = b.sendPhotoErr(u.ID, photoFileID, "", nil)
+		case photoFileID != "" && rawText != "":
+			if len([]rune(msgToSend)) <= 1024 {
+				err = b.sendPhotoErr(u.ID, photoFileID, msgToSend, nil)
+			} else {
+				err = b.sendPhotoErr(u.ID, photoFileID, "", nil)
+				if err == nil {
+					err = b.sendMessageErr(u.ID, msgToSend, nil)
+				}
+			}
+		default:
+			err = b.sendMessageErr(u.ID, msgToSend, nil)
+		}
+		if err != nil {
 			failed++
 		} else {
 			sent++
@@ -1133,9 +1305,10 @@ func (b *Bot) executeAdminBroadcast(chatID, msgID int64, rawText string) {
 	report := fmt.Sprintf(
 		"✅ <b>BROADCAST SELESAI</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📦 Tipe : <b>%s</b>\n"+
 			"• 📤 Terkirim : <b>%d user</b>\n"+
 			"• ❌ Gagal / Blokir : <b>%d user</b>",
-		sent, failed,
+		modeLabel, sent, failed,
 	)
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
@@ -1357,29 +1530,45 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}(users, val)
 
 	case "admin_broadcast":
-		if text == "" {
-			b.sendMessage(chatID, "⚠️ Pesan broadcast tidak boleh kosong.",
+		var photoID string
+		if len(msg.Photo) > 0 {
+			photoID = msg.Photo[len(msg.Photo)-1].FileID
+		}
+		caption := strings.TrimSpace(msg.Caption)
+		draftText := text
+		if photoID != "" {
+			draftText = caption
+		}
+		if photoID == "" && draftText == "" {
+			b.sendMessage(chatID, "⚠️ Kirim pesan teks, foto, atau foto beserta caption untuk broadcast.",
 				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
 			return
 		}
-		b.setPending(user.ID, PendingAction{
-			Kind:      "admin_broadcast_confirm",
-			DraftText: text,
-		})
-		preview := "📢 <b>PRATINJAU BROADCAST</b>\n" +
-			"━━━━━━━━━━━━━━━━━━━━\n" +
-			html.EscapeString(text) + "\n" +
-			"━━━━━━━━━━━━━━━━━━━━\n" +
-			fmt.Sprintf("Kirim pesan ini ke <b>%d user</b>?", b.store.TotalUsers(b.admins))
-		kb := &tgInlineKeyboard{
-			InlineKeyboard: [][]tgButton{
-				{
-					{Text: "✅ Kirim Sekarang", CallbackData: "a:bc:send"},
-					{Text: "❌ Batal", CallbackData: "a:home"},
-				},
-			},
+		b.showAdminBroadcastPreview(chatID, user.ID, draftText, photoID)
+
+	case "admin_broadcast_addtext":
+		if text == "" {
+			b.sendMessage(chatID, "⚠️ Ketik teks/caption untuk gambar broadcast, atau tekan Hapus Teks.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+					{{Text: "🗑 Hapus Teks (Gambar Saja)", CallbackData: "a:bc:cleartext"}},
+					{{Text: "❌ Batal", CallbackData: "a:home"}},
+				}})
+			return
 		}
-		b.sendMessage(chatID, preview, kb)
+		b.showAdminBroadcastPreview(chatID, user.ID, text, act.DraftPhotoID)
+
+	case "admin_broadcast_addphoto":
+		if len(msg.Photo) == 0 {
+			b.sendMessage(chatID, "⚠️ Silakan kirim <b>foto (gambar)</b>, bukan pesan teks.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		photoID := msg.Photo[len(msg.Photo)-1].FileID
+		draftText := act.DraftText
+		if draftText == "" {
+			draftText = strings.TrimSpace(msg.Caption)
+		}
+		b.showAdminBroadcastPreview(chatID, user.ID, draftText, photoID)
 
 	case "admin_restore_file":
 		b.sendMessage(chatID, "⚠️ Silakan <b>upload / kirim file backup .json</b> sebagai Document, bukan pesan teks.",

@@ -40,8 +40,43 @@ install -o root -g root -m 755 "$SCRIPT_DIR/dns-vlessctl" /usr/local/bin/dns-vle
 install -o root -g root -m 755 "$SCRIPT_DIR/notrack.sh" /usr/local/bin/dns-vless-notrack
 install -o root -g root -m 755 "$SCRIPT_DIR/setup-ssl.sh" /usr/local/bin/dns-vless-ssl
 install -o root -g root -m 755 "$SCRIPT_DIR/setup-hc.sh" /usr/local/bin/dns-vless-hc
+if [[ -f "$SCRIPT_DIR/vps-reboot.sh" ]]; then
+  install -o root -g root -m 755 "$SCRIPT_DIR/vps-reboot.sh" /usr/local/bin/dns-vless-reboot
+  rm -f /etc/dns-vless-server/.reboot-request
+  cat >/etc/systemd/system/dns-vless-vps-reboot.service <<'EOF'
+[Unit]
+Description=Safe VPS Reboot Triggered from DNS-VLESS Admin Panel
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dns-vless-reboot
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.service
+  cat >/etc/systemd/system/dns-vless-vps-reboot.path <<'EOF'
+[Unit]
+Description=Watch Admin VPS Reboot Request (/etc/dns-vless-server/.reboot-request)
+
+[Path]
+PathExists=/etc/dns-vless-server/.reboot-request
+Unit=dns-vless-vps-reboot.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.path
+fi
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-server.service" /etc/systemd/system/dns-vless-server.service
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-bot.service" /etc/systemd/system/dns-vless-bot.service
+
+# Pastikan tidak ada sisa sysctl 4MB/BBR atau NOTRACK loopback 5353 agar kernel tetap standar Ubuntu
+rm -f /etc/sysctl.d/99-slowdns-tuning.conf
+if command -v iptables >/dev/null 2>&1; then
+  for hc_dir in "--dport" "--sport"; do
+    iptables -w 5 -t raw -D PREROUTING -i lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+    iptables -w 5 -t raw -D OUTPUT -o lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+  done
+fi
 
 CONFIG=/etc/dns-vless-server/config.json
 BOT_CONFIG=/etc/dns-vless-server/bot.json
@@ -122,14 +157,25 @@ PY
   chmod 640 "$BOT_CONFIG"
 fi
 
-for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
+for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/tuning.json /etc/dns-vless-server/server_stats.json /etc/dns-vless-server/hc.env /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
   fi
 done
 
+if ! command -v vnstat >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  echo '==> Memasang vnStat otomatis untuk pemantauan trafik VPS...'
+  apt-get update -qq >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vnstat >/dev/null 2>&1 || true
+fi
+if command -v vnstat >/dev/null 2>&1; then
+  systemctl enable --now vnstat >/dev/null 2>&1 || true
+fi
 systemctl daemon-reload
+if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
+  systemctl enable --now dns-vless-vps-reboot.path >/dev/null 2>&1 || true
+fi
 if [[ "$(uname -m)" == "x86_64" && -f "$SCRIPT_DIR/bin/hc-slowdns-amd64" && ! -f /etc/dns-vless-server/hc/.disabled && -f "$CONFIG" ]]; then
   echo "==> Memasang binary HTTP Custom SlowDNS Relay..."
   /usr/local/bin/dns-vless-hc install "$SCRIPT_DIR/bin/hc-slowdns-amd64" || echo "HC Relay dilewati (server utama tetap aman)."

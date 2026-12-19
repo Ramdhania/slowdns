@@ -536,7 +536,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		html.EscapeString(a.UUID),
 		ipText,
 		quotaDetail,
-		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
+		formatAccountExpiryWIB(a),
 		html.EscapeString(displayDomain),
 		html.EscapeString(ns),
 		extraInfo,

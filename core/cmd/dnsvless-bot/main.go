@@ -38,21 +38,106 @@ type BotConfig struct {
 }
 
 type AccountView struct {
-	UUID           string    `json:"uuid"`
-	Name           string    `json:"name"`
-	CreatedAt      time.Time `json:"createdAt"`
-	ExpiresAt      time.Time `json:"expiresAt"`
-	Expired        bool      `json:"expired"`
-	DaysLeft       float64   `json:"daysLeft"`
-	MaxIP          int       `json:"maxIP"`
-	ActiveSessions int       `json:"activeSessions"`
-	QuotaBytes     int64     `json:"quotaBytes"`
-	QuotaGB        float64   `json:"quotaGB"`
-	UsedBytes      int64     `json:"usedBytes"`
-	UsedGB         float64   `json:"usedGB"`
-	QuotaExceeded  bool      `json:"quotaExceeded"`
-	Enabled        bool      `json:"enabled"`
-	Status         string    `json:"status"`
+	UUID               string    `json:"uuid"`
+	Name               string    `json:"name"`
+	CreatedAt          time.Time `json:"createdAt"`
+	ExpiresAt          time.Time `json:"expiresAt"`
+	Expired            bool      `json:"expired"`
+	Paused             bool      `json:"paused,omitempty"`
+	PausedRemainingSec int64     `json:"pausedRemainingSec,omitempty"`
+	DaysLeft           float64   `json:"daysLeft"`
+	MaxIP              int       `json:"maxIP"`
+	ActiveSessions     int       `json:"activeSessions"`
+	QuotaBytes         int64     `json:"quotaBytes"`
+	QuotaGB            float64   `json:"quotaGB"`
+	UsedBytes          int64     `json:"usedBytes"`
+	UsedGB             float64   `json:"usedGB"`
+	QuotaExceeded      bool      `json:"quotaExceeded"`
+	Enabled            bool      `json:"enabled"`
+	Status             string    `json:"status"`
+}
+
+type TrafficBucketView struct {
+	Label      string `json:"label"`
+	SubLabel   string `json:"subLabel,omitempty"`
+	RXBytes    uint64 `json:"rxBytes"`
+	TXBytes    uint64 `json:"txBytes"`
+	TotalBytes uint64 `json:"totalBytes"`
+}
+
+type VPSTrafficView struct {
+	Interface       string              `json:"interface"`
+	VnstatAvailable bool                `json:"vnstatAvailable"`
+	VnstatVersion   string              `json:"vnstatVersion,omitempty"`
+	VnstatNote      string              `json:"vnstatNote,omitempty"`
+	CreatedDate     string              `json:"createdDate,omitempty"`
+	UpdatedAt       string              `json:"updatedAt,omitempty"`
+	Today           TrafficBucketView   `json:"today"`
+	Week7Days       TrafficBucketView   `json:"week7Days"`
+	ThisMonth       TrafficBucketView   `json:"thisMonth"`
+	AllTime         TrafficBucketView   `json:"allTime"`
+	Daily           []TrafficBucketView `json:"daily"`
+	Weekly          []TrafficBucketView `json:"weekly"`
+	Monthly         []TrafficBucketView `json:"monthly"`
+	Yearly          []TrafficBucketView `json:"yearly"`
+	BootRXBytes     uint64              `json:"bootRxBytes"`
+	BootTXBytes     uint64              `json:"bootTxBytes"`
+	LiveRXBps       float64             `json:"liveRxBps"`
+	LiveTXBps       float64             `json:"liveTxBps"`
+}
+
+type VPSProcessView struct {
+	PID        int     `json:"pid"`
+	User       string  `json:"user"`
+	State      string  `json:"state"`
+	CPUPercent float64 `json:"cpuPercent"`
+	MemPercent float64 `json:"memPercent"`
+	RSSBytes   uint64  `json:"rssBytes"`
+	Threads    int     `json:"threads"`
+	Command    string  `json:"command"`
+}
+
+type VPSStatsView struct {
+	Hostname        string           `json:"hostname"`
+	OS              string           `json:"os"`
+	Kernel          string           `json:"kernel"`
+	UptimeSec       uint64           `json:"uptimeSec"`
+	Load1           float64          `json:"load1"`
+	Load5           float64          `json:"load5"`
+	Load15          float64          `json:"load15"`
+	TasksTotal      int              `json:"tasksTotal"`
+	ThreadsTotal    int              `json:"threadsTotal"`
+	TasksRunning    int              `json:"tasksRunning"`
+	CPUCores        int              `json:"cpuCores"`
+	CPUTotalPercent float64          `json:"cpuTotalPercent"`
+	CoreCPUPercents []float64        `json:"coreCpuPercents"`
+	MemTotalBytes   uint64           `json:"memTotalBytes"`
+	MemUsedBytes    uint64           `json:"memUsedBytes"`
+	MemAvailBytes   uint64           `json:"memAvailBytes"`
+	MemPercent      float64          `json:"memPercent"`
+	SwapTotalBytes  uint64           `json:"swapTotalBytes"`
+	SwapUsedBytes   uint64           `json:"swapUsedBytes"`
+	SwapPercent     float64          `json:"swapPercent"`
+	DiskTotalBytes  uint64           `json:"diskTotalBytes"`
+	DiskUsedBytes   uint64           `json:"diskUsedBytes"`
+	DiskAvailBytes  uint64           `json:"diskAvailBytes"`
+	DiskPercent     float64          `json:"diskPercent"`
+	TopProcesses    []VPSProcessView `json:"topProcesses"`
+	TopMemProcesses []VPSProcessView `json:"topMemProcesses"`
+	Traffic         VPSTrafficView   `json:"traffic"`
+	SampledAt       string           `json:"sampledAt"`
+}
+
+type RuntimeTuningView struct {
+	Preset          string `json:"preset"`
+	UDPCap          int    `json:"udpCap"`
+	KCPWindow       int    `json:"kcpWindow"`
+	PiggybackAckMs  int    `json:"piggybackAckMs"`
+	KCPIntervalMs   int    `json:"kcpIntervalMs"`
+	KCPNoCongestion bool   `json:"kcpNoCongestion"`
+	SmuxFrameSize   int    `json:"smuxFrameSize"`
+	HCMTUMode       string `json:"hcMTUMode"`
+	HCMTU           int    `json:"hcMTU"`
 }
 
 type PendingAction struct {
@@ -61,6 +146,9 @@ type PendingAction struct {
 	TargetUUID   string
 	DraftText    string
 	DraftPhotoID string
+	DraftName    string
+	DraftMaxIP   int
+	DraftQuotaGB float64
 	RestoreData  *BackupBundle
 	RestoreFile  string
 }
@@ -132,7 +220,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v4.7-hc-allinone (MaxDNS/1FTunnel/HC/DeemXray + Chat Admin + Broadcast Media) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v5.5.1-hybrid (Persistent Server Stats + My VPS htop/vnStat + HC Dual-Mode + Live Tuning) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -435,7 +523,104 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case data == "a:status":
 		b.answerCallback(cbID, "Memuat status...")
-		b.showAdminStatus(chatID, msgID)
+		b.showAdminStatus(chatID, msgID, "")
+
+	case data == "a:status:reset":
+		b.answerCallback(cbID, "")
+		b.confirmAdminResetStats(chatID, msgID, admin.ID)
+
+	case data == "a:status:reset:yes":
+		b.answerCallback(cbID, "Mereset statistik server...")
+		b.executeAdminResetStats(chatID, msgID, admin.ID)
+
+	case data == "a:tune":
+		b.answerCallback(cbID, "")
+		b.showAdminTuning(chatID, msgID, admin.ID, "")
+
+	case data == "a:tune:hc":
+		b.answerCallback(cbID, "")
+		b.showAdminHCTuning(chatID, msgID, admin.ID, "")
+
+	case data == "a:tune:hc:plain":
+		b.answerCallback(cbID, "Mengaktifkan Mode Polos v4.7...")
+		b.applyAdminHCTuning(chatID, msgID, admin.ID, map[string]any{"hcMTUMode": "plain"})
+
+	case strings.HasPrefix(data, "a:tune:hc:set:"):
+		val, err := strconv.Atoi(strings.TrimPrefix(data, "a:tune:hc:set:"))
+		if err != nil || val < 512 || val > 1400 {
+			b.answerCallback(cbID, "Nilai MTU HC harus 512–1400")
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Menyimpan Custom MTU HC...")
+		b.applyAdminHCTuning(chatID, msgID, admin.ID, map[string]any{"hcMTUMode": "custom", "hcMTU": val})
+
+	case data == "a:tune:guide":
+		b.answerCallback(cbID, "")
+		b.showAdminTuningGuide(chatID, msgID, admin.ID)
+
+	case data == "a:tune:reset":
+		b.answerCallback(cbID, "")
+		b.confirmAdminTuningReset(chatID, msgID, admin.ID)
+
+	case data == "a:tune:reset:yes":
+		b.answerCallback(cbID, "Mereset ke default v5.0...")
+		b.applyAdminTuning(chatID, msgID, admin.ID, map[string]any{"reset": true})
+
+	case strings.HasPrefix(data, "a:tune:p:"):
+		preset := strings.TrimPrefix(data, "a:tune:p:")
+		b.answerCallback(cbID, "Menerapkan preset...")
+		b.applyAdminTuning(chatID, msgID, admin.ID, map[string]any{"preset": preset})
+
+	case strings.HasPrefix(data, "a:tune:nc:"):
+		enableNC := strings.TrimPrefix(data, "a:tune:nc:") == "1"
+		b.answerCallback(cbID, "Mengubah Congestion Control...")
+		b.applyAdminTuning(chatID, msgID, admin.ID, map[string]any{"kcpNoCongestion": enableNC})
+
+	case strings.HasPrefix(data, "a:tune:e:"):
+		field := strings.TrimPrefix(data, "a:tune:e:")
+		b.answerCallback(cbID, "")
+		b.promptAdminTuningField(chatID, msgID, admin.ID, field)
+
+	case strings.HasPrefix(data, "a:tune:set:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "a:tune:set:"), ":", 2)
+		if len(parts) != 2 {
+			b.answerCallback(cbID, "Parameter tidak valid")
+			return
+		}
+		val, err := strconv.Atoi(parts[1])
+		if err != nil {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Menyimpan tuning...")
+		b.applyAdminTuning(chatID, msgID, admin.ID, map[string]any{parts[0]: val})
+
+	case data == "a:vps":
+		b.answerCallback(cbID, "Membaca sensor VPS real-time...")
+		b.showAdminMyVPS(chatID, msgID, admin.ID)
+
+	case data == "a:vps:htop":
+		b.answerCallback(cbID, "Memuat htop real-time...")
+		b.showAdminVPSHtop(chatID, msgID, admin.ID, "cpu")
+
+	case data == "a:vps:htop:mem":
+		b.answerCallback(cbID, "Memuat htop (Sort RAM)...")
+		b.showAdminVPSHtop(chatID, msgID, admin.ID, "mem")
+
+	case strings.HasPrefix(data, "a:vps:tr:"):
+		tab := strings.TrimPrefix(data, "a:vps:tr:")
+		b.answerCallback(cbID, "Memuat trafik vnStat...")
+		b.showAdminVPSTraffic(chatID, msgID, admin.ID, tab)
+
+	case data == "a:reboot":
+		b.answerCallback(cbID, "")
+		b.confirmAdminRebootVPS(chatID, msgID, admin.ID)
+
+	case data == "a:reboot:yes":
+		b.answerCallback(cbID, "Mengirim perintah restart VPS...")
+		b.executeAdminRebootVPS(chatID, msgID, admin.ID)
 
 	case data == "a:global":
 		b.answerCallback(cbID, "")
@@ -539,6 +724,76 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		uuid := strings.TrimPrefix(data, "a:accdelok:")
 		b.answerCallback(cbID, "Menghapus akun...")
 		b.executeDeleteOneAccount(chatID, msgID, uuid)
+
+	case data == "a:accall:off":
+		b.answerCallback(cbID, "")
+		b.confirmBulkToggleAccounts(chatID, msgID, false)
+
+	case data == "a:accall:on":
+		b.answerCallback(cbID, "")
+		b.confirmBulkToggleAccounts(chatID, msgID, true)
+
+	case data == "a:accall:off:yes":
+		b.answerCallback(cbID, "Menonaktifkan & mem-pause semua akun...")
+		b.executeBulkToggleAccounts(chatID, msgID, false)
+
+	case data == "a:accall:on:yes":
+		b.answerCallback(cbID, "Mengaktifkan kembali semua akun...")
+		b.executeBulkToggleAccounts(chatID, msgID, true)
+
+	case data == "a:create":
+		b.answerCallback(cbID, "")
+		b.promptAdminCreateName(chatID, msgID, admin.ID)
+
+	case data == "a:create:auto":
+		b.answerCallback(cbID, "")
+		b.promptAdminCreateMaxIP(chatID, msgID, admin.ID, "")
+
+	case strings.HasPrefix(data, "a:create:ip:"):
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_create_ip" {
+			b.answerCallback(cbID, "Sesi buat akun kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		val, err := strconv.Atoi(strings.TrimPrefix(data, "a:create:ip:"))
+		if err != nil || val < 0 || val > 1024 {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.promptAdminCreateQuota(chatID, msgID, admin.ID, act.DraftName, val)
+
+	case strings.HasPrefix(data, "a:create:gb:"):
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_create_quota" {
+			b.answerCallback(cbID, "Sesi buat akun kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		val, err := strconv.ParseFloat(strings.TrimPrefix(data, "a:create:gb:"), 64)
+		if err != nil || val < 0 || val > 1048576 {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.promptAdminCreateDays(chatID, msgID, admin.ID, act.DraftName, act.DraftMaxIP, val)
+
+	case strings.HasPrefix(data, "a:create:days:"):
+		act, ok := b.getPending(admin.ID)
+		if !ok || act.Kind != "admin_create_days" {
+			b.answerCallback(cbID, "Sesi buat akun kedaluwarsa")
+			b.showAdminHome(chatID, msgID, admin.ID)
+			return
+		}
+		val, err := strconv.Atoi(strings.TrimPrefix(data, "a:create:days:"))
+		if err != nil || val < 0 || val > 3650 {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Membuat akun khusus admin...")
+		b.executeAdminCreateAccount(chatID, msgID, admin, act.DraftName, act.DraftMaxIP, act.DraftQuotaGB, val)
 
 	case data == "a:delall":
 		b.answerCallback(cbID, "")
@@ -673,4 +928,45 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.answerCallback(cbID, "")
 		b.showAdminHome(chatID, msgID, admin.ID)
 	}
+}
+
+// writeRebootTriggerFallback writes the timestamped .reboot-request trigger file
+// directly when the local dns-vless-server API is temporarily unreachable.
+func (b *Bot) writeRebootTriggerFallback() error {
+	dir := "/etc/dns-vless-server"
+	if strings.TrimSpace(b.cfg.StateFile) != "" {
+		dir = filepath.Dir(strings.TrimSpace(b.cfg.StateFile))
+	}
+	target := filepath.Join(dir, ".reboot-request")
+	tmp, err := os.CreateTemp(dir, ".reboot-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o640); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := fmt.Fprintf(tmp, "%d\n", time.Now().Unix()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

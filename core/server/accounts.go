@@ -37,49 +37,54 @@ var (
 )
 
 type AccountRecord struct {
-	UUID       string    `json:"uuid"`
-	Name       string    `json:"name"`
-	CreatedAt  time.Time `json:"createdAt"`
-	ExpiresAt  time.Time `json:"expiresAt"`
-	MaxIP      int       `json:"maxIP"`
-	QuotaBytes int64     `json:"quotaBytes"`
-	UsedBytes  int64     `json:"usedBytes"`
-	Enabled    bool      `json:"enabled"`
+	UUID               string    `json:"uuid"`
+	Name               string    `json:"name"`
+	CreatedAt          time.Time `json:"createdAt"`
+	ExpiresAt          time.Time `json:"expiresAt"`
+	PausedRemainingSec int64     `json:"pausedRemainingSec,omitempty"`
+	MaxIP              int       `json:"maxIP"`
+	QuotaBytes         int64     `json:"quotaBytes"`
+	UsedBytes          int64     `json:"usedBytes"`
+	Enabled            bool      `json:"enabled"`
 }
 
 type AccountView struct {
-	UUID           string    `json:"uuid"`
-	Name           string    `json:"name"`
-	CreatedAt      time.Time `json:"createdAt"`
-	ExpiresAt      time.Time `json:"expiresAt"`
-	Expired        bool      `json:"expired"`
-	DaysLeft       float64   `json:"daysLeft"`
-	MaxIP          int       `json:"maxIP"`
-	ActiveSessions int       `json:"activeSessions"`
-	QuotaBytes     int64     `json:"quotaBytes"`
-	QuotaGB        float64   `json:"quotaGB"`
-	UsedBytes      int64     `json:"usedBytes"`
-	UsedGB         float64   `json:"usedGB"`
-	QuotaExceeded  bool      `json:"quotaExceeded"`
-	Enabled        bool      `json:"enabled"`
-	Status         string    `json:"status"`
+	UUID               string    `json:"uuid"`
+	Name               string    `json:"name"`
+	CreatedAt          time.Time `json:"createdAt"`
+	ExpiresAt          time.Time `json:"expiresAt"`
+	Expired            bool      `json:"expired"`
+	Paused             bool      `json:"paused,omitempty"`
+	PausedRemainingSec int64     `json:"pausedRemainingSec,omitempty"`
+	DaysLeft           float64   `json:"daysLeft"`
+	MaxIP              int       `json:"maxIP"`
+	ActiveSessions     int       `json:"activeSessions"`
+	QuotaBytes         int64     `json:"quotaBytes"`
+	QuotaGB            float64   `json:"quotaGB"`
+	UsedBytes          int64     `json:"usedBytes"`
+	UsedGB             float64   `json:"usedGB"`
+	QuotaExceeded      bool      `json:"quotaExceeded"`
+	Enabled            bool      `json:"enabled"`
+	Status             string    `json:"status"`
 }
 
 type liveAccount struct {
-	mu         sync.RWMutex
-	rawUUID    [16]byte
-	uuid       string
-	name       string
-	createdAt  time.Time
-	expiresAt  time.Time
-	maxIP      int
-	quotaBytes atomic.Int64
-	usedBytes  atomic.Int64
-	enabled    atomic.Bool
+	mu                 sync.RWMutex
+	rawUUID            [16]byte
+	uuid               string
+	name               string
+	createdAt          time.Time
+	expiresAt          time.Time
+	pausedRemainingSec int64
+	maxIP              int
+	quotaBytes         atomic.Int64
+	usedBytes          atomic.Int64
+	enabled            atomic.Bool
 }
 
 type accountFilePayload struct {
-	Accounts []AccountRecord `json:"accounts"`
+	AllPaused bool            `json:"allPaused,omitempty"`
+	Accounts  []AccountRecord `json:"accounts"`
 }
 
 type AccountManager struct {
@@ -98,7 +103,12 @@ type AccountManager struct {
 	accByLocal   map[net.Conn]string
 	staleChecker func(turbotunnel.ClientID) bool
 
-	dirty atomic.Bool
+	allPaused atomic.Bool
+	dirty     atomic.Bool
+}
+
+func (m *AccountManager) IsAllPaused() bool {
+	return m.allPaused.Load()
 }
 
 // SetStaleChecker registers a callback that reports whether a ClientID has stopped
@@ -144,6 +154,7 @@ func newAccountManager(filePath, legacyUUID string, readOnly bool) (*AccountMana
 					return nil, fmt.Errorf("load account %q: %w", rec.Name, err)
 				}
 			}
+			m.allPaused.Store(payload.AllPaused)
 			loadedFromFile = true
 		} else if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("read accounts file: %w", err)
@@ -248,13 +259,18 @@ func (m *AccountManager) insertRecordLocked(rec AccountRecord) error {
 		rec.UsedBytes = 0
 	}
 
+	pausedSec := rec.PausedRemainingSec
+	if pausedSec < 0 {
+		pausedSec = 0
+	}
 	acc := &liveAccount{
-		rawUUID:   raw,
-		uuid:      uuidStr,
-		name:      name,
-		createdAt: rec.CreatedAt.UTC(),
-		expiresAt: rec.ExpiresAt.UTC(),
-		maxIP:     rec.MaxIP,
+		rawUUID:            raw,
+		uuid:               uuidStr,
+		name:               name,
+		createdAt:          rec.CreatedAt.UTC(),
+		expiresAt:          rec.ExpiresAt.UTC(),
+		pausedRemainingSec: pausedSec,
+		maxIP:              rec.MaxIP,
 	}
 	acc.quotaBytes.Store(rec.QuotaBytes)
 	acc.usedBytes.Store(rec.UsedBytes)
@@ -585,17 +601,21 @@ func (m *AccountManager) buildView(acc *liveAccount) AccountView {
 	name := acc.name
 	createdAt := acc.createdAt
 	expiresAt := acc.expiresAt
+	pausedSec := acc.pausedRemainingSec
 	maxIP := acc.maxIP
 	acc.mu.RUnlock()
 
 	quotaBytes := acc.quotaBytes.Load()
 	usedBytes := acc.usedBytes.Load()
 	enabled := acc.enabled.Load()
-	expired := !expiresAt.IsZero() && now.After(expiresAt)
+	paused := !enabled && (pausedSec > 0 || m.allPaused.Load())
+	expired := !paused && !expiresAt.IsZero() && now.After(expiresAt)
 	quotaExceeded := quotaBytes > 0 && usedBytes >= quotaBytes
 
 	daysLeft := -1.0
-	if !expiresAt.IsZero() {
+	if pausedSec > 0 {
+		daysLeft = math.Round((float64(pausedSec)/86400.0)*100) / 100
+	} else if !expiresAt.IsZero() {
 		diff := expiresAt.Sub(now).Hours() / 24.0
 		if diff < 0 {
 			diff = 0
@@ -605,6 +625,8 @@ func (m *AccountManager) buildView(acc *liveAccount) AccountView {
 
 	status := "active"
 	switch {
+	case paused:
+		status = "paused"
 	case !enabled:
 		status = "disabled"
 	case expired:
@@ -614,21 +636,23 @@ func (m *AccountManager) buildView(acc *liveAccount) AccountView {
 	}
 
 	return AccountView{
-		UUID:           uuidStr,
-		Name:           name,
-		CreatedAt:      createdAt,
-		ExpiresAt:      expiresAt,
-		Expired:        expired,
-		DaysLeft:       daysLeft,
-		MaxIP:          maxIP,
-		ActiveSessions: m.activeSessionCount(uuidStr),
-		QuotaBytes:     quotaBytes,
-		QuotaGB:        math.Round((float64(quotaBytes)/float64(BytesPerGB))*100) / 100,
-		UsedBytes:      usedBytes,
-		UsedGB:         math.Round((float64(usedBytes)/float64(BytesPerGB))*1000) / 1000,
-		QuotaExceeded:  quotaExceeded,
-		Enabled:        enabled,
-		Status:         status,
+		UUID:               uuidStr,
+		Name:               name,
+		CreatedAt:          createdAt,
+		ExpiresAt:          expiresAt,
+		Expired:            expired,
+		Paused:             paused,
+		PausedRemainingSec: pausedSec,
+		DaysLeft:           daysLeft,
+		MaxIP:              maxIP,
+		ActiveSessions:     m.activeSessionCount(uuidStr),
+		QuotaBytes:         quotaBytes,
+		QuotaGB:            math.Round((float64(quotaBytes)/float64(BytesPerGB))*100) / 100,
+		UsedBytes:          usedBytes,
+		UsedGB:             math.Round((float64(usedBytes)/float64(BytesPerGB))*1000) / 1000,
+		QuotaExceeded:      quotaExceeded,
+		Enabled:            enabled,
+		Status:             status,
 	}
 }
 
@@ -722,6 +746,9 @@ func (m *AccountManager) DeleteAccount(identifier string) error {
 	delete(m.byRaw, acc.rawUUID)
 	delete(m.byUUID, acc.uuid)
 	delete(m.byName, strings.ToLower(acc.name))
+	if len(m.byUUID) == 0 {
+		m.allPaused.Store(false)
+	}
 	uuidStr := acc.uuid
 	m.mu.Unlock()
 
@@ -738,6 +765,7 @@ func (m *AccountManager) DeleteAllAccounts() (int, error) {
 	m.byRaw = make(map[[16]byte]*liveAccount)
 	m.byUUID = make(map[string]*liveAccount)
 	m.byName = make(map[string]*liveAccount)
+	m.allPaused.Store(false)
 	m.mu.Unlock()
 
 	for _, u := range uuids {
@@ -762,11 +790,16 @@ func (m *AccountManager) RenewAccount(identifier string, addDays int) (AccountVi
 
 	now := time.Now().UTC()
 	acc.mu.Lock()
-	base := acc.expiresAt
-	if base.IsZero() || base.Before(now) {
-		base = now
+	if acc.pausedRemainingSec > 0 {
+		acc.pausedRemainingSec += int64(addDays) * 86400
+		acc.expiresAt = now.Add(time.Duration(acc.pausedRemainingSec) * time.Second)
+	} else {
+		base := acc.expiresAt
+		if base.IsZero() || base.Before(now) {
+			base = now
+		}
+		acc.expiresAt = base.Add(time.Duration(addDays) * 24 * time.Hour)
 	}
-	acc.expiresAt = base.Add(time.Duration(addDays) * 24 * time.Hour)
 	acc.mu.Unlock()
 
 	if err := m.Save(); err != nil {
@@ -896,7 +929,30 @@ func (m *AccountManager) SetEnabled(identifier string, enabled bool) (AccountVie
 	if acc == nil {
 		return AccountView{}, ErrAccountNotFound
 	}
+	if enabled {
+		now := time.Now().UTC()
+		acc.mu.Lock()
+		if acc.pausedRemainingSec > 0 {
+			acc.expiresAt = now.Add(time.Duration(acc.pausedRemainingSec) * time.Second)
+			acc.pausedRemainingSec = 0
+		}
+		acc.mu.Unlock()
+	}
 	acc.enabled.Store(enabled)
+	if enabled && m.allPaused.Load() {
+		m.mu.RLock()
+		anyDisabled := false
+		for _, other := range m.byUUID {
+			if !other.enabled.Load() {
+				anyDisabled = true
+				break
+			}
+		}
+		m.mu.RUnlock()
+		if !anyDisabled {
+			m.allPaused.Store(false)
+		}
+	}
 	if !enabled {
 		m.KickAccount(acc.uuid)
 	}
@@ -904,6 +960,55 @@ func (m *AccountManager) SetEnabled(identifier string, enabled bool) (AccountVie
 		return AccountView{}, err
 	}
 	return m.buildView(acc), nil
+}
+
+// SetAllEnabled pauses (enabled=false) or resumes (enabled=true) all accounts.
+// When pausing, each non-expired account's exact remaining validity duration is
+// frozen in pausedRemainingSec; when resuming, expiresAt is shifted forward so
+// no validity time is lost while paused.
+func (m *AccountManager) SetAllEnabled(enabled bool) (updated int, kicked int, err error) {
+	m.mu.RLock()
+	accs := make([]*liveAccount, 0, len(m.byUUID))
+	for _, acc := range m.byUUID {
+		accs = append(accs, acc)
+	}
+	m.mu.RUnlock()
+
+	now := time.Now().UTC()
+	if !enabled {
+		for _, acc := range accs {
+			acc.mu.Lock()
+			if !acc.expiresAt.IsZero() && acc.pausedRemainingSec == 0 && acc.expiresAt.After(now) {
+				remSec := int64(acc.expiresAt.Sub(now) / time.Second)
+				if remSec < 1 {
+					remSec = 1
+				}
+				acc.pausedRemainingSec = remSec
+			}
+			acc.mu.Unlock()
+			acc.enabled.Store(false)
+			kicked += m.KickAccount(acc.uuid)
+			updated++
+		}
+		m.allPaused.Store(len(accs) > 0)
+	} else {
+		for _, acc := range accs {
+			acc.mu.Lock()
+			if acc.pausedRemainingSec > 0 {
+				acc.expiresAt = now.Add(time.Duration(acc.pausedRemainingSec) * time.Second)
+				acc.pausedRemainingSec = 0
+			}
+			acc.mu.Unlock()
+			acc.enabled.Store(true)
+			updated++
+		}
+		m.allPaused.Store(false)
+	}
+
+	if err := m.Save(); err != nil {
+		return updated, kicked, err
+	}
+	return updated, kicked, nil
 }
 
 func (m *AccountManager) KickByIdentifier(identifier string) (int, error) {
@@ -928,14 +1033,15 @@ func (m *AccountManager) Save() error {
 	for _, acc := range m.byUUID {
 		acc.mu.RLock()
 		rec := AccountRecord{
-			UUID:       acc.uuid,
-			Name:       acc.name,
-			CreatedAt:  acc.createdAt,
-			ExpiresAt:  acc.expiresAt,
-			MaxIP:      acc.maxIP,
-			QuotaBytes: acc.quotaBytes.Load(),
-			UsedBytes:  acc.usedBytes.Load(),
-			Enabled:    acc.enabled.Load(),
+			UUID:               acc.uuid,
+			Name:               acc.name,
+			CreatedAt:          acc.createdAt,
+			ExpiresAt:          acc.expiresAt,
+			PausedRemainingSec: acc.pausedRemainingSec,
+			MaxIP:              acc.maxIP,
+			QuotaBytes:         acc.quotaBytes.Load(),
+			UsedBytes:          acc.usedBytes.Load(),
+			Enabled:            acc.enabled.Load(),
 		}
 		acc.mu.RUnlock()
 		records = append(records, rec)
@@ -946,7 +1052,7 @@ func (m *AccountManager) Save() error {
 		return records[i].CreatedAt.Before(records[j].CreatedAt)
 	})
 
-	data, err := json.MarshalIndent(accountFilePayload{Accounts: records}, "", "  ")
+	data, err := json.MarshalIndent(accountFilePayload{AllPaused: m.allPaused.Load(), Accounts: records}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -997,14 +1103,15 @@ func (m *AccountManager) ExportRecords() []AccountRecord {
 	for _, acc := range m.byUUID {
 		acc.mu.RLock()
 		rec := AccountRecord{
-			UUID:       acc.uuid,
-			Name:       acc.name,
-			CreatedAt:  acc.createdAt,
-			ExpiresAt:  acc.expiresAt,
-			MaxIP:      acc.maxIP,
-			QuotaBytes: acc.quotaBytes.Load(),
-			UsedBytes:  acc.usedBytes.Load(),
-			Enabled:    acc.enabled.Load(),
+			UUID:               acc.uuid,
+			Name:               acc.name,
+			CreatedAt:          acc.createdAt,
+			ExpiresAt:          acc.expiresAt,
+			PausedRemainingSec: acc.pausedRemainingSec,
+			MaxIP:              acc.maxIP,
+			QuotaBytes:         acc.quotaBytes.Load(),
+			UsedBytes:          acc.usedBytes.Load(),
+			Enabled:            acc.enabled.Load(),
 		}
 		acc.mu.RUnlock()
 		records = append(records, rec)
@@ -1061,13 +1168,18 @@ func (m *AccountManager) RestoreRecords(records []AccountRecord) (int, error) {
 			usedBytes = 0
 		}
 
+		pausedSec := rec.PausedRemainingSec
+		if pausedSec < 0 {
+			pausedSec = 0
+		}
 		acc := &liveAccount{
-			rawUUID:   raw,
-			uuid:      uuidStr,
-			name:      name,
-			createdAt: createdAt,
-			expiresAt: rec.ExpiresAt.UTC(),
-			maxIP:     maxIP,
+			rawUUID:            raw,
+			uuid:               uuidStr,
+			name:               name,
+			createdAt:          createdAt,
+			expiresAt:          rec.ExpiresAt.UTC(),
+			pausedRemainingSec: pausedSec,
+			maxIP:              maxIP,
 		}
 		acc.quotaBytes.Store(quotaBytes)
 		acc.usedBytes.Store(usedBytes)
@@ -1083,9 +1195,20 @@ func (m *AccountManager) RestoreRecords(records []AccountRecord) (int, error) {
 	for u := range m.byUUID {
 		oldUUIDs = append(oldUUIDs, u)
 	}
+	allDisabledWithPause := len(newByUUID) > 0
+	anyPaused := false
+	for _, acc := range newByUUID {
+		if acc.enabled.Load() {
+			allDisabledWithPause = false
+		}
+		if acc.pausedRemainingSec > 0 {
+			anyPaused = true
+		}
+	}
 	m.byRaw = newByRaw
 	m.byUUID = newByUUID
 	m.byName = newByName
+	m.allPaused.Store(allDisabledWithPause && anyPaused)
 	m.mu.Unlock()
 
 	for _, u := range oldUUIDs {

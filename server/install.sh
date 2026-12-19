@@ -23,6 +23,7 @@ BIN=/usr/local/bin/dns-vless-server
 BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
+REBOOT_BIN=/usr/local/bin/dns-vless-reboot
 SSL_BIN=/usr/local/bin/dns-vless-ssl
 HC_BIN=/usr/local/bin/dns-vless-hc
 
@@ -60,6 +61,16 @@ for cmd in curl python3 ip tar; do
     break
   fi
 done
+
+# Pemasangan otomatis vnStat untuk monitor trafik VPS real-time (Harian/Mingguan/Bulanan/All)
+if ! command -v vnstat >/dev/null 2>&1; then
+  echo '==> Memasang vnStat otomatis untuk pemantauan trafik VPS (Menu My VPS)...'
+  apt-get update -qq >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vnstat >/dev/null 2>&1 || echo '==> Peringatan: vnstat gagal dipasang otomatis (bisa pasang manual: sudo apt install -y vnstat).'
+fi
+if command -v vnstat >/dev/null 2>&1; then
+  systemctl enable --now vnstat >/dev/null 2>&1 || true
+fi
 
 case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
@@ -238,7 +249,7 @@ c = {
     "window": 8192,
     "maxSessions": 256,
     "maxStreams": 2048,
-    "workers": 16,
+    "workers": 32,
     "maxQPS": 50000,
 }
 with open(path, "w") as f:
@@ -404,7 +415,7 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -428,11 +439,49 @@ install -o root -g root -m 755 "$TMP/src/server/setup-ssl.sh" "$SSL_BIN"
 if [[ -f "$TMP/src/server/setup-hc.sh" ]]; then
   install -o root -g root -m 755 "$TMP/src/server/setup-hc.sh" "$HC_BIN"
 fi
+if [[ -f "$TMP/src/server/vps-reboot.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/vps-reboot.sh" "$REBOOT_BIN"
+  rm -f "$CONFIG_DIR/.reboot-request"
+  cat >/etc/systemd/system/dns-vless-vps-reboot.service <<EOF
+[Unit]
+Description=Safe VPS Reboot Triggered from DNS-VLESS Admin Panel
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=$REBOOT_BIN
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.service
+  cat >/etc/systemd/system/dns-vless-vps-reboot.path <<EOF
+[Unit]
+Description=Watch Admin VPS Reboot Request ($CONFIG_DIR/.reboot-request)
+
+[Path]
+PathExists=$CONFIG_DIR/.reboot-request
+Unit=dns-vless-vps-reboot.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.path
+fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
+# Pastikan tidak ada sisa sysctl 4MB/BBR atau NOTRACK loopback 5353 dari v5.1/v5.2 agar kernel tetap standar Ubuntu
+rm -f /etc/sysctl.d/99-slowdns-tuning.conf
+if command -v iptables >/dev/null 2>&1; then
+  for hc_dir in "--dport" "--sport"; do
+    iptables -w 5 -t raw -D PREROUTING -i lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+    iptables -w 5 -t raw -D OUTPUT -o lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+  done
+fi
+
 systemctl daemon-reload
 systemctl enable dns-vless-server.service >/dev/null 2>&1 || true
+if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
+  systemctl enable --now dns-vless-vps-reboot.path >/dev/null 2>&1 || true
+fi
 
 rollback() {
   if [[ -n "$BACKUP_CFG" && -f "$BACKUP_CFG" ]]; then
@@ -465,6 +514,9 @@ if ! systemctl is-active --quiet dns-vless-server.service; then
   fail 'Service server tidak aktif. Lihat: journalctl -u dns-vless-server -n 40 --no-pager'
 fi
 
+if systemctl is-active --quiet vnstat 2>/dev/null; then
+  printf 'vnStat       : AKTIF (trafik harian/mingguan/bulanan/all di menu My VPS)\n'
+fi
 if [[ "$BOT_READY" == "1" ]]; then
   systemctl enable dns-vless-bot.service >/dev/null 2>&1 || true
   systemctl restart dns-vless-bot.service || true

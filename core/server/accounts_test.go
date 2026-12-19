@@ -243,3 +243,124 @@ func TestAccountExportAndRestore(t *testing.T) {
 		t.Fatalf("missing restored bob: %v", err)
 	}
 }
+
+func TestBulkPauseResumePreservesExpiry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts.json")
+	m, err := NewAccountManager(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, err := m.CreateAccount("puser1", "", 10, 2, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := m.CreateAccount("puser2", "", 0, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause all accounts
+	updated, _, err := m.SetAllEnabled(false)
+	if err != nil || updated != 2 {
+		t.Fatalf("SetAllEnabled(false) got updated=%d err=%v", updated, err)
+	}
+	if !m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused() == true")
+	}
+
+	// Reload from disk to ensure pausedRemainingSec & allPaused persist across restarts
+	m2, err := NewAccountManager(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m2.IsAllPaused() {
+		t.Fatal("expected IsAllPaused() == true after reload")
+	}
+	v1, err := m2.GetAccount(a1.UUID)
+	if err != nil || !v1.Paused || v1.Enabled || v1.Status != "paused" || v1.PausedRemainingSec < 863900 {
+		t.Fatalf("unexpected paused account view: %+v err=%v", v1, err)
+	}
+
+	// Simulate time passing, then resume
+	time.Sleep(1100 * time.Millisecond)
+	beforeResume := time.Now().UTC()
+	updated, _, err = m2.SetAllEnabled(true)
+	if err != nil || updated != 2 {
+		t.Fatalf("SetAllEnabled(true) got updated=%d err=%v", updated, err)
+	}
+	if m2.IsAllPaused() {
+		t.Fatal("expected IsAllPaused() == false after resume")
+	}
+	v1After, err := m2.GetAccount(a1.UUID)
+	if err != nil || !v1After.Enabled || v1After.Paused || v1After.Status != "active" {
+		t.Fatalf("unexpected resumed view: %+v err=%v", v1After, err)
+	}
+	// Remaining time after resume should still be ~10 days from beforeResume
+	if v1After.ExpiresAt.Sub(beforeResume) < 9*24*time.Hour+23*time.Hour+59*time.Minute {
+		t.Fatalf("expiry lost time during pause: expiresAt=%v beforeResume=%v", v1After.ExpiresAt, beforeResume)
+	}
+	v2After, err := m2.GetAccount(a2.UUID)
+	if err != nil || !v2After.Enabled || !v2After.ExpiresAt.IsZero() {
+		t.Fatalf("unlimited account corrupted after resume: %+v err=%v", v2After, err)
+	}
+}
+
+func TestAllPausedEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts.json")
+	m, err := NewAccountManager(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pausing with 0 accounts must NOT set allPaused=true
+	if _, _, err := m.SetAllEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused()==false when 0 accounts exist")
+	}
+
+	// Create 2 accounts, pause all, re-enable one by one -> allPaused must clear
+	a1, err := m.CreateAccount("u1", "", 10, 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := m.CreateAccount("u2", "", 10, 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.SetAllEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if !m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused()==true")
+	}
+	if _, err := m.SetEnabled(a1.UUID, true); err != nil {
+		t.Fatal(err)
+	}
+	if !m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused() still true while u2 remains disabled")
+	}
+	if _, err := m.SetEnabled(a2.UUID, true); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused()==false once all accounts re-enabled")
+	}
+
+	// Pause all, then delete both accounts -> allPaused must clear
+	if _, _, err := m.SetAllEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteAccount(a1.UUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteAccount(a2.UUID); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsAllPaused() {
+		t.Fatal("expected IsAllPaused()==false after deleting last account")
+	}
+}

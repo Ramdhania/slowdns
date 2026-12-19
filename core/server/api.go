@@ -13,9 +13,14 @@ import (
 func (s *Server) newAPIServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", s.withAPIAuth(s.handleAPIStatus))
+	mux.HandleFunc("/api/status/reset", s.withAPIAuth(s.handleAPIStatusReset))
+	mux.HandleFunc("/api/tuning", s.withAPIAuth(s.handleAPITuning))
+	mux.HandleFunc("/api/system/vps", s.withAPIAuth(s.handleAPISystemVPS))
+	mux.HandleFunc("/api/system/reboot", s.withAPIAuth(s.handleAPISystemReboot))
 	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
 	mux.HandleFunc("/api/restore", s.withAPIAuth(s.handleAPIRestore))
 	mux.HandleFunc("/api/bulk/limit", s.withAPIAuth(s.handleAPIBulkLimit))
+	mux.HandleFunc("/api/bulk/toggle", s.withAPIAuth(s.handleAPIBulkToggle))
 	mux.HandleFunc("/api/accounts", s.withAPIAuth(s.handleAPIAccounts))
 	mux.HandleFunc("/api/accounts/", s.withAPIAuth(s.handleAPIAccountItem))
 
@@ -76,8 +81,88 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"totalAccounts":  totalAcc,
 		"activeAccounts": activeAcc,
 		"onlineSessions": onlineSess,
+		"allPaused":      s.accounts.IsAllPaused(),
+		"tuning":         s.CurrentTuning(),
 		"diagnostics":    s.Diagnostics(),
+		"statsPersisted": s.StatsPersisted(),
+		"statsResetAt":   s.StatsResetAt(),
 		"stats":          s.Snapshot(),
+	})
+}
+
+
+func (s *Server) handleAPIStatusReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if err := s.ResetStats(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       "reset",
+		"statsResetAt": s.StatsResetAt(),
+		"stats":        s.Snapshot(),
+	})
+}
+
+func (s *Server) handleAPITuning(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tuning":          s.CurrentTuning(),
+			"hcEnabled":       s.hcRelay != nil,
+			"liveKCPSessions": s.LiveKCPSessionCount(),
+		})
+	case http.MethodPost:
+		if s.tuning == nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "tuning manager unavailable"})
+			return
+		}
+		var patch TuningPatch
+		if err := decodeJSONBody(w, r, &patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		updated, hcReloadTriggered, err := s.tuning.Update(patch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		liveApplied := s.ApplyLiveTuning(updated)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":            "updated",
+			"tuning":            updated,
+			"liveKCPSessions":   liveApplied,
+			"hcReloadTriggered": hcReloadTriggered,
+			"hcEnabled":         s.hcRelay != nil,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleAPISystemVPS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	stats := CollectVPSStats(r.Context())
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleAPISystemReboot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if _, err := s.tuning.RequestVPSReboot(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "reboot_scheduled",
 	})
 }
 
@@ -102,6 +187,37 @@ func (s *Server) handleAPIBulkLimit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "updated": updated})
 }
 
+
+func (s *Server) handleAPIBulkToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	updated, kicked, err := s.accounts.SetAllEnabled(req.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	status := "paused"
+	if req.Enabled {
+		status = "resumed"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    status,
+		"enabled":   req.Enabled,
+		"updated":   updated,
+		"kicked":    kicked,
+		"allPaused": s.accounts.IsAllPaused(),
+	})
+}
+
 func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -111,6 +227,7 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 			"publicKey":   s.PublicKeyHex(),
 			"hcDomain":    s.HCDomain(),
 			"hcPublicKey": s.HCPublicKeyHex(),
+			"allPaused":   s.accounts.IsAllPaused(),
 			"accounts":    s.accounts.ListAccounts(),
 		})
 	case http.MethodPost:

@@ -526,16 +526,17 @@ func (b *Bot) buildMaxDNSURIWithOptions(a AccountView, domain, ns, pubKey, overr
 }
 
 // build1FTunnelURI builds the 1FTunnel-compatible VLESS SlowDNS WS import URI.
-// Port 80 and Port 443 share the exact same query format (only the port changes):
-// vless://UUID@ns:80?type=ws&path=%2Fvless&security=none&host=ns&encryption=none&slowdns=domain&slowdnskey=pubKey#name-slowdns
+// Port 80 and Port 443 share the exact same query format (only the port changes),
+// with default WebSocket Early Data path /vless?ed=2048:
+// vless://UUID@ns:80?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=ns&encryption=none&slowdns=domain&slowdnskey=pubKey#name-slowdns
 func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey string, port int) string {
 	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
 	if addr == "" {
 		addr = ns
 	}
 	path := strings.TrimSpace(b.cfg.MaxDNSPath)
-	if path == "" {
-		path = "/vless"
+	if path == "" || path == "/vless" {
+		path = "/vless?ed=2048"
 	}
 	if port <= 0 {
 		port = 80
@@ -562,16 +563,17 @@ func (b *Bot) build1FTunnelURI(a AccountView, domain, ns, pubKey string, port in
 }
 
 // buildHCVlessURI builds the HTTP Custom VLESS WS import URI.
-// Port 80 and Port 443 share the exact same query format (only the port changes):
-// vless://UUID@ns:80?type=ws&path=%2Fvless&security=none&host=ns&encryption=none#name-hc
+// Port 80 and Port 443 share the exact same query format (only the port changes),
+// with default WebSocket Early Data path /vless?ed=2048:
+// vless://UUID@ns:80?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=ns&encryption=none#name-hc
 func (b *Bot) buildHCVlessURI(a AccountView, ns string, port int) string {
 	addr := strings.TrimSpace(b.cfg.MaxDNSAddr)
 	if addr == "" {
 		addr = ns
 	}
 	path := strings.TrimSpace(b.cfg.MaxDNSPath)
-	if path == "" {
-		path = "/vless"
+	if path == "" || path == "/vless" {
+		path = "/vless?ed=2048"
 	}
 	if port <= 0 {
 		port = 80
@@ -603,6 +605,8 @@ func formatStatusBadge(status string) string {
 		return "🔴 EXPIRED"
 	case "quota_exceeded":
 		return "🟠 KUOTA HABIS"
+	case "paused":
+		return "⏸ DI-PAUSE"
 	case "disabled":
 		return "⚪ NONAKTIF"
 	default:
@@ -618,6 +622,8 @@ func formatShortStatusIcon(status string) string {
 		return "🔴"
 	case "quota_exceeded":
 		return "🟠"
+	case "paused":
+		return "⏸"
 	default:
 		return "⚪"
 	}
@@ -649,6 +655,16 @@ func formatExpiryWIB(t time.Time, daysLeft float64) string {
 		return "Unlimited"
 	}
 	return fmt.Sprintf("%s WIB (sisa %.1f hari)", t.In(wibZone).Format("02 Jan 2006 15:04"), daysLeft)
+}
+
+func formatAccountExpiryWIB(a AccountView) string {
+	if a.Paused {
+		if a.ExpiresAt.IsZero() && a.PausedRemainingSec <= 0 {
+			return "⏸ Di-pause (Unlimited)"
+		}
+		return fmt.Sprintf("⏸ Di-pause (sisa %.1f hari dibekukan)", a.DaysLeft)
+	}
+	return formatExpiryWIB(a.ExpiresAt, a.DaysLeft)
 }
 
 func quotaProgressBar(usedGB, quotaGB float64) string {

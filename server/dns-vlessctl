@@ -50,6 +50,27 @@ def req(method, path, payload=None):
 try:
     if action == "stats":
         print(json.dumps(req("GET", "/api/status"), indent=2))
+    elif action == "stats-reset":
+        print(json.dumps(req("POST", "/api/status/reset"), indent=2))
+    elif action == "tuning":
+        print(json.dumps(req("GET", "/api/tuning"), indent=2))
+    elif action == "vps":
+        print(json.dumps(req("GET", "/api/system/vps"), indent=2))
+    elif action == "tune":
+        if len(args) < 1:
+            print("Pakai: dns-vlessctl tune lowping|balanced|maxspeed|reset", file=sys.stderr)
+            sys.exit(2)
+        mode = args[0].strip().lower()
+        if mode == "reset":
+            payload = {"reset": True}
+        elif mode == "fast":
+            payload = {"preset": "maxspeed"}
+        elif mode in ("lowping", "balanced", "maxspeed"):
+            payload = {"preset": mode}
+        else:
+            print("Preset tidak dikenal. Pakai: lowping | balanced | maxspeed | reset", file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(req("POST", "/api/tuning", payload), indent=2))
     elif action == "user-list":
         data = req("GET", "/api/accounts")
         accs = data.get("accounts", [])
@@ -164,28 +185,7 @@ case "${1:-status}" in
     ;;
   esac
   ;;
- tune)
-  MODE=${2:-};case "$MODE" in balanced|fast) ;; *) echo 'Pakai: dns-vlessctl tune balanced|fast';exit 2;;esac
-  umask 077
-  TMP=$(mktemp /etc/dns-vless-server/config.XXXXXX)
-  trap 'rm -f "${TMP:-}"' EXIT
-  python3 - "$CONFIG" "$TMP" "$MODE" <<'PY'
-import json,sys
-src,dst,mode=sys.argv[1:]
-with open(src) as f:c=json.load(f)
-c['window']=2048 if mode=='fast' else 1024
-with open(dst,'w') as f:json.dump(c,f,indent=2);f.write('\n')
-PY
-  "$BIN" -config "$TMP" -check
-  BACKUP="${CONFIG}.backup.$(date +%Y%m%d%H%M%S)"
-  install -o root -g root -m 600 "$CONFIG" "$BACKUP"
-  chown root:dns-vless "$TMP";chmod 640 "$TMP";mv -f "$TMP" "$CONFIG"
-  if ! systemctl restart "$SERVICE"; then cp "$BACKUP" "$CONFIG";chown root:dns-vless "$CONFIG";chmod 640 "$CONFIG";systemctl restart "$SERVICE" || true;echo 'Restart gagal; konfigurasi lama dipulihkan.' >&2;exit 1;fi
-  sleep 1
-  if ! systemctl is-active --quiet "$SERVICE";then cp "$BACKUP" "$CONFIG";chown root:dns-vless "$CONFIG";chmod 640 "$CONFIG";systemctl restart "$SERVICE" || true;echo 'Service gagal; konfigurasi lama dipulihkan.' >&2;exit 1;fi
-  echo "Tuning $MODE aktif."
-  ;;
- stats|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+ stats|stats-reset|vps|tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
  bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
@@ -194,7 +194,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | update | ssl [--force] | stats | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
+  Server : status | log | restart | update | ssl [--force] | stats | stats-reset | vps | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

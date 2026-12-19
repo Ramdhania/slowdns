@@ -26,6 +26,7 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
 		OnlineSessions int64            `json:"onlineSessions"`
+		AllPaused      bool             `json:"allPaused"`
 		Stats          map[string]int64 `json:"stats"`
 	}
 	serverLine := "🔴 Server API Offline"
@@ -34,6 +35,9 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 	if err := b.callAPI(http.MethodGet, "/api/status", nil, &st); err == nil {
 		serverLine = fmt.Sprintf("🟢 Online (<code>%s</code>)", html.EscapeString(st.Domain))
 		accLine = fmt.Sprintf("<b>%d aktif</b> / %d total", st.ActiveAccounts, st.TotalAccounts)
+		if st.AllPaused {
+			accLine += " <i>(⏸ DI-PAUSE)</i>"
+		}
 		sessLine = fmt.Sprintf("<b>%d</b> / %d", st.OnlineSessions, st.MaxSessions)
 	}
 
@@ -91,19 +95,23 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 			},
 			{
 				{Text: "⚙️ Setting Global", CallbackData: "a:global"},
+				{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
+			},
+			{
 				{Text: "📢 Broadcast", CallbackData: "a:bc"},
-			},
-			{
 				{Text: "🎁 +Kuota Semua User", CallbackData: "a:uaddall"},
+			},
+			{
 				{Text: "📊 Status Server", CallbackData: "a:status"},
-			},
-			{
 				{Text: "💾 Backup & Restore", CallbackData: "a:backup"},
-				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
 			},
 			{
-				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
+				{Text: "➕ Buat Akun (Admin)", CallbackData: "a:create"},
 				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+				{Text: "🖥 My VPS", CallbackData: "a:vps"},
 			},
 			{
 				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
@@ -331,7 +339,492 @@ func parseForceJoinInput(raw string) (chatID string, explicitURL string, err err
 	return "", "", fmt.Errorf("format tidak valid. Gunakan <code>@username</code>, <code>https://t.me/username</code>, atau <code>-100ID https://t.me/+invite</code>")
 }
 
-func (b *Bot) showAdminStatus(chatID, msgID int64) {
+
+// ==============================================================================
+// My VPS — Real-Time htop Monitor + vnStat Traffic (Harian/Mingguan/Bulanan/All)
+// ==============================================================================
+
+func formatBytesHuman(b uint64) string {
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+		gib = 1024.0 * 1024.0 * 1024.0
+		tib = 1024.0 * 1024.0 * 1024.0 * 1024.0
+	)
+	v := float64(b)
+	switch {
+	case v >= tib:
+		return fmt.Sprintf("%.2f TB", v/tib)
+	case v >= gib:
+		return fmt.Sprintf("%.2f GB", v/gib)
+	case v >= mib:
+		return fmt.Sprintf("%.1f MB", v/mib)
+	case v >= kib:
+		return fmt.Sprintf("%.1f KB", v/kib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatBytesShort(b uint64) string {
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+		gib = 1024.0 * 1024.0 * 1024.0
+		tib = 1024.0 * 1024.0 * 1024.0 * 1024.0
+	)
+	v := float64(b)
+	switch {
+	case v >= tib:
+		return fmt.Sprintf("%.2fT", v/tib)
+	case v >= gib:
+		return fmt.Sprintf("%.2fG", v/gib)
+	case v >= mib:
+		return fmt.Sprintf("%.0fM", v/mib)
+	case v >= kib:
+		return fmt.Sprintf("%.0fK", v/kib)
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
+}
+
+func formatRateHuman(bps float64) string {
+	if bps < 0 {
+		bps = 0
+	}
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+	)
+	switch {
+	case bps >= mib:
+		return fmt.Sprintf("%.2f MB/s", bps/mib)
+	case bps >= kib:
+		return fmt.Sprintf("%.1f KB/s", bps/kib)
+	default:
+		return fmt.Sprintf("%.0f B/s", bps)
+	}
+}
+
+func formatUptimeID(sec uint64) string {
+	days := sec / 86400
+	hours := (sec % 86400) / 3600
+	mins := (sec % 3600) / 60
+	if days > 0 {
+		return fmt.Sprintf("%dh %02dj %02dm", days, hours, mins)
+	}
+	return fmt.Sprintf("%02dj %02dm", hours, mins)
+}
+
+func renderMeterBar(pct float64, width int) string {
+	if width <= 0 {
+		width = 12
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	filled := int(math.Round(pct * float64(width) / 100.0))
+	if filled > width {
+		filled = width
+	}
+	return strings.Repeat("|", filled) + strings.Repeat(".", width-filled)
+}
+
+func trimRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	if maxLen <= 1 {
+		return string(r[:maxLen])
+	}
+	return string(r[:maxLen-1]) + "…"
+}
+
+func buildHtopMeterLines(st VPSStatsView, maxCores int) string {
+	var sb strings.Builder
+	cores := st.CoreCPUPercents
+	if len(cores) > maxCores {
+		cores = cores[:maxCores]
+	}
+	for i, c := range cores {
+		sb.WriteString(fmt.Sprintf("CPU%-2d [%s] %5.1f%%\n", i, renderMeterBar(c, 12), c))
+	}
+	if len(st.CoreCPUPercents) > maxCores {
+		sb.WriteString(fmt.Sprintf("TOTAL [%s] %5.1f%% (%d cores)\n", renderMeterBar(st.CPUTotalPercent, 12), st.CPUTotalPercent, st.CPUCores))
+	}
+	sb.WriteString(fmt.Sprintf("RAM   [%s] %s/%s (%.0f%%)\n",
+		renderMeterBar(st.MemPercent, 12),
+		formatBytesShort(st.MemUsedBytes),
+		formatBytesShort(st.MemTotalBytes),
+		st.MemPercent))
+	if st.SwapTotalBytes > 0 {
+		sb.WriteString(fmt.Sprintf("SWAP  [%s] %s/%s (%.0f%%)\n",
+			renderMeterBar(st.SwapPercent, 12),
+			formatBytesShort(st.SwapUsedBytes),
+			formatBytesShort(st.SwapTotalBytes),
+			st.SwapPercent))
+	}
+	sb.WriteString(fmt.Sprintf("DISK  [%s] %s/%s (%.0f%%)",
+		renderMeterBar(st.DiskPercent, 12),
+		formatBytesShort(st.DiskUsedBytes),
+		formatBytesShort(st.DiskTotalBytes),
+		st.DiskPercent))
+	return sb.String()
+}
+
+func buildHtopProcTable(procs []VPSProcessView, limit int, cmdWidth int) string {
+	if len(procs) == 0 {
+		return "(tidak ada proses)"
+	}
+	if limit > 0 && len(procs) > limit {
+		procs = procs[:limit]
+	}
+	var sb strings.Builder
+	sb.WriteString("  PID USER       CPU%  MEM% CMD")
+	for _, p := range procs {
+		userStr := trimRunes(p.User, 8)
+		cmdStr := trimRunes(p.Command, cmdWidth)
+		sb.WriteString(fmt.Sprintf("\n%5d %-8s %5.1f %5.1f %s",
+			p.PID, userStr, p.CPUPercent, p.MemPercent, cmdStr))
+	}
+	return sb.String()
+}
+
+func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	var st VPSStatsView
+	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat monitor My VPS:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+				{
+					{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
+					{Text: "🔄 Coba Lagi", CallbackData: "a:vps"},
+				},
+				{
+					{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+				},
+			}},
+		)
+		return
+	}
+
+	cpuStatus := "🟢"
+	if st.CPUTotalPercent >= 85 {
+		cpuStatus = "🔴"
+	} else if st.CPUTotalPercent >= 60 {
+		cpuStatus = "🟡"
+	}
+
+	meterBlock := buildHtopMeterLines(st, 4)
+	procBlock := buildHtopProcTable(st.TopProcesses, 5, 18)
+
+	iface := st.Traffic.Interface
+	if iface == "" {
+		iface = "-"
+	}
+	var trafficBlock string
+	if st.Traffic.VnstatAvailable {
+		sinceNote := ""
+		if st.Traffic.CreatedDate != "" {
+			sinceNote = fmt.Sprintf(" <i>(sejak %s)</i>", html.EscapeString(st.Traffic.CreatedDate))
+		}
+		trafficBlock = fmt.Sprintf(
+			"• 📅 Hari Ini : <b>%s</b> <i>(⬇️%s | ⬆️%s)</i>\n"+
+				"• 📆 Mingguan (7h) : <b>%s</b> <i>(⬇️%s | ⬆️%s)</i>\n"+
+				"• 🗓 Bulan Ini : <b>%s</b> <i>(⬇️%s | ⬆️%s)</i>\n"+
+				"• 🌐 All Trafik : <b>%s</b>%s",
+			formatBytesHuman(st.Traffic.Today.TotalBytes), formatBytesShort(st.Traffic.Today.RXBytes), formatBytesShort(st.Traffic.Today.TXBytes),
+			formatBytesHuman(st.Traffic.Week7Days.TotalBytes), formatBytesShort(st.Traffic.Week7Days.RXBytes), formatBytesShort(st.Traffic.Week7Days.TXBytes),
+			formatBytesHuman(st.Traffic.ThisMonth.TotalBytes), formatBytesShort(st.Traffic.ThisMonth.RXBytes), formatBytesShort(st.Traffic.ThisMonth.TXBytes),
+			formatBytesHuman(st.Traffic.AllTime.TotalBytes), sinceNote,
+		)
+	} else {
+		bootTot := st.Traffic.BootRXBytes + st.Traffic.BootTXBytes
+		note := st.Traffic.VnstatNote
+		if note == "" {
+			note = "vnStat belum aktif"
+		}
+		trafficBlock = fmt.Sprintf(
+			"• ⚠️ vnStat : <i>%s</i>\n"+
+				"• 🔄 Sejak Reboot : <b>%s</b> <i>(⬇️%s | ⬆️%s)</i>",
+			html.EscapeString(note),
+			formatBytesHuman(bootTot), formatBytesShort(st.Traffic.BootRXBytes), formatBytesShort(st.Traffic.BootTXBytes),
+		)
+	}
+
+	text := fmt.Sprintf(
+		"🖥 <b>MY VPS — REAL-TIME HTOP &amp; TRAFIK</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Host : <code>%s</code> (%s)\n"+
+			"• ⏱ Uptime : <b>%s</b> | %s CPU <b>%.1f%%</b>\n"+
+			"• 📈 Load : <code>%.2f  %.2f  %.2f</code> | Tasks <b>%d</b> (%d thr, %d run)\n"+
+			"• ⚡ Live Net (<code>%s</code>) : ⬇️ <b>%s</b> | ⬆️ <b>%s</b>\n"+
+			"<pre>%s</pre>\n"+
+			"📊 <b>TRAFIK BANDWIDTH VPS (vnStat)</b>\n"+
+			"%s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📟 <b>TOP 5 PROSES REAL-TIME (htop)</b>\n"+
+			"<pre>%s</pre>",
+		html.EscapeString(st.Hostname),
+		html.EscapeString(trimRunes(st.OS, 24)),
+		formatUptimeID(st.UptimeSec),
+		cpuStatus, st.CPUTotalPercent,
+		st.Load1, st.Load5, st.Load15, st.TasksTotal, st.ThreadsTotal, st.TasksRunning,
+		html.EscapeString(iface),
+		formatRateHuman(st.Traffic.LiveRXBps), formatRateHuman(st.Traffic.LiveTXBps),
+		html.EscapeString(meterBlock),
+		trafficBlock,
+		html.EscapeString(procBlock),
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "📅 Harian", CallbackData: "a:vps:tr:day"},
+				{Text: "📆 Mingguan", CallbackData: "a:vps:tr:week"},
+			},
+			{
+				{Text: "🗓 Bulanan", CallbackData: "a:vps:tr:month"},
+				{Text: "🌐 All Trafik", CallbackData: "a:vps:tr:all"},
+			},
+			{
+				{Text: "📟 Live htop (Top 12)", CallbackData: "a:vps:htop"},
+				{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
+			},
+			{
+				{Text: "🔄 Refresh Live", CallbackData: "a:vps"},
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminVPSHtop(chatID, msgID int64, adminID int64, sortBy string) {
+	b.clearPending(adminID)
+	var st VPSStatsView
+	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat Live htop:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 My VPS", CallbackData: "a:vps"}}}},
+		)
+		return
+	}
+
+	procs := st.TopProcesses
+	sortLabel := "CPU%"
+	refreshCB := "a:vps:htop"
+	cpuBtn := "✅ Sort CPU%"
+	memBtn := "🧠 Sort RAM%"
+	if sortBy == "mem" {
+		procs = st.TopMemProcesses
+		sortLabel = "RAM%"
+		refreshCB = "a:vps:htop:mem"
+		cpuBtn = "⚡ Sort CPU%"
+		memBtn = "✅ Sort RAM%"
+	}
+
+	meterBlock := buildHtopMeterLines(st, 16)
+	procBlock := buildHtopProcTable(procs, 12, 20)
+	iface := st.Traffic.Interface
+	if iface == "" {
+		iface = "-"
+	}
+
+	text := fmt.Sprintf(
+		"📟 <b>LIVE HTOP — %s</b> (Sort: <b>%s</b>)\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• ⏱ Uptime : <b>%s</b> | Load : <code>%.2f  %.2f  %.2f</code>\n"+
+			"• 🧩 Tasks : <b>%d</b> total, <b>%d</b> thr, <b>%d</b> running\n"+
+			"• ⚡ Net (<code>%s</code>) : ⬇️ <b>%s</b> | ⬆️ <b>%s</b>\n"+
+			"<pre>%s</pre>\n"+
+			"<pre>%s</pre>\n"+
+			"<i>Ketuk 🔄 Refresh Live untuk membaca ulang CPU &amp; proses secara real-time.</i>",
+		html.EscapeString(st.Hostname),
+		sortLabel,
+		formatUptimeID(st.UptimeSec), st.Load1, st.Load5, st.Load15,
+		st.TasksTotal, st.ThreadsTotal, st.TasksRunning,
+		html.EscapeString(iface),
+		formatRateHuman(st.Traffic.LiveRXBps), formatRateHuman(st.Traffic.LiveTXBps),
+		html.EscapeString(meterBlock),
+		html.EscapeString(procBlock),
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: cpuBtn, CallbackData: "a:vps:htop"},
+				{Text: memBtn, CallbackData: "a:vps:htop:mem"},
+			},
+			{
+				{Text: "🔄 Refresh Live", CallbackData: refreshCB},
+				{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
+			},
+			{
+				{Text: "🔙 My VPS", CallbackData: "a:vps"},
+				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func formatTrafficTableRows(rows []TrafficBucketView, withSub bool) string {
+	if len(rows) == 0 {
+		return "(belum ada data — tunggu ±5 menit setelah vnStat aktif)"
+	}
+	var sb strings.Builder
+	if withSub {
+		sb.WriteString("PERIODE               RX      TX   TOTAL")
+		for _, r := range rows {
+			lbl := r.Label
+			if r.SubLabel != "" {
+				lbl = r.Label + " " + r.SubLabel
+			}
+			sb.WriteString(fmt.Sprintf("\n%-18s %6s %6s %7s",
+				trimRunes(lbl, 18),
+				formatBytesShort(r.RXBytes),
+				formatBytesShort(r.TXBytes),
+				formatBytesShort(r.TotalBytes)))
+		}
+	} else {
+		sb.WriteString("TANGGAL            RX      TX    TOTAL")
+		for _, r := range rows {
+			sb.WriteString(fmt.Sprintf("\n%-14s %6s %6s %8s",
+				trimRunes(r.Label, 14),
+				formatBytesShort(r.RXBytes),
+				formatBytesShort(r.TXBytes),
+				formatBytesShort(r.TotalBytes)))
+		}
+	}
+	return sb.String()
+}
+
+func (b *Bot) showAdminVPSTraffic(chatID, msgID int64, adminID int64, tab string) {
+	b.clearPending(adminID)
+	var st VPSStatsView
+	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat data trafik VPS:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 My VPS", CallbackData: "a:vps"}}}},
+		)
+		return
+	}
+
+	tr := st.Traffic
+	iface := tr.Interface
+	if iface == "" {
+		iface = "-"
+	}
+	vnInfo := "vnStat " + tr.VnstatVersion
+	if !tr.VnstatAvailable {
+		vnInfo = "vnStat belum siap"
+	}
+
+	var title, summary, tableBody string
+	switch tab {
+	case "day":
+		title = "📅 TRAFIK HARIAN VPS (14 HARI TERAKHIR)"
+		summary = fmt.Sprintf("• Hari Ini : <b>%s</b> (⬇️ %s | ⬆️ %s)",
+			formatBytesHuman(tr.Today.TotalBytes), formatBytesHuman(tr.Today.RXBytes), formatBytesHuman(tr.Today.TXBytes))
+		tableBody = formatTrafficTableRows(tr.Daily, false)
+	case "week":
+		title = "📆 TRAFIK MINGGUAN VPS"
+		summary = fmt.Sprintf("• 7 Hari Terakhir : <b>%s</b> (⬇️ %s | ⬆️ %s)",
+			formatBytesHuman(tr.Week7Days.TotalBytes), formatBytesHuman(tr.Week7Days.RXBytes), formatBytesHuman(tr.Week7Days.TXBytes))
+		tableBody = formatTrafficTableRows(tr.Weekly, true)
+	case "month":
+		title = "🗓 TRAFIK BULANAN VPS (12 BULAN TERAKHIR)"
+		summary = fmt.Sprintf("• Bulan Ini : <b>%s</b> (⬇️ %s | ⬆️ %s)",
+			formatBytesHuman(tr.ThisMonth.TotalBytes), formatBytesHuman(tr.ThisMonth.RXBytes), formatBytesHuman(tr.ThisMonth.TXBytes))
+		tableBody = formatTrafficTableRows(tr.Monthly, false)
+	default:
+		tab = "all"
+		title = "🌐 ALL TRAFIK VPS (TOTAL KESELURUHAN)"
+		since := "-"
+		if tr.CreatedDate != "" {
+			since = tr.CreatedDate
+		}
+		bootTot := tr.BootRXBytes + tr.BootTXBytes
+		summary = fmt.Sprintf(
+			"• 🌐 Total All-Time : <b>%s</b>\n"+
+				"  ⬇️ Masuk (RX) : <b>%s</b>\n"+
+				"  ⬆️ Keluar (TX) : <b>%s</b>\n"+
+				"• 📆 Tercatat Sejak : <b>%s</b>\n"+
+				"• 🔄 Sejak Reboot Terakhir : <b>%s</b> (⬇️ %s | ⬆️ %s)",
+			formatBytesHuman(tr.AllTime.TotalBytes),
+			formatBytesHuman(tr.AllTime.RXBytes),
+			formatBytesHuman(tr.AllTime.TXBytes),
+			html.EscapeString(since),
+			formatBytesHuman(bootTot),
+			formatBytesHuman(tr.BootRXBytes),
+			formatBytesHuman(tr.BootTXBytes),
+		)
+		tableBody = formatTrafficTableRows(tr.Yearly, false)
+	}
+
+	warnLine := ""
+	if !tr.VnstatAvailable && tr.VnstatNote != "" {
+		warnLine = "\n⚠️ <i>" + html.EscapeString(tr.VnstatNote) + "</i>\n"
+	}
+
+	dayBtn := "📅 Harian"
+	weekBtn := "📆 Mingguan"
+	monthBtn := "🗓 Bulanan"
+	allBtn := "🌐 All Trafik"
+	switch tab {
+	case "day":
+		dayBtn = "✅ Harian"
+	case "week":
+		weekBtn = "✅ Mingguan"
+	case "month":
+		monthBtn = "✅ Bulanan"
+	case "all":
+		allBtn = "✅ All Trafik"
+	}
+
+	text := fmt.Sprintf(
+		"<b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Host : <code>%s</code> | Interface : <code>%s</code> (%s)\n"+
+			"• ⚡ Live Speed : ⬇️ <b>%s</b> | ⬆️ <b>%s</b>\n"+
+			"%s%s\n"+
+			"<pre>%s</pre>",
+		title,
+		html.EscapeString(st.Hostname),
+		html.EscapeString(iface),
+		html.EscapeString(vnInfo),
+		formatRateHuman(tr.LiveRXBps), formatRateHuman(tr.LiveTXBps),
+		summary,
+		warnLine,
+		html.EscapeString(tableBody),
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: dayBtn, CallbackData: "a:vps:tr:day"},
+				{Text: weekBtn, CallbackData: "a:vps:tr:week"},
+			},
+			{
+				{Text: monthBtn, CallbackData: "a:vps:tr:month"},
+				{Text: allBtn, CallbackData: "a:vps:tr:all"},
+			},
+			{
+				{Text: "🔄 Refresh", CallbackData: "a:vps:tr:" + tab},
+				{Text: "🔙 My VPS", CallbackData: "a:vps"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminStatus(chatID, msgID int64, notice string) {
 	var resp struct {
 		Domain         string           `json:"domain"`
 		Nameserver     string           `json:"nameserver"`
@@ -342,6 +835,8 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
 		OnlineSessions int64            `json:"onlineSessions"`
+		StatsPersisted bool             `json:"statsPersisted"`
+		StatsResetAt   string           `json:"statsResetAt"`
 		Stats          map[string]int64 `json:"stats"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/status", nil, &resp); err != nil {
@@ -357,8 +852,21 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 	if resp.PublicKey != "" {
 		pubLine = "<code>" + html.EscapeString(resp.PublicKey) + "</code>"
 	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+	persistLine := ""
+	if resp.StatsPersisted {
+		persistLine = "\n• 💾 Statistik : <b>Permanen</b> <i>(tahan update &amp; reboot)</i>"
+		if strings.TrimSpace(resp.StatsResetAt) != "" {
+			if ts, err := time.Parse(time.RFC3339, resp.StatsResetAt); err == nil {
+				persistLine += fmt.Sprintf("\n• 🕒 Reset Terakhir : <code>%s WIB</code>", ts.In(wibZone).Format("02 Jan 2006 15:04"))
+			}
+		}
+	}
 	text := fmt.Sprintf(
-		"📊 <b>STATISTIK SERVER REAL-TIME</b>\n"+
+		"%s📊 <b>STATISTIK SERVER REAL-TIME</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🌍 Domain : <code>%s</code>\n"+
 			"• 🧭 Nameserver : <code>%s</code>\n"+
@@ -373,7 +881,8 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 			"• 🔐 Noise Sesi : OK <b>%d</b> | Fail <b>%d</b>\n"+
 			"• 🌐 TLS / WS : TLS <b>%d</b> (Fail %d) | WS <b>%d</b>\n"+
 			"• ✅ Auth OK : <b>%d</b> | ❌ Fail : <b>%d</b>\n"+
-			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>%s",
+			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>%s%s",
+		noticeBlock,
 		html.EscapeString(resp.Domain),
 		html.EscapeString(resp.Nameserver),
 		pubLine,
@@ -393,16 +902,564 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 			return fmt.Sprintf("\n• 📱 HC Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
 				html.EscapeString(resp.HCDomain), resp.Stats["hcRelayQueries"], resp.Stats["hcRelayAnswers"], resp.Stats["hcRelayDrops"])
 		}(),
+		persistLine,
 	)
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{
+				{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
+				{Text: "🖥 My VPS", CallbackData: "a:vps"},
+			},
+			{
+				{Text: "♻️ Reset Statistik", CallbackData: "a:status:reset"},
 				{Text: "🔄 Refresh", CallbackData: "a:status"},
+			},
+			{
 				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
 			},
 		},
 	}
 	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmAdminResetStats(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "♻️ <b>KONFIRMASI RESET STATISTIK SERVER</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Tindakan ini akan mengosongkan seluruh penghitung pada layar <b>📊 Status Server</b> kembali ke <b>0</b>:\n\n" +
+		"• ⬆️⬇️ Upload (TX) &amp; Download (RX)\n" +
+		"• 📡 DNS Queries/Answers &amp; 📱 HC Relay\n" +
+		"• 🔐 Noise, 🌐 TLS/WS, ✅ Auth, Limit &amp; Kuota Habis\n\n" +
+		"<i>✅ Seluruh akun VPN, pemakaian kuota tiap akun, koneksi yang sedang aktif, user bot, dan riwayat trafik <code>vnStat</code> di My VPS <b>TIDAK terpengaruh</b>.</i>\n\n" +
+		"Lanjutkan reset statistik ke 0?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset ke 0", CallbackData: "a:status:reset:yes"},
+				{Text: "❌ Batal", CallbackData: "a:status"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminResetStats(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	if err := b.callAPI(http.MethodPost, "/api/status/reset", nil, nil); err != nil {
+		b.showAdminStatus(chatID, msgID, "❌ Gagal mereset statistik server: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	b.showAdminStatus(chatID, msgID, "♻️ <b>Statistik server berhasil direset ke 0!</b>")
+}
+
+
+// ==============================================================================
+// Tuning Performa Live Server Utama + Dual-Mode HC (Polos v4.7 / Custom -mtu) & Restart VPS
+// ==============================================================================
+
+func formatTuningPresetLabel(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "lowping":
+		return "⚡ Ultra Low Ping"
+	case "balanced":
+		return "⚖️ Balanced (Default)"
+	case "maxspeed":
+		return "🚀 Max Speed"
+	default:
+		return "🎛 Custom"
+	}
+}
+
+func formatHCModeBadge(mode string, mtu int) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "custom") {
+		return fmt.Sprintf("🔧 Custom (<code>-mtu %d</code>)", mtu)
+	}
+	return "🟢 Polos v4.7 <i>(Tanpa -mtu)</i>"
+}
+
+func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	var resp struct {
+		Tuning          RuntimeTuningView `json:"tuning"`
+		HCEnabled       bool              `json:"hcEnabled"`
+		LiveKCPSessions int               `json:"liveKCPSessions"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan Tuning Performa:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+
+	t := resp.Tuning
+	ncText := "Mati (nc=1 • Max Speed)"
+	ncBtnText := "🚦 Congestion Ctrl: MATI (nc=1)"
+	ncBtnCB := "a:tune:nc:0"
+	if !t.KCPNoCongestion {
+		ncText = "Aktif (nc=0 • Anti-Drop)"
+		ncBtnText = "🚦 Congestion Ctrl: AKTIF (nc=0)"
+		ncBtnCB = "a:tune:nc:1"
+	}
+	hcLine := "⚪ Nonaktif"
+	hcBtnLabel := "📱 Mode & MTU HC (Polos v4.7)"
+	if resp.HCEnabled {
+		hcLine = formatHCModeBadge(t.HCMTUMode, t.HCMTU)
+	}
+	if strings.EqualFold(t.HCMTUMode, "custom") {
+		hcBtnLabel = fmt.Sprintf("📱 Mode & MTU HC (-mtu %d)", t.HCMTU)
+	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	lowBtn := "⚡ Low Ping"
+	balBtn := "⚖️ Balanced"
+	maxBtn := "🚀 Max Speed"
+	switch t.Preset {
+	case "lowping":
+		lowBtn = "✅ Low Ping"
+	case "balanced":
+		balBtn = "✅ Balanced"
+	case "maxspeed":
+		maxBtn = "✅ Max Speed"
+	}
+
+	text := fmt.Sprintf(
+		"%s🛠 <b>TUNING PERFORMA &amp; MTU</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🎯 Preset Utama : <b>%s</b>\n"+
+			"• ⚡ Sesi KCP Live : <b>%d sesi</b>\n"+
+			"• 📱 HTTP Custom : %s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📡 <b>Server Utama (MaxDNS / 1FTunnel / DeemXray)</b>\n"+
+			"• Batas UDP (Cap) : <b>%d B</b>\n"+
+			"• KCP Window : <b>%d</b>\n"+
+			"• Piggyback ACK : <b>%d ms</b>\n"+
+			"• KCP Interval : <b>%d ms</b>\n"+
+			"• Congestion Ctrl : <b>%s</b>\n"+
+			"• smux Frame : <b>%d B</b>\n"+
+			"<i>Perubahan Server Utama berlaku live tanpa restart &amp; tidak menyentuh HTTP Custom.</i>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Pilih preset, ubah parameter Server Utama, atau atur <b>Mode &amp; MTU HC</b>:",
+		noticeBlock,
+		formatTuningPresetLabel(t.Preset),
+		resp.LiveKCPSessions,
+		hcLine,
+		t.UDPCap,
+		t.KCPWindow,
+		t.PiggybackAckMs,
+		t.KCPIntervalMs,
+		ncText,
+		t.SmuxFrameSize,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: lowBtn, CallbackData: "a:tune:p:lowping"},
+				{Text: balBtn, CallbackData: "a:tune:p:balanced"},
+				{Text: maxBtn, CallbackData: "a:tune:p:maxspeed"},
+			},
+			{
+				{Text: hcBtnLabel, CallbackData: "a:tune:hc"},
+			},
+			{
+				{Text: fmt.Sprintf("📡 UDP Cap (%d)", t.UDPCap), CallbackData: "a:tune:e:udpCap"},
+				{Text: fmt.Sprintf("🪟 Window (%d)", t.KCPWindow), CallbackData: "a:tune:e:kcpWindow"},
+			},
+			{
+				{Text: fmt.Sprintf("⏱ ACK (%dms)", t.PiggybackAckMs), CallbackData: "a:tune:e:piggybackAckMs"},
+				{Text: fmt.Sprintf("🔁 Interval (%dms)", t.KCPIntervalMs), CallbackData: "a:tune:e:kcpIntervalMs"},
+			},
+			{
+				{Text: fmt.Sprintf("📦 smux (%dB)", t.SmuxFrameSize), CallbackData: "a:tune:e:smuxFrameSize"},
+			},
+			{
+				{Text: ncBtnText, CallbackData: ncBtnCB},
+			},
+			{
+				{Text: "📖 Panduan Parameter", CallbackData: "a:tune:guide"},
+				{Text: "♻️ Reset Server Utama", CallbackData: "a:tune:reset"},
+			},
+			{
+				{Text: "🔄 Refresh", CallbackData: "a:tune"},
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminHCTuning(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	var resp struct {
+		Tuning    RuntimeTuningView `json:"tuning"`
+		HCEnabled bool              `json:"hcEnabled"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan HTTP Custom:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Tuning", CallbackData: "a:tune"}}}},
+		)
+		return
+	}
+
+	t := resp.Tuning
+	isCustom := strings.EqualFold(strings.TrimSpace(t.HCMTUMode), "custom")
+	modeDetail := "🟢 <b>Mode Polos v4.7</b> <i>(berjalan tanpa flag -mtu, 100% identik v4.7)</i>"
+	plainBtn := "✅ Mode Polos v4.7 (Aktif)"
+	if isCustom {
+		modeDetail = fmt.Sprintf("🔧 <b>Mode Custom</b> (<code>-mtu %d</code>)", t.HCMTU)
+		plainBtn = "🟢 Kembali ke Mode Polos v4.7 (Tanpa -mtu)"
+	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	text := fmt.Sprintf(
+		"%s📱 <b>MODE &amp; MTU HTTP CUSTOM (hc-slowdns)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📌 Mode Aktif : %s\n"+
+			"• 📏 Rentang MTU : <code>512 – 1400</code> B\n"+
+			"• 🔒 Isolasi : <i>Terpisah penuh dari Server Utama &amp; kernel tetap standar Ubuntu.</i>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"💡 <b>Saran Pemilihan MTU HC:</b>\n"+
+			"• 🟢 <b>Mode Polos (v4.7)</b> ⭐ — Paling direkomendasikan bila HC sudah stabil (tanpa <code>-mtu</code>).\n"+
+			"• 🔧 <b><code>950 – 1000</code></b> ⭐ — Saran terbaik untuk Custom di kartu seluler bila ping loncat / paket &gt;1050 B sering drop.\n"+
+			"• 🛡️ <b><code>850 – 900</code></b> — Untuk resolver ketat / sinyal lemah (prioritas anti-putus).\n"+
+			"• 🚀 <b><code>1100 – 1232</code></b> — Speed maksimal bila resolver mendukung penuh / Wi-Fi.\n"+
+			"• ⚠️ <b><code>&lt;800</code> atau <code>&gt;1232</code></b> — Jarang disarankan (terlalu pelan / rawan drop).\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<i>Catatan: Mengubah Mode/MTU HC me-restart <code>dns-vless-hc</code> ±1 detik saja (MaxDNS/1FTunnel/DeemXray tidak putus).</i>",
+		noticeBlock,
+		modeDetail,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: plainBtn, CallbackData: "a:tune:hc:plain"},
+			},
+			{
+				{Text: "850", CallbackData: "a:tune:hc:set:850"},
+				{Text: "900", CallbackData: "a:tune:hc:set:900"},
+				{Text: "950", CallbackData: "a:tune:hc:set:950"},
+			},
+			{
+				{Text: "1000 ⭐", CallbackData: "a:tune:hc:set:1000"},
+				{Text: "1100", CallbackData: "a:tune:hc:set:1100"},
+				{Text: "1232", CallbackData: "a:tune:hc:set:1232"},
+			},
+			{
+				{Text: "✏️ Ketik MTU Bebas (512–1400)", CallbackData: "a:tune:e:hcMTU"},
+			},
+			{
+				{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"},
+				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdminHCTuning(chatID, msgID int64, adminID int64, payload map[string]any) {
+	var res struct {
+		Tuning            RuntimeTuningView `json:"tuning"`
+		HCReloadTriggered bool              `json:"hcReloadTriggered"`
+		HCEnabled         bool              `json:"hcEnabled"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/tuning", payload, &res); err != nil {
+		b.showAdminHCTuning(chatID, msgID, adminID, "❌ Gagal mengubah setelan HC: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	var notice string
+	if !res.HCReloadTriggered {
+		notice = "ℹ️ <b>Setelan HC sudah pada nilai yang sama</b> (service tidak di-restart)."
+	} else if strings.EqualFold(res.Tuning.HCMTUMode, "plain") {
+		if res.HCEnabled {
+			notice = "🟢 <b>HC kembali ke Mode Polos v4.7 (tanpa -mtu)!</b> Auto-reload ±1 detik."
+		} else {
+			notice = "🟢 <b>Mode Polos v4.7 disimpan</b> ke <code>hc.env</code>."
+		}
+	} else {
+		if res.HCEnabled {
+			notice = fmt.Sprintf("🔧 <b>HC Custom -mtu %d aktif!</b> Auto-reload <code>dns-vless-hc</code> ±1 detik.", res.Tuning.HCMTU)
+		} else {
+			notice = fmt.Sprintf("🔧 <b>HC Custom -mtu %d disimpan</b> ke <code>hc.env</code>.", res.Tuning.HCMTU)
+		}
+	}
+	b.showAdminHCTuning(chatID, msgID, adminID, notice)
+}
+
+func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "📖 <b>PANDUAN PARAMETER TUNING &amp; MTU</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"<i>Panduan mengatur <b>Ping Kecil (Browsing/Game)</b> vs <b>Speed Kencang (Download/Streaming)</b>.</i>\n\n" +
+		"📡 <b>1. SERVER UTAMA (MaxDNS / 1FTunnel / DeemXray)</b>\n\n" +
+		"📡 <b>Batas UDP (<code>UDP Cap</code>)</b> — Default <code>1024 B</code> | Rentang <code>512–1232</code>\n" +
+		"• ⬇️ <b>850–950:</b> Lebih aman dari drop resolver ketat.\n" +
+		"• ⭐ <b>1024 (Saran Utama):</b> 2×450B = 900B aman &lt;1050B.\n" +
+		"• ⬆️ <b>1232:</b> Speed maksimal (2×540B = 1080B/poll).\n\n" +
+		"🪟 <b>KCP Window (<code>window</code>)</b> — Default <code>128</code> | Rentang <code>32–256</code>\n" +
+		"• ⬇️ <b>32–64:</b> Ping datar ala ZiVPN, bebas <i>bufferbloat</i>.\n" +
+		"• ⬆️ <b>128–256:</b> Puncak speed lebih tinggi, ping lebih mudah naik saat padat.\n\n" +
+		"⏱ <b>Piggyback ACK Wait</b> — Default <code>10 ms</code> | Rentang <code>0–20 ms</code>\n" +
+		"• ⬇️ <b>0–5 ms:</b> Worker paling ringan, ping handshake lebih besar.\n" +
+		"• ⬆️ <b>10–15 ms:</b> ACK ikut di putaran DNS pertama → <b>ping turun</b>.\n\n" +
+		"🔁 <b>KCP Interval</b> — Default <code>20 ms</code> | Rentang <code>10–40 ms</code>\n" +
+		"• ⬇️ <b>10–15 ms:</b> Kirim ulang cepat, rawan dobel jika RTT &gt;150 ms.\n" +
+		"• ⬆️ <b>25–40 ms:</b> Hemat trafik di sinyal lemah.\n\n" +
+		"🚦 <b>Congestion Ctrl (<code>nc</code>)</b> — Default <code>1 (Mati)</code>\n" +
+		"• 🛡️ <b><code>nc=0</code> (Aktif):</b> Mengerem otomatis saat macet → ping terjaga.\n" +
+		"• 🚀 <b><code>nc=1</code> (Mati):</b> Memompa penuh → speed lebih ngebut.\n\n" +
+		"📦 <b>smux Frame</b> — Default <code>2048 B</code> | Rentang <code>1024–8192 B</code>\n" +
+		"• ⬇️ <b>1–2 KB:</b> Ping &amp; buka web paling responsif.\n" +
+		"• ⬆️ <b>4–8 KB:</b> Unduhan file besar sedikit lebih efisien.\n\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"📱 <b>2. HTTP CUSTOM (<code>hc-slowdns</code>) — DUAL MODE</b>\n" +
+		"• 🟢 <b>Mode Polos v4.7 (Default ⭐):</b> Tanpa flag <code>-mtu</code>, kernel tetap standar Ubuntu (paling stabil).\n" +
+		"• 🔧 <b>Mode Custom <code>-mtu</code> (<code>512–1400</code>):</b>\n" +
+		"  – <b>950–1000 ⭐:</b> Saran terbaik untuk seluler anti-drop.\n" +
+		"  – <b>850–900:</b> Resolver ketat / sinyal lemah.\n" +
+		"  – <b>1100–1232:</b> Resolver longgar / Wi-Fi (speed max).\n" +
+		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel)."
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "📱 Atur Mode & MTU HC", CallbackData: "a:tune:hc"},
+				{Text: "🛠 Kembali ke Tuning", CallbackData: "a:tune"},
+			},
+			{
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "♻️ <b>KONFIRMASI RESET SERVER UTAMA KE DEFAULT</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default Balanced</b>:\n\n" +
+		"• 📡 Batas UDP Utama : <b>1024 B</b>\n" +
+		"• 🪟 KCP Window : <b>128</b>\n" +
+		"• ⏱ Piggyback ACK : <b>10 ms</b>\n" +
+		"• 🔁 KCP Interval : <b>20 ms</b>\n" +
+		"• 🚦 Congestion Ctrl : <b>Mati (nc=1)</b>\n" +
+		"• 📦 smux Frame : <b>2048 B (2 KB)</b>\n\n" +
+		"<i>Mode &amp; MTU HTTP Custom tidak akan diubah atau di-restart.</i>\n" +
+		"Lanjutkan reset Server Utama?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset Utama", CallbackData: "a:tune:reset:yes"},
+				{Text: "❌ Batal", CallbackData: "a:tune"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[string]any) {
+	var res struct {
+		Tuning          RuntimeTuningView `json:"tuning"`
+		LiveKCPSessions int               `json:"liveKCPSessions"`
+		HCEnabled       bool              `json:"hcEnabled"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/tuning", payload, &res); err != nil {
+		b.showAdminTuning(chatID, msgID, adminID, "❌ Gagal menyimpan tuning: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	_, isReset := payload["reset"]
+	var notice string
+	if isReset {
+		notice = fmt.Sprintf("♻️ <b>Parameter Server Utama direset ke Default!</b> (%d sesi KCP diperbarui • HC tidak terganggu)", res.LiveKCPSessions)
+	} else {
+		notice = fmt.Sprintf("✅ <b>Tuning Server Utama diterapkan live!</b> (%d sesi KCP diperbarui • HC tidak terganggu)", res.LiveKCPSessions)
+	}
+	b.showAdminTuning(chatID, msgID, adminID, notice)
+}
+
+func (b *Bot) confirmAdminRebootVPS(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "⚠️ <b>KONFIRMASI RESTART VPS</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Tindakan ini akan melakukan <b>reboot penuh pada server VPS</b>.\n\n" +
+		"• ⚡ Seluruh koneksi VPN &amp; Bot Telegram akan terputus sementara selama <b>±30–60 detik</b>.\n" +
+		"• 🔄 Semua layanan (<code>dns-vless-server</code>, <code>dns-vless-hc</code>, <code>dns-vless-bot</code>) akan otomatis aktif kembali saat VPS menyala.\n" +
+		"• 💾 Seluruh akun, kuota, dan pengaturan tuning/HC tetap aman tersimpan.\n\n" +
+		"Yakin ingin me-restart VPS sekarang?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🔌 Ya, Restart VPS", CallbackData: "a:reboot:yes"},
+				{Text: "❌ Batal", CallbackData: "a:vps"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminRebootVPS(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	if err := b.callAPI(http.MethodPost, "/api/system/reboot", nil, nil); err != nil {
+		// Fallback: jika API server utama sedang macet/offline, tulis file trigger langsung.
+		if fbErr := b.writeRebootTriggerFallback(); fbErr != nil {
+			b.renderScreen(chatID, msgID,
+				"❌ <b>Gagal mengirim perintah Restart VPS</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+					"• API Error: <code>"+html.EscapeString(err.Error())+"</code>\n"+
+					"• Fallback Error: <code>"+html.EscapeString(fbErr.Error())+"</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+			)
+			return
+		}
+	}
+	text := "🔌 <b>PERINTAH RESTART VPS DIKIRIM!</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"VPS sedang mulai restart dalam <b>2 detik</b>.\n\n" +
+		"<i>Tunggu sekitar 30–60 detik hingga VPS selesai menyala, lalu tekan tombol di bawah untuk memastikan semua layanan sudah kembali online.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🖥 Cek My VPS", CallbackData: "a:vps"},
+				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field string) {
+	var title, desc string
+	var rows [][]tgButton
+	cancelCB := "a:tune"
+	switch field {
+	case "hcMTU":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_hcMTU"})
+		cancelCB = "a:tune:hc"
+		title = "✏️ KETIK CUSTOM MTU HTTP CUSTOM"
+		desc = "Masukkan angka bulat <b>512 – 1400</b> untuk flag <code>-mtu</code> pada <code>dns-vless-hc-bin</code>:\n\n" +
+			"• <code>950</code> atau <code>1000</code> ⭐ : Saran paling stabil di kartu seluler (anti-drop &gt;1050 B).\n" +
+			"• <code>850–900</code> : Resolver ketat / sinyal lemah.\n" +
+			"• <code>1100–1232</code> : Speed puncak tinggi bila resolver longgar.\n\n" +
+			"Ketik angka lalu kirim, atau pilih tombol di bawah:"
+		rows = [][]tgButton{
+			{
+				{Text: "🟢 Kembali ke Mode Polos v4.7", CallbackData: "a:tune:hc:plain"},
+			},
+			{
+				{Text: "900", CallbackData: "a:tune:hc:set:900"},
+				{Text: "950", CallbackData: "a:tune:hc:set:950"},
+				{Text: "1000 ⭐", CallbackData: "a:tune:hc:set:1000"},
+			},
+		}
+	case "udpCap":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_udpCap"})
+		title = "📡 UBAH BATAS UDP SERVER UTAMA"
+		desc = "Mengatur batas maksimal jawaban DNS UDP &amp; KCP MTU untuk <b>MaxDNS, 1FTunnel, &amp; DeemXray</b> (rentang <b>512–1232</b>).\n\n" +
+			"• <code>950</code> : Ultra Low Ping.\n" +
+			"• <code>1024</code> ⭐ : Default Balanced (2×450B = 900B aman &lt; 1050B).\n" +
+			"• <code>1232</code> : Max Speed (2×540B = 1080B per poll).\n\n" +
+			"Pilih tombol cepat atau ketik angka 512–1232:"
+		rows = [][]tgButton{
+			{
+				{Text: "850", CallbackData: "a:tune:set:udpCap:850"},
+				{Text: "950", CallbackData: "a:tune:set:udpCap:950"},
+				{Text: "1024 (Default)", CallbackData: "a:tune:set:udpCap:1024"},
+			},
+			{
+				{Text: "1100", CallbackData: "a:tune:set:udpCap:1100"},
+				{Text: "1232 (Max)", CallbackData: "a:tune:set:udpCap:1232"},
+			},
+		}
+	case "kcpWindow":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpWindow"})
+		title = "🪟 UBAH KCP WINDOW SERVER UTAMA"
+		desc = "Mengatur ukuran jendela pengiriman KCP (rentang <b>32–256</b>).\n\n" +
+			"• <code>32–64</code> : Ping paling datar saat buka web (anti bufferbloat).\n" +
+			"• <code>128</code> : Default Balanced (seimbang ping &amp; speed).\n" +
+			"• <code>256</code> : Download lebih cepat di jalur bersih.\n\n" +
+			"Pilih tombol cepat atau ketik angka 32–256:"
+		rows = [][]tgButton{
+			{
+				{Text: "32", CallbackData: "a:tune:set:kcpWindow:32"},
+				{Text: "64 (LowPing)", CallbackData: "a:tune:set:kcpWindow:64"},
+			},
+			{
+				{Text: "128 (Default)", CallbackData: "a:tune:set:kcpWindow:128"},
+				{Text: "256 (Max)", CallbackData: "a:tune:set:kcpWindow:256"},
+			},
+		}
+	case "piggybackAckMs":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_piggybackAckMs"})
+		title = "⏱ UBAH PIGGYBACK ACK WAIT (MS)"
+		desc = "Waktu tunggu singkat di luar lock agar KCP ACK langsung menumpang pada jawaban DNS pertama (rentang <b>0–20 ms</b>).\n\n" +
+			"• <code>0 ms</code> : Tanpa tunggu (beban worker paling ringan).\n" +
+			"• <code>10 ms</code> : Default Balanced (memangkas RTT handshake &amp; ping).\n" +
+			"• <code>12–15 ms</code> : Maksimalkan ACK ikut di putaran pertama.\n\n" +
+			"Pilih tombol cepat atau ketik angka 0–20:"
+		rows = [][]tgButton{
+			{
+				{Text: "0 ms", CallbackData: "a:tune:set:piggybackAckMs:0"},
+				{Text: "5 ms", CallbackData: "a:tune:set:piggybackAckMs:5"},
+				{Text: "10 ms (Default)", CallbackData: "a:tune:set:piggybackAckMs:10"},
+			},
+			{
+				{Text: "12 ms", CallbackData: "a:tune:set:piggybackAckMs:12"},
+				{Text: "15 ms", CallbackData: "a:tune:set:piggybackAckMs:15"},
+				{Text: "20 ms", CallbackData: "a:tune:set:piggybackAckMs:20"},
+			},
+		}
+	case "kcpIntervalMs":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpIntervalMs"})
+		title = "🔁 UBAH KCP INTERVAL (MS)"
+		desc = "Interval tick internal KCP (rentang <b>10–40 ms</b>).\n\n" +
+			"• <code>10–15 ms</code> : Agresif (cocok untuk RTT sangat kecil).\n" +
+			"• <code>20 ms</code> : Default Balanced (anti retransmisi palsu).\n" +
+			"• <code>30–40 ms</code> : Hemat trafik di sinyal lemah.\n\n" +
+			"Pilih tombol cepat atau ketik angka 10–40:"
+		rows = [][]tgButton{
+			{
+				{Text: "10 ms", CallbackData: "a:tune:set:kcpIntervalMs:10"},
+				{Text: "15 ms", CallbackData: "a:tune:set:kcpIntervalMs:15"},
+				{Text: "20 ms (Default)", CallbackData: "a:tune:set:kcpIntervalMs:20"},
+			},
+			{
+				{Text: "30 ms", CallbackData: "a:tune:set:kcpIntervalMs:30"},
+				{Text: "40 ms", CallbackData: "a:tune:set:kcpIntervalMs:40"},
+			},
+		}
+	case "smuxFrameSize":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_smuxFrameSize"})
+		title = "📦 UBAH SMUX FRAME SIZE (BYTE)"
+		desc = "Ukuran chunk frame <code>smux</code> untuk sesi baru (rentang <b>1024–8192 B</b>).\n\n" +
+			"• <code>1024–2048 B</code> : Ping &amp; buka web paling responsif (default: 2048).\n" +
+			"• <code>4096–8192 B</code> : Unduhan file besar sedikit lebih efisien.\n\n" +
+			"Pilih tombol cepat atau ketik angka 1024–8192:"
+		rows = [][]tgButton{
+			{
+				{Text: "1024 (1 KB)", CallbackData: "a:tune:set:smuxFrameSize:1024"},
+				{Text: "2048 (2 KB Default)", CallbackData: "a:tune:set:smuxFrameSize:2048"},
+			},
+			{
+				{Text: "4096 (4 KB)", CallbackData: "a:tune:set:smuxFrameSize:4096"},
+				{Text: "8192 (8 KB)", CallbackData: "a:tune:set:smuxFrameSize:8192"},
+			},
+		}
+	default:
+		b.showAdminTuning(chatID, msgID, adminID, "")
+		return
+	}
+
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: cancelCB}})
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
@@ -435,6 +1492,9 @@ func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
 			{
 				{Text: "📅 Ubah Masa Aktif", CallbackData: "a:gset:days"},
 				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "🛠 Tuning Performa & MTU", CallbackData: "a:tune"},
 			},
 			{
 				{Text: "🔄 Terapkan ke Semua Akun Aktif", CallbackData: "a:gapply"},
@@ -543,6 +1603,7 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	var resp struct {
 		Domain     string        `json:"domain"`
 		Nameserver string        `json:"nameserver"`
+		AllPaused  bool          `json:"allPaused"`
 		Accounts   []AccountView `json:"accounts"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
@@ -555,7 +1616,11 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 
 	var filtered []AccountView
 	activeCount := 0
+	enabledCount := 0
 	for _, a := range resp.Accounts {
+		if a.Enabled {
+			enabledCount++
+		}
 		if a.Status == "active" {
 			activeCount++
 		}
@@ -584,6 +1649,9 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>%s (%d)</b>\n", title, len(filtered)))
 	sb.WriteString(fmt.Sprintf("<i>Aktif: %d | Total di Server: %d | Hal %d/%d</i>\n", activeCount, len(resp.Accounts), page+1, totalPages))
+	if resp.AllPaused {
+		sb.WriteString("⏸ <b>Status Massal:</b> Semua akun sedang <b>DI-PAUSE</b> <i>(masa aktif dibekukan)</i>\n")
+	}
 	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
 
 	var rows [][]tgButton
@@ -649,9 +1717,16 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	}
 
 	if len(resp.Accounts) > 0 {
-		rows = append(rows, []tgButton{
-			{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
-		})
+		bulkToggleBtn := tgButton{Text: "⏸ Nonaktifkan Semua (Pause)", CallbackData: "a:accall:off"}
+		if resp.AllPaused || enabledCount == 0 {
+			bulkToggleBtn = tgButton{Text: "▶️ Aktifkan Semua (Resume)", CallbackData: "a:accall:on"}
+		}
+		rows = append(rows,
+			[]tgButton{bulkToggleBtn},
+			[]tgButton{
+				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+			},
+		)
 	}
 	rows = append(rows, []tgButton{
 		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page)},
@@ -759,7 +1834,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		html.EscapeString(a.UUID),
 		ipText,
 		quotaBlock,
-		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
+		formatAccountExpiryWIB(a),
 		linkSection,
 	)
 
@@ -835,6 +1910,273 @@ func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, uuid string) {
 			},
 		},
 	)
+}
+
+
+// ==============================================================================
+// Bulk Pause / Resume All Accounts (Freeze & Restore Remaining Expiry)
+// ==============================================================================
+
+func (b *Bot) confirmBulkToggleAccounts(chatID, msgID int64, enable bool) {
+	var title, desc, btnLabel, cbOK string
+	if !enable {
+		title = "⏸ NONAKTIFKAN SEMUA AKUN (PAUSE)"
+		desc = "Tindakan ini akan:\n" +
+			"• Menonaktifkan <b>seluruh akun</b> di server dan memutus koneksi yang sedang aktif.\n" +
+			"• <b>Membekukan (pause) sisa masa aktif</b> setiap akun sehingga tidak berkurang selama dinonaktifkan.\n\n" +
+			"Saat nanti diaktifkan kembali, masa aktif akan dilanjutkan persis seperti sebelum di-pause. Lanjutkan?"
+		btnLabel = "⏸ Ya, Nonaktifkan Semua"
+		cbOK = "a:accall:off:yes"
+	} else {
+		title = "▶️ AKTIFKAN KEMBALI SEMUA AKUN (RESUME)"
+		desc = "Tindakan ini akan:\n" +
+			"• Mengaktifkan kembali <b>seluruh akun</b> di server.\n" +
+			"• <b>Melanjutkan sisa masa aktif</b> setiap akun persis seperti sebelum di-pause (tidak berkurang).\n\n" +
+			"Lanjutkan?"
+		btnLabel = "▶️ Ya, Aktifkan Semua"
+		cbOK = "a:accall:on:yes"
+	}
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: btnLabel, CallbackData: cbOK},
+				{Text: "❌ Batal", CallbackData: "a:accs:all:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, enable bool) {
+	var res struct {
+		Status    string `json:"status"`
+		Enabled   bool   `json:"enabled"`
+		Updated   int    `json:"updated"`
+		Kicked    int    `json:"kicked"`
+		AllPaused bool   `json:"allPaused"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/bulk/toggle", map[string]any{"enabled": enable}, &res); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal mengubah status semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:all:0"}}}},
+		)
+		return
+	}
+	var text string
+	listCB := "a:accs:active:0"
+	if !enable {
+		listCB = "a:accs:all:0"
+		text = fmt.Sprintf(
+			"⏸ <b>SEMUA AKUN DINONAKTIFKAN (PAUSED)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"• 🔑 Akun Di-pause : <b>%d akun</b>\n"+
+				"• ⚡ Sesi Diputus : <b>%d sesi</b>\n"+
+				"• 📅 Masa Aktif : <b>Dibekukan (tidak berkurang)</b>\n\n"+
+				"Tekan tombol <b>▶️ Aktifkan Semua (Resume)</b> di List Akun kapan saja untuk melanjutkan masa aktif.",
+			res.Updated, res.Kicked,
+		)
+	} else {
+		text = fmt.Sprintf(
+			"▶️ <b>SEMUA AKUN AKTIF KEMBALI (RESUMED)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"• 🔑 Akun Diaktifkan : <b>%d akun</b>\n"+
+				"• 📅 Masa Aktif : <b>Dilanjutkan utuh (tidak berkurang selama pause)</b>",
+			res.Updated,
+		)
+	}
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "📋 Lihat List Akun", CallbackData: listCB}},
+			{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+// ==============================================================================
+// Buat Akun Khusus Admin (Custom Limit IP, Kuota GB & Masa Aktif — Tanpa Global)
+// ==============================================================================
+
+func (b *Bot) promptAdminCreateName(chatID, msgID int64, adminID int64) {
+	b.setPending(adminID, PendingAction{Kind: "admin_create_name"})
+	text := "➕ <b>BUAT AKUN KHUSUS ADMIN (1/4)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Mode ini <b>tidak mengikuti Setting Global</b> — Anda bebas menentukan Limit IP, Kuota GB, dan Masa Aktif sendiri.\n\n" +
+		"<b>Langkah 1/4: Nama Akun</b>\n" +
+		"Ketik nama akun yang diinginkan lalu kirim, atau tekan <b>⚡ Nama Otomatis</b>.\n" +
+		"<i>Hanya huruf, angka, tanda hubung (-), atau garis bawah (_) tanpa spasi. Contoh: <code>vip01</code></i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateMaxIP(chatID, msgID int64, adminID int64, draftName string) {
+	b.setPending(adminID, PendingAction{
+		Kind:      "admin_create_ip",
+		DraftName: draftName,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (2/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n\n"+
+			"<b>Langkah 2/4: Limit IP / Perangkat</b>\n"+
+			"Ketik angka maksimal perangkat (<code>0</code> = Unlimited), atau pilih tombol cepat di bawah:",
+		nameShow,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "1 IP", CallbackData: "a:create:ip:1"},
+				{Text: "2 IP", CallbackData: "a:create:ip:2"},
+			},
+			{
+				{Text: "3 IP", CallbackData: "a:create:ip:3"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:ip:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateQuota(chatID, msgID int64, adminID int64, draftName string, maxIP int) {
+	b.setPending(adminID, PendingAction{
+		Kind:       "admin_create_quota",
+		DraftName:  draftName,
+		DraftMaxIP: maxIP,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (3/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n\n"+
+			"<b>Langkah 3/4: Limit Kuota Bandwidth (GB)</b>\n"+
+			"Ketik angka kuota dalam GB (contoh: <code>15</code>, <code>25.5</code>, atau <code>0</code> = Unlimited), atau pilih tombol cepat:",
+		nameShow, formatLimitIPText(maxIP),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "10 GB", CallbackData: "a:create:gb:10"},
+				{Text: "30 GB", CallbackData: "a:create:gb:30"},
+			},
+			{
+				{Text: "50 GB", CallbackData: "a:create:gb:50"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:gb:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateDays(chatID, msgID int64, adminID int64, draftName string, maxIP int, quotaGB float64) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_create_days",
+		DraftName:    draftName,
+		DraftMaxIP:   maxIP,
+		DraftQuotaGB: quotaGB,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (4/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n"+
+			"• 💾 Limit Kuota : <b>%s</b>\n\n"+
+			"<b>Langkah 4/4: Masa Aktif (Hari)</b>\n"+
+			"Ketik jumlah hari (contoh: <code>30</code>, atau <code>0</code> = Unlimited), atau pilih tombol cepat:",
+		nameShow, formatLimitIPText(maxIP), formatQuotaGBText(quotaGB),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "7 Hari", CallbackData: "a:create:days:7"},
+				{Text: "30 Hari", CallbackData: "a:create:days:30"},
+			},
+			{
+				{Text: "60 Hari", CallbackData: "a:create:days:60"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:days:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requestedName string, maxIP int, quotaGB float64, days int) {
+	name := sanitizeAccountName(requestedName)
+	if name == "" {
+		base := sanitizeAccountName(admin.Username)
+		if base == "" {
+			base = "adm"
+		}
+		if len(base) > 12 {
+			base = base[:12]
+		}
+		name = fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
+	}
+
+	var resp struct {
+		Domain      string      `json:"domain"`
+		Nameserver  string      `json:"nameserver"`
+		PublicKey   string      `json:"publicKey"`
+		HCDomain    string      `json:"hcDomain"`
+		HCPublicKey string      `json:"hcPublicKey"`
+		Account     AccountView `json:"account"`
+	}
+	err := b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+		"name":    name,
+		"days":    days,
+		"maxIP":   maxIP,
+		"quotaGB": quotaGB,
+	}, &resp)
+	if err != nil && requestedName == "" && strings.Contains(strings.ToLower(err.Error()), "exists") {
+		name = fmt.Sprintf("%s-%d", name[:minInt(len(name), 12)], time.Now().UnixNano()%100000)
+		err = b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+			"name":    name,
+			"days":    days,
+			"maxIP":   maxIP,
+			"quotaGB": quotaGB,
+		}, &resp)
+	}
+	if err != nil {
+		text := "❌ <b>Gagal Membuat Akun Khusus Admin</b>\n━━━━━━━━━━━━━━━━━━━━\n" +
+			"Alasan: <code>" + html.EscapeString(err.Error()) + "</code>"
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{{Text: "🔄 Coba Lagi", CallbackData: "a:create"}},
+				{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
+			},
+		}
+		b.renderScreen(chatID, msgID, text, kb)
+		return
+	}
+
+	if err := b.store.RecordAccountCreated(resp.Account.UUID, resp.Account.Name, admin, false); err != nil {
+		log.Printf("RecordAccountCreated(admin) error: %v", err)
+	}
+	defaultMode := "MAXMULTI_80"
+	if resp.PublicKey == "" {
+		defaultMode = b.cfg.DefaultQType
+	}
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
 }
 
 func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64) {
@@ -1373,6 +2715,82 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.clearPending(user.ID)
 		b.executeUserCreateAccount(chatID, 0, user, clean)
+
+	case "admin_tune_hcMTU":
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		if err != nil || val < 512 || val > 1400 {
+			b.sendMessage(chatID,
+				"⚠️ Nilai MTU HC tidak valid. Masukkan angka bulat antara <b>512</b> sampai <b>1400</b> (saran: <code>950</code> atau <code>1000</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune:hc"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdminHCTuning(chatID, 0, user.ID, map[string]any{"hcMTUMode": "custom", "hcMTU": val})
+
+	case "admin_tune_udpCap", "admin_tune_kcpWindow", "admin_tune_piggybackAckMs", "admin_tune_kcpIntervalMs", "admin_tune_smuxFrameSize":
+		field := strings.TrimPrefix(act.Kind, "admin_tune_")
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		minV, maxV := 0, 0
+		switch field {
+		case "udpCap":
+			minV, maxV = 512, 1232
+		case "kcpWindow":
+			minV, maxV = 32, 256
+		case "piggybackAckMs":
+			minV, maxV = 0, 20
+		case "kcpIntervalMs":
+			minV, maxV = 10, 40
+		case "smuxFrameSize":
+			minV, maxV = 1024, 8192
+		}
+		if err != nil || val < minV || val > maxV {
+			b.sendMessage(chatID,
+				fmt.Sprintf("⚠️ Nilai tidak valid. Masukkan angka bulat antara <b>%d</b> sampai <b>%d</b>.", minV, maxV),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdminTuning(chatID, 0, user.ID, map[string]any{field: val})
+
+	case "admin_create_name":
+		clean := sanitizeAccountName(text)
+		if len(clean) < 3 {
+			b.sendMessage(chatID, "⚠️ Nama akun minimal 3 karakter (huruf, angka, <code>-</code>, atau <code>_</code>). Ketik ulang atau tekan Nama Otomatis:",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+					{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
+					{{Text: "❌ Batal", CallbackData: "a:home"}},
+				}})
+			return
+		}
+		b.promptAdminCreateMaxIP(chatID, 0, user.ID, clean)
+
+	case "admin_create_ip":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 1024 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat 0–1024 untuk Limit IP (contoh: <code>2</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.promptAdminCreateQuota(chatID, 0, user.ID, act.DraftName, val)
+
+	case "admin_create_quota":
+		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val > 1048576 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka valid &gt;= 0 dalam GB (contoh: <code>10</code>, <code>25.5</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.promptAdminCreateDays(chatID, 0, user.ID, act.DraftName, act.DraftMaxIP, val)
+
+	case "admin_create_days":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 3650 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka hari 0–3650 (contoh: <code>30</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.executeAdminCreateAccount(chatID, 0, user, act.DraftName, act.DraftMaxIP, act.DraftQuotaGB, val)
 
 	case "admin_fsub_add":
 		parsedChatID, explicitURL, err := parseForceJoinInput(text)

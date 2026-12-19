@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-const noiseMaxOutgoingQueue = 1024
+const (
+	maxPeerOutgoingQueue  = 1024
+	noiseMaxOutgoingQueue = maxPeerOutgoingQueue
+)
 
 type peer struct {
 	id            turbotunnel.ClientID
@@ -21,7 +24,8 @@ type peer struct {
 	qtype         atomic.Uint32
 	outgoing      chan []byte
 	send          sync.Mutex
-	stash         []byte
+	stash         [][]byte
+	stashFails    int
 }
 type tagged struct {
 	data []byte
@@ -63,7 +67,7 @@ func (h *packetHub) get(id turbotunnel.ClientID, create bool) *peer {
 		if len(h.peers) >= h.maxPeers {
 			return nil
 		}
-		p = &peer{id: id, outgoing: make(chan []byte, 8192)}
+		p = &peer{id: id, outgoing: make(chan []byte, maxPeerOutgoingQueue)}
 		h.peers[id] = p
 	}
 	if p != nil {
@@ -108,7 +112,7 @@ func (h *packetHub) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if p == nil {
 		return len(b), nil
 	}
-	if p.isNoise.Load() && len(p.outgoing) >= noiseMaxOutgoingQueue {
+	if len(p.outgoing) >= maxPeerOutgoingQueue {
 		h.drops.Add(1)
 		return len(b), nil
 	}

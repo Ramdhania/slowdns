@@ -26,6 +26,7 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
 		OnlineSessions int64            `json:"onlineSessions"`
+		AllPaused      bool             `json:"allPaused"`
 		Stats          map[string]int64 `json:"stats"`
 	}
 	serverLine := "🔴 Server API Offline"
@@ -34,6 +35,9 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 	if err := b.callAPI(http.MethodGet, "/api/status", nil, &st); err == nil {
 		serverLine = fmt.Sprintf("🟢 Online (<code>%s</code>)", html.EscapeString(st.Domain))
 		accLine = fmt.Sprintf("<b>%d aktif</b> / %d total", st.ActiveAccounts, st.TotalAccounts)
+		if st.AllPaused {
+			accLine += " <i>(⏸ DI-PAUSE)</i>"
+		}
 		sessLine = fmt.Sprintf("<b>%d</b> / %d", st.OnlineSessions, st.MaxSessions)
 	}
 
@@ -91,19 +95,23 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 			},
 			{
 				{Text: "⚙️ Setting Global", CallbackData: "a:global"},
+				{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
+			},
+			{
 				{Text: "📢 Broadcast", CallbackData: "a:bc"},
-			},
-			{
 				{Text: "🎁 +Kuota Semua User", CallbackData: "a:uaddall"},
+			},
+			{
 				{Text: "📊 Status Server", CallbackData: "a:status"},
-			},
-			{
 				{Text: "💾 Backup & Restore", CallbackData: "a:backup"},
-				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
 			},
 			{
-				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
+				{Text: "➕ Buat Akun (Admin)", CallbackData: "a:create"},
 				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+				{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
 			},
 			{
 				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
@@ -397,12 +405,441 @@ func (b *Bot) showAdminStatus(chatID, msgID int64) {
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{
+				{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
+				{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
+			},
+			{
 				{Text: "🔄 Refresh", CallbackData: "a:status"},
 				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
 			},
 		},
 	}
 	b.renderScreen(chatID, msgID, text, kb)
+}
+
+
+// ==============================================================================
+// Tuning Performa Live, Reset Default, Panduan Parameter & Restart VPS
+// ==============================================================================
+
+func formatTuningPresetLabel(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "lowping":
+		return "⚡ Ultra Low Ping"
+	case "balanced":
+		return "⚖️ Balanced (Default v5.0)"
+	case "maxspeed":
+		return "🚀 Max Speed"
+	default:
+		return "🎛 Custom"
+	}
+}
+
+func formatBBRBadge(bbr string) string {
+	s := strings.ToLower(strings.TrimSpace(bbr))
+	if s == "bbr" {
+		return "🟢 BBR Aktif"
+	}
+	if s == "" || s == "unknown" {
+		return "⚪ Tidak terdeteksi"
+	}
+	return "🟡 " + html.EscapeString(s)
+}
+
+func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	var resp struct {
+		Tuning          RuntimeTuningView `json:"tuning"`
+		HCEnabled       bool              `json:"hcEnabled"`
+		BBR             string            `json:"bbr"`
+		LiveKCPSessions int               `json:"liveKCPSessions"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan Tuning Performa:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+
+	t := resp.Tuning
+	ncText := "Mati (nc=1 • Max Speed)"
+	ncBtnText := "🚦 Congestion Ctrl: MATI (nc=1)"
+	ncBtnCB := "a:tune:nc:0"
+	if !t.KCPNoCongestion {
+		ncText = "Aktif (nc=0 • Anti-Drop)"
+		ncBtnText = "🚦 Congestion Ctrl: AKTIF (nc=0)"
+		ncBtnCB = "a:tune:nc:1"
+	}
+	hcStatusNote := "<i>(HC Relay aktif — auto-reload ~1 detik saat diubah)</i>"
+	if !resp.HCEnabled {
+		hcStatusNote = "<i>(HC Relay belum aktif — tersimpan ke hc.env)</i>"
+	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	lowBtn := "⚡ Low Ping"
+	balBtn := "⚖️ Balanced"
+	maxBtn := "🚀 Max Speed"
+	switch t.Preset {
+	case "lowping":
+		lowBtn = "✅ Low Ping"
+	case "balanced":
+		balBtn = "✅ Balanced"
+	case "maxspeed":
+		maxBtn = "✅ Max Speed"
+	}
+
+	text := fmt.Sprintf(
+		"%s🛠 <b>TUNING PERFORMA &amp; MTU</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🎯 Preset Aktif : <b>%s</b>\n"+
+			"• 🌐 Kernel TCP : <b>%s</b>\n"+
+			"• ⚡ Sesi KCP Live : <b>%d sesi</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📡 <b>Server Utama (MaxDNS / 1FTunnel / DeemXray)</b>\n"+
+			"• Batas UDP (Cap) : <b>%d B</b>\n"+
+			"• KCP Window : <b>%d</b>\n"+
+			"• Piggyback ACK : <b>%d ms</b>\n"+
+			"• KCP Interval : <b>%d ms</b>\n"+
+			"• Congestion Ctrl : <b>%s</b>\n"+
+			"• smux Frame : <b>%d B</b>\n"+
+			"<i>Berlaku live tanpa restart server utama.</i>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📱 <b>HTTP Custom (hc-slowdns)</b>\n"+
+			"• Flag <code>-mtu</code> : <b>%d B</b>\n"+
+			"%s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Pilih preset 1-klik, ketuk parameter untuk edit manual, atau baca <b>📖 Panduan Parameter</b>:",
+		noticeBlock,
+		formatTuningPresetLabel(t.Preset),
+		formatBBRBadge(resp.BBR),
+		resp.LiveKCPSessions,
+		t.UDPCap,
+		t.KCPWindow,
+		t.PiggybackAckMs,
+		t.KCPIntervalMs,
+		ncText,
+		t.SmuxFrameSize,
+		t.HCMTU,
+		hcStatusNote,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: lowBtn, CallbackData: "a:tune:p:lowping"},
+				{Text: balBtn, CallbackData: "a:tune:p:balanced"},
+				{Text: maxBtn, CallbackData: "a:tune:p:maxspeed"},
+			},
+			{
+				{Text: fmt.Sprintf("📱 MTU HC (%d)", t.HCMTU), CallbackData: "a:tune:e:hcMTU"},
+				{Text: fmt.Sprintf("📡 UDP Cap (%d)", t.UDPCap), CallbackData: "a:tune:e:udpCap"},
+			},
+			{
+				{Text: fmt.Sprintf("🪟 Window (%d)", t.KCPWindow), CallbackData: "a:tune:e:kcpWindow"},
+				{Text: fmt.Sprintf("⏱ ACK (%dms)", t.PiggybackAckMs), CallbackData: "a:tune:e:piggybackAckMs"},
+			},
+			{
+				{Text: fmt.Sprintf("🔁 Interval (%dms)", t.KCPIntervalMs), CallbackData: "a:tune:e:kcpIntervalMs"},
+				{Text: fmt.Sprintf("📦 smux (%dB)", t.SmuxFrameSize), CallbackData: "a:tune:e:smuxFrameSize"},
+			},
+			{
+				{Text: ncBtnText, CallbackData: ncBtnCB},
+			},
+			{
+				{Text: "📖 Panduan Parameter", CallbackData: "a:tune:guide"},
+				{Text: "♻️ Reset ke Default", CallbackData: "a:tune:reset"},
+			},
+			{
+				{Text: "🔄 Refresh", CallbackData: "a:tune"},
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "📖 <b>PANDUAN PARAMETER TUNING PERFORMA</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"<i>Panduan singkat mengatur keseimbangan <b>Ping Kecil (Browsing/Game)</b> vs <b>Speed Kencang (Download/Streaming)</b>.</i>\n\n" +
+		"📡 <b>1. PARAMETER SERVER UTAMA</b>\n" +
+		"<i>(Berlaku untuk MaxDNS, 1FTunnel, DeemXray &amp; DNSVless Lite)</i>\n\n" +
+		"🪟 <b>KCP Window (<code>window</code>)</b>\n" +
+		"• Default v5.0: <code>128</code> | Aman: <code>32 – 256</code>\n" +
+		"• ⬇️ <b>Diturunkan (32–64):</b> Ping jauh lebih datar &amp; stabil saat buka web (ala ZiVPN), bebas <i>bufferbloat</i>.\n" +
+		"• ⬆️ <b>Dinaikkan (128–256):</b> Puncak speed download lebih tinggi, tapi ping lebih mudah naik saat jaringan padat.\n\n" +
+		"⏱ <b>Piggyback ACK Wait</b>\n" +
+		"• Default v5.0: <code>10 ms</code> | Aman: <code>0 – 20 ms</code>\n" +
+		"• ⬇️ <b>Diturunkan (0–5 ms):</b> Beban worker paling ringan saat user ratusan, tapi ping handshake lebih besar.\n" +
+		"• ⬆️ <b>Dinaikkan (10–15 ms):</b> Balasan ACK makin sering ikut di putaran DNS pertama → <b>ping turun</b>.\n\n" +
+		"🔁 <b>KCP Interval (<code>SetNoDelay</code>)</b>\n" +
+		"• Default v5.0: <code>20 ms</code> | Aman: <code>10 – 40 ms</code>\n" +
+		"• ⬇️ <b>Diturunkan (10–15 ms):</b> Lebih cepat kirim ulang saat paket hilang, tapi rawan kirim dobel jika RTT seluler &gt;150 ms.\n" +
+		"• ⬆️ <b>Dinaikkan (25–40 ms):</b> Lebih hemat trafik &amp; anti retransmisi palsu di sinyal lemah, sedikit menambah jeda.\n\n" +
+		"🚦 <b>KCP Congestion Control (<code>nc</code>)</b>\n" +
+		"• Default v5.0: <code>1 (Mati)</code> | Aman: <code>0 (Aktif)</code> / <code>1 (Mati)</code>\n" +
+		"• 🛡️ <b><code>nc=0</code> (Aktif):</b> KCP otomatis mengerem saat resolver operator macet/drop → <b>ping lebih terjaga</b>.\n" +
+		"• 🚀 <b><code>nc=1</code> (Mati):</b> KCP memompa penuh tanpa rem → <b>speed lebih ngebut</b> di jalur stabil.\n\n" +
+		"📦 <b>Ukuran Frame <code>smux</code></b>\n" +
+		"• Default v5.0: <code>2 KB (2048)</code> | Aman: <code>1 KB – 8 KB</code>\n" +
+		"• ⬇️ <b>Diturunkan (1–2 KB):</b> Paket ping &amp; handshake TLS cepat menyela di antara unduhan (paling pas buat browsing).\n" +
+		"• ⬆️ <b>Dinaikkan (4–8 KB):</b> Overhead header lebih tipis → speed unduhan file besar sedikit lebih kencang.\n\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"📱 <b>2. PARAMETER KHUSUS HTTP CUSTOM (<code>hc-slowdns</code>)</b>\n\n" +
+		"• 🔧 <b>Flag <code>-mtu</code></b> (<code>512 – 1400</code>, default <code>1232</code>):\n" +
+		"  Pengaruh paling besar untuk menyesuaikan batas paket UDP resolver operator (coba <code>900–1000</code> bila paket besar sering drop).\n" +
+		"• 🧭 <b>Flag <code>-record-type</code></b> (<code>auto</code>, <code>1 – 6</code>):\n" +
+		"  Sebaiknya tetap di <code>auto</code> agar seluruh mode (<code>TXT</code>, <code>NULL</code>, <code>ST</code>, <code>FT</code>, <code>RX</code>, <code>VX</code>) tetap berjalan normal.\n" +
+		"• ⚡ <b>Transport VLESS di Link Bot</b> (<code>RAW</code> vs <code>WS /vless?ed=2048</code>):\n" +
+		"  Saat ini link HC di bot memakai <code>WS</code> (<code>/vless?ed=2048</code>). Mengubah transport ke <b>VLESS RAW</b> (<code>type=tcp</code> / tanpa WebSocket) di Port 80 menghilangkan overhead header HTTP Upgrade &amp; masking WebSocket, sehingga koneksi baru lebih cepat terbuka dan ping bisa turun lagi beberapa puluh ms.\n\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"💡 <b>Tips Cepat:</b> Mulai dari preset <b>⚖️ Balanced (Default v5.0)</b>. Jika ping sering loncat saat buka web, coba <b>⚡ Low Ping</b> atau tekan <b>♻️ Reset ke Default</b> kapan saja untuk kembali ke setelan awal."
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🛠 Kembali ke Tuning", CallbackData: "a:tune"},
+				{Text: "♻️ Reset ke Default", CallbackData: "a:tune:reset"},
+			},
+			{
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "♻️ <b>KONFIRMASI RESET TUNING KE DEFAULT</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Seluruh parameter performa akan dikembalikan ke <b>Default v5.0 (Balanced)</b>:\n\n" +
+		"• 📡 Batas UDP Utama : <b>1024 B</b>\n" +
+		"• 🪟 KCP Window : <b>128</b>\n" +
+		"• ⏱ Piggyback ACK : <b>10 ms</b>\n" +
+		"• 🔁 KCP Interval : <b>20 ms</b>\n" +
+		"• 🚦 Congestion Ctrl : <b>Mati (nc=1)</b>\n" +
+		"• 📦 smux Frame : <b>2048 B (2 KB)</b>\n" +
+		"• 📱 HTTP Custom <code>-mtu</code> : <b>1232 B</b>\n\n" +
+		"Lanjutkan reset ke default?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset Default", CallbackData: "a:tune:reset:yes"},
+				{Text: "❌ Batal", CallbackData: "a:tune"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[string]any) {
+	var res struct {
+		Tuning            RuntimeTuningView `json:"tuning"`
+		LiveKCPSessions   int               `json:"liveKCPSessions"`
+		HCReloadTriggered bool              `json:"hcReloadTriggered"`
+		HCEnabled         bool              `json:"hcEnabled"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/tuning", payload, &res); err != nil {
+		b.showAdminTuning(chatID, msgID, adminID, "❌ Gagal menyimpan tuning: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	_, isReset := payload["reset"]
+	var notice string
+	if isReset {
+		notice = fmt.Sprintf("♻️ <b>Semua parameter direset ke Default v5.0!</b> (%d sesi KCP diperbarui)", res.LiveKCPSessions)
+		if res.HCReloadTriggered && res.HCEnabled {
+			notice += "\n📱 HC <code>-mtu</code> kembali ke <b>1232 B</b> (auto-reload ~1 detik)."
+		}
+	} else if res.HCReloadTriggered {
+		if res.HCEnabled {
+			notice = fmt.Sprintf("✅ <b>MTU HC diubah ke %d B!</b> Service <code>dns-vless-hc</code> sedang auto-reload (~1 detik).", res.Tuning.HCMTU)
+		} else {
+			notice = fmt.Sprintf("✅ <b>MTU HC disimpan (%d B)</b> ke <code>hc.env</code>.", res.Tuning.HCMTU)
+		}
+	} else {
+		notice = fmt.Sprintf("✅ <b>Tuning disimpan &amp; diterapkan live!</b> (%d sesi KCP diperbarui)", res.LiveKCPSessions)
+	}
+	b.showAdminTuning(chatID, msgID, adminID, notice)
+}
+
+func (b *Bot) confirmAdminRebootVPS(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "⚠️ <b>KONFIRMASI RESTART VPS</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Tindakan ini akan melakukan <b>reboot penuh pada server VPS</b>.\n\n" +
+		"• ⚡ Seluruh koneksi VPN &amp; Bot Telegram akan terputus sementara selama <b>±30–60 detik</b>.\n" +
+		"• 🔄 Semua layanan (<code>dns-vless-server</code>, <code>dns-vless-hc</code>, <code>dns-vless-bot</code>, aturan <code>NOTRACK</code> &amp; <code>BBR</code>) akan otomatis aktif kembali saat VPS menyala.\n" +
+		"• 💾 Seluruh akun, kuota, dan pengaturan tuning tetap aman tersimpan.\n\n" +
+		"Yakin ingin me-restart VPS sekarang?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🔌 Ya, Restart VPS", CallbackData: "a:reboot:yes"},
+				{Text: "❌ Batal", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminRebootVPS(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	if err := b.callAPI(http.MethodPost, "/api/system/reboot", nil, nil); err != nil {
+		// Fallback: jika API server utama sedang macet/offline, tulis file trigger langsung.
+		if fbErr := b.writeRebootTriggerFallback(); fbErr != nil {
+			b.renderScreen(chatID, msgID,
+				"❌ <b>Gagal mengirim perintah Restart VPS</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+					"• API Error: <code>"+html.EscapeString(err.Error())+"</code>\n"+
+					"• Fallback Error: <code>"+html.EscapeString(fbErr.Error())+"</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+			)
+			return
+		}
+	}
+	text := "🔌 <b>PERINTAH RESTART VPS DIKIRIM!</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"VPS sedang mulai restart dalam <b>2 detik</b>.\n\n" +
+		"<i>Tunggu sekitar 30–60 detik hingga VPS selesai menyala, lalu tekan tombol di bawah untuk memastikan semua layanan sudah kembali online.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "📊 Cek Status Server", CallbackData: "a:status"},
+				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field string) {
+	var title, desc string
+	var rows [][]tgButton
+	switch field {
+	case "hcMTU":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_hcMTU"})
+		title = "📱 UBAH MTU HTTP CUSTOM (-mtu)"
+		desc = "Mengatur batas ukuran paket jawaban DNS binary <code>hc-slowdns</code> (rentang <b>512–1400</b>).\n\n" +
+			"• <code>850–1000</code> : Lebih stabil &amp; anti-drop bila resolver operator memotong paket besar.\n" +
+			"• <code>1232</code> : Default bawaan (speed maksimal jika resolver mendukung penuh).\n\n" +
+			"Pilih tombol cepat atau ketik angka bebas lalu kirim:"
+		rows = [][]tgButton{
+			{
+				{Text: "850", CallbackData: "a:tune:set:hcMTU:850"},
+				{Text: "900", CallbackData: "a:tune:set:hcMTU:900"},
+				{Text: "1000", CallbackData: "a:tune:set:hcMTU:1000"},
+			},
+			{
+				{Text: "1100", CallbackData: "a:tune:set:hcMTU:1100"},
+				{Text: "1232 (Default)", CallbackData: "a:tune:set:hcMTU:1232"},
+			},
+		}
+	case "udpCap":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_udpCap"})
+		title = "📡 UBAH BATAS UDP SERVER UTAMA"
+		desc = "Mengatur batas maksimal jawaban DNS UDP &amp; KCP MTU untuk <b>MaxDNS, 1FTunnel, &amp; DeemXray</b> (rentang <b>512–1232</b>).\n\n" +
+			"• <code>950</code> : Ultra Low Ping.\n" +
+			"• <code>1024</code> : Default v5.0 (2×450B = 900B aman &lt; 1050B).\n" +
+			"• <code>1232</code> : Max Speed (2×540B = 1080B per poll).\n\n" +
+			"Pilih tombol cepat atau ketik angka 512–1232:"
+		rows = [][]tgButton{
+			{
+				{Text: "850", CallbackData: "a:tune:set:udpCap:850"},
+				{Text: "950", CallbackData: "a:tune:set:udpCap:950"},
+				{Text: "1024 (v5.0)", CallbackData: "a:tune:set:udpCap:1024"},
+			},
+			{
+				{Text: "1100", CallbackData: "a:tune:set:udpCap:1100"},
+				{Text: "1232 (Max)", CallbackData: "a:tune:set:udpCap:1232"},
+			},
+		}
+	case "kcpWindow":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpWindow"})
+		title = "🪟 UBAH KCP WINDOW SERVER UTAMA"
+		desc = "Mengatur ukuran jendela pengiriman KCP (rentang <b>32–256</b>).\n\n" +
+			"• <code>32–64</code> : Ping paling datar saat buka web (anti bufferbloat).\n" +
+			"• <code>128</code> : Default v5.0 (seimbang ping &amp; speed).\n" +
+			"• <code>256</code> : Download lebih cepat di jalur bersih.\n\n" +
+			"Pilih tombol cepat atau ketik angka 32–256:"
+		rows = [][]tgButton{
+			{
+				{Text: "32", CallbackData: "a:tune:set:kcpWindow:32"},
+				{Text: "64 (LowPing)", CallbackData: "a:tune:set:kcpWindow:64"},
+			},
+			{
+				{Text: "128 (v5.0)", CallbackData: "a:tune:set:kcpWindow:128"},
+				{Text: "256 (Max)", CallbackData: "a:tune:set:kcpWindow:256"},
+			},
+		}
+	case "piggybackAckMs":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_piggybackAckMs"})
+		title = "⏱ UBAH PIGGYBACK ACK WAIT (MS)"
+		desc = "Waktu tunggu singkat di luar lock agar KCP ACK langsung menumpang pada jawaban DNS pertama (rentang <b>0–20 ms</b>).\n\n" +
+			"• <code>0 ms</code> : Tanpa tunggu (beban worker paling ringan).\n" +
+			"• <code>10 ms</code> : Default v5.0 (memangkas RTT handshake &amp; ping).\n" +
+			"• <code>12–15 ms</code> : Maksimalkan ACK ikut di putaran pertama.\n\n" +
+			"Pilih tombol cepat atau ketik angka 0–20:"
+		rows = [][]tgButton{
+			{
+				{Text: "0 ms", CallbackData: "a:tune:set:piggybackAckMs:0"},
+				{Text: "5 ms", CallbackData: "a:tune:set:piggybackAckMs:5"},
+				{Text: "10 ms (v5.0)", CallbackData: "a:tune:set:piggybackAckMs:10"},
+			},
+			{
+				{Text: "12 ms", CallbackData: "a:tune:set:piggybackAckMs:12"},
+				{Text: "15 ms", CallbackData: "a:tune:set:piggybackAckMs:15"},
+				{Text: "20 ms", CallbackData: "a:tune:set:piggybackAckMs:20"},
+			},
+		}
+	case "kcpIntervalMs":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpIntervalMs"})
+		title = "🔁 UBAH KCP INTERVAL (MS)"
+		desc = "Interval tick internal KCP (rentang <b>10–40 ms</b>).\n\n" +
+			"• <code>10–15 ms</code> : Agresif (cocok untuk RTT sangat kecil).\n" +
+			"• <code>20 ms</code> : Default v5.0 &amp; sama dengan <code>hc-slowdns</code>.\n" +
+			"• <code>30–40 ms</code> : Hemat trafik di sinyal lemah.\n\n" +
+			"Pilih tombol cepat atau ketik angka 10–40:"
+		rows = [][]tgButton{
+			{
+				{Text: "10 ms", CallbackData: "a:tune:set:kcpIntervalMs:10"},
+				{Text: "15 ms", CallbackData: "a:tune:set:kcpIntervalMs:15"},
+				{Text: "20 ms (v5.0)", CallbackData: "a:tune:set:kcpIntervalMs:20"},
+			},
+			{
+				{Text: "30 ms", CallbackData: "a:tune:set:kcpIntervalMs:30"},
+				{Text: "40 ms", CallbackData: "a:tune:set:kcpIntervalMs:40"},
+			},
+		}
+	case "smuxFrameSize":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_smuxFrameSize"})
+		title = "📦 UBAH SMUX FRAME SIZE (BYTE)"
+		desc = "Ukuran chunk frame <code>smux</code> untuk sesi baru (rentang <b>1024–8192 B</b>).\n\n" +
+			"• <code>1024–2048 B</code> : Ping &amp; buka web paling responsif (default v5.0: 2048).\n" +
+			"• <code>4096–8192 B</code> : Unduhan file besar sedikit lebih efisien.\n\n" +
+			"Pilih tombol cepat atau ketik angka 1024–8192:"
+		rows = [][]tgButton{
+			{
+				{Text: "1024 (1 KB)", CallbackData: "a:tune:set:smuxFrameSize:1024"},
+				{Text: "2048 (2 KB v5.0)", CallbackData: "a:tune:set:smuxFrameSize:2048"},
+			},
+			{
+				{Text: "4096 (4 KB)", CallbackData: "a:tune:set:smuxFrameSize:4096"},
+				{Text: "8192 (8 KB)", CallbackData: "a:tune:set:smuxFrameSize:8192"},
+			},
+		}
+	default:
+		b.showAdminTuning(chatID, msgID, adminID, "")
+		return
+	}
+
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:tune"}})
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
@@ -435,6 +872,9 @@ func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
 			{
 				{Text: "📅 Ubah Masa Aktif", CallbackData: "a:gset:days"},
 				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "🛠 Tuning Performa & MTU", CallbackData: "a:tune"},
 			},
 			{
 				{Text: "🔄 Terapkan ke Semua Akun Aktif", CallbackData: "a:gapply"},
@@ -543,6 +983,7 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	var resp struct {
 		Domain     string        `json:"domain"`
 		Nameserver string        `json:"nameserver"`
+		AllPaused  bool          `json:"allPaused"`
 		Accounts   []AccountView `json:"accounts"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
@@ -555,7 +996,11 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 
 	var filtered []AccountView
 	activeCount := 0
+	enabledCount := 0
 	for _, a := range resp.Accounts {
+		if a.Enabled {
+			enabledCount++
+		}
 		if a.Status == "active" {
 			activeCount++
 		}
@@ -584,6 +1029,9 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>%s (%d)</b>\n", title, len(filtered)))
 	sb.WriteString(fmt.Sprintf("<i>Aktif: %d | Total di Server: %d | Hal %d/%d</i>\n", activeCount, len(resp.Accounts), page+1, totalPages))
+	if resp.AllPaused {
+		sb.WriteString("⏸ <b>Status Massal:</b> Semua akun sedang <b>DI-PAUSE</b> <i>(masa aktif dibekukan)</i>\n")
+	}
 	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
 
 	var rows [][]tgButton
@@ -649,9 +1097,16 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 	}
 
 	if len(resp.Accounts) > 0 {
-		rows = append(rows, []tgButton{
-			{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
-		})
+		bulkToggleBtn := tgButton{Text: "⏸ Nonaktifkan Semua (Pause)", CallbackData: "a:accall:off"}
+		if resp.AllPaused || enabledCount == 0 {
+			bulkToggleBtn = tgButton{Text: "▶️ Aktifkan Semua (Resume)", CallbackData: "a:accall:on"}
+		}
+		rows = append(rows,
+			[]tgButton{bulkToggleBtn},
+			[]tgButton{
+				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+			},
+		)
 	}
 	rows = append(rows, []tgButton{
 		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page)},
@@ -759,7 +1214,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		html.EscapeString(a.UUID),
 		ipText,
 		quotaBlock,
-		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
+		formatAccountExpiryWIB(a),
 		linkSection,
 	)
 
@@ -835,6 +1290,273 @@ func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, uuid string) {
 			},
 		},
 	)
+}
+
+
+// ==============================================================================
+// Bulk Pause / Resume All Accounts (Freeze & Restore Remaining Expiry)
+// ==============================================================================
+
+func (b *Bot) confirmBulkToggleAccounts(chatID, msgID int64, enable bool) {
+	var title, desc, btnLabel, cbOK string
+	if !enable {
+		title = "⏸ NONAKTIFKAN SEMUA AKUN (PAUSE)"
+		desc = "Tindakan ini akan:\n" +
+			"• Menonaktifkan <b>seluruh akun</b> di server dan memutus koneksi yang sedang aktif.\n" +
+			"• <b>Membekukan (pause) sisa masa aktif</b> setiap akun sehingga tidak berkurang selama dinonaktifkan.\n\n" +
+			"Saat nanti diaktifkan kembali, masa aktif akan dilanjutkan persis seperti sebelum di-pause. Lanjutkan?"
+		btnLabel = "⏸ Ya, Nonaktifkan Semua"
+		cbOK = "a:accall:off:yes"
+	} else {
+		title = "▶️ AKTIFKAN KEMBALI SEMUA AKUN (RESUME)"
+		desc = "Tindakan ini akan:\n" +
+			"• Mengaktifkan kembali <b>seluruh akun</b> di server.\n" +
+			"• <b>Melanjutkan sisa masa aktif</b> setiap akun persis seperti sebelum di-pause (tidak berkurang).\n\n" +
+			"Lanjutkan?"
+		btnLabel = "▶️ Ya, Aktifkan Semua"
+		cbOK = "a:accall:on:yes"
+	}
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: btnLabel, CallbackData: cbOK},
+				{Text: "❌ Batal", CallbackData: "a:accs:all:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, enable bool) {
+	var res struct {
+		Status    string `json:"status"`
+		Enabled   bool   `json:"enabled"`
+		Updated   int    `json:"updated"`
+		Kicked    int    `json:"kicked"`
+		AllPaused bool   `json:"allPaused"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/bulk/toggle", map[string]any{"enabled": enable}, &res); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal mengubah status semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:all:0"}}}},
+		)
+		return
+	}
+	var text string
+	listCB := "a:accs:active:0"
+	if !enable {
+		listCB = "a:accs:all:0"
+		text = fmt.Sprintf(
+			"⏸ <b>SEMUA AKUN DINONAKTIFKAN (PAUSED)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"• 🔑 Akun Di-pause : <b>%d akun</b>\n"+
+				"• ⚡ Sesi Diputus : <b>%d sesi</b>\n"+
+				"• 📅 Masa Aktif : <b>Dibekukan (tidak berkurang)</b>\n\n"+
+				"Tekan tombol <b>▶️ Aktifkan Semua (Resume)</b> di List Akun kapan saja untuk melanjutkan masa aktif.",
+			res.Updated, res.Kicked,
+		)
+	} else {
+		text = fmt.Sprintf(
+			"▶️ <b>SEMUA AKUN AKTIF KEMBALI (RESUMED)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"• 🔑 Akun Diaktifkan : <b>%d akun</b>\n"+
+				"• 📅 Masa Aktif : <b>Dilanjutkan utuh (tidak berkurang selama pause)</b>",
+			res.Updated,
+		)
+	}
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "📋 Lihat List Akun", CallbackData: listCB}},
+			{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+// ==============================================================================
+// Buat Akun Khusus Admin (Custom Limit IP, Kuota GB & Masa Aktif — Tanpa Global)
+// ==============================================================================
+
+func (b *Bot) promptAdminCreateName(chatID, msgID int64, adminID int64) {
+	b.setPending(adminID, PendingAction{Kind: "admin_create_name"})
+	text := "➕ <b>BUAT AKUN KHUSUS ADMIN (1/4)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Mode ini <b>tidak mengikuti Setting Global</b> — Anda bebas menentukan Limit IP, Kuota GB, dan Masa Aktif sendiri.\n\n" +
+		"<b>Langkah 1/4: Nama Akun</b>\n" +
+		"Ketik nama akun yang diinginkan lalu kirim, atau tekan <b>⚡ Nama Otomatis</b>.\n" +
+		"<i>Hanya huruf, angka, tanda hubung (-), atau garis bawah (_) tanpa spasi. Contoh: <code>vip01</code></i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateMaxIP(chatID, msgID int64, adminID int64, draftName string) {
+	b.setPending(adminID, PendingAction{
+		Kind:      "admin_create_ip",
+		DraftName: draftName,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (2/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n\n"+
+			"<b>Langkah 2/4: Limit IP / Perangkat</b>\n"+
+			"Ketik angka maksimal perangkat (<code>0</code> = Unlimited), atau pilih tombol cepat di bawah:",
+		nameShow,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "1 IP", CallbackData: "a:create:ip:1"},
+				{Text: "2 IP", CallbackData: "a:create:ip:2"},
+			},
+			{
+				{Text: "3 IP", CallbackData: "a:create:ip:3"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:ip:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateQuota(chatID, msgID int64, adminID int64, draftName string, maxIP int) {
+	b.setPending(adminID, PendingAction{
+		Kind:       "admin_create_quota",
+		DraftName:  draftName,
+		DraftMaxIP: maxIP,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (3/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n\n"+
+			"<b>Langkah 3/4: Limit Kuota Bandwidth (GB)</b>\n"+
+			"Ketik angka kuota dalam GB (contoh: <code>15</code>, <code>25.5</code>, atau <code>0</code> = Unlimited), atau pilih tombol cepat:",
+		nameShow, formatLimitIPText(maxIP),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "10 GB", CallbackData: "a:create:gb:10"},
+				{Text: "30 GB", CallbackData: "a:create:gb:30"},
+			},
+			{
+				{Text: "50 GB", CallbackData: "a:create:gb:50"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:gb:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminCreateDays(chatID, msgID int64, adminID int64, draftName string, maxIP int, quotaGB float64) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_create_days",
+		DraftName:    draftName,
+		DraftMaxIP:   maxIP,
+		DraftQuotaGB: quotaGB,
+	})
+	nameShow := "<i>Otomatis</i>"
+	if draftName != "" {
+		nameShow = "<code>" + html.EscapeString(draftName) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"➕ <b>BUAT AKUN KHUSUS ADMIN (4/4)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama Akun : %s\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n"+
+			"• 💾 Limit Kuota : <b>%s</b>\n\n"+
+			"<b>Langkah 4/4: Masa Aktif (Hari)</b>\n"+
+			"Ketik jumlah hari (contoh: <code>30</code>, atau <code>0</code> = Unlimited), atau pilih tombol cepat:",
+		nameShow, formatLimitIPText(maxIP), formatQuotaGBText(quotaGB),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "7 Hari", CallbackData: "a:create:days:7"},
+				{Text: "30 Hari", CallbackData: "a:create:days:30"},
+			},
+			{
+				{Text: "60 Hari", CallbackData: "a:create:days:60"},
+				{Text: "♾️ Unlimited", CallbackData: "a:create:days:0"},
+			},
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requestedName string, maxIP int, quotaGB float64, days int) {
+	name := sanitizeAccountName(requestedName)
+	if name == "" {
+		base := sanitizeAccountName(admin.Username)
+		if base == "" {
+			base = "adm"
+		}
+		if len(base) > 12 {
+			base = base[:12]
+		}
+		name = fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
+	}
+
+	var resp struct {
+		Domain      string      `json:"domain"`
+		Nameserver  string      `json:"nameserver"`
+		PublicKey   string      `json:"publicKey"`
+		HCDomain    string      `json:"hcDomain"`
+		HCPublicKey string      `json:"hcPublicKey"`
+		Account     AccountView `json:"account"`
+	}
+	err := b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+		"name":    name,
+		"days":    days,
+		"maxIP":   maxIP,
+		"quotaGB": quotaGB,
+	}, &resp)
+	if err != nil && requestedName == "" && strings.Contains(strings.ToLower(err.Error()), "exists") {
+		name = fmt.Sprintf("%s-%d", name[:minInt(len(name), 12)], time.Now().UnixNano()%100000)
+		err = b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+			"name":    name,
+			"days":    days,
+			"maxIP":   maxIP,
+			"quotaGB": quotaGB,
+		}, &resp)
+	}
+	if err != nil {
+		text := "❌ <b>Gagal Membuat Akun Khusus Admin</b>\n━━━━━━━━━━━━━━━━━━━━\n" +
+			"Alasan: <code>" + html.EscapeString(err.Error()) + "</code>"
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{{Text: "🔄 Coba Lagi", CallbackData: "a:create"}},
+				{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
+			},
+		}
+		b.renderScreen(chatID, msgID, text, kb)
+		return
+	}
+
+	if err := b.store.RecordAccountCreated(resp.Account.UUID, resp.Account.Name, admin, false); err != nil {
+		log.Printf("RecordAccountCreated(admin) error: %v", err)
+	}
+	defaultMode := "MAXMULTI_80"
+	if resp.PublicKey == "" {
+		defaultMode = b.cfg.DefaultQType
+	}
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
 }
 
 func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64) {
@@ -1373,6 +2095,73 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.clearPending(user.ID)
 		b.executeUserCreateAccount(chatID, 0, user, clean)
+
+	case "admin_tune_hcMTU", "admin_tune_udpCap", "admin_tune_kcpWindow", "admin_tune_piggybackAckMs", "admin_tune_kcpIntervalMs", "admin_tune_smuxFrameSize":
+		field := strings.TrimPrefix(act.Kind, "admin_tune_")
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		minV, maxV := 0, 0
+		switch field {
+		case "hcMTU":
+			minV, maxV = 512, 1400
+		case "udpCap":
+			minV, maxV = 512, 1232
+		case "kcpWindow":
+			minV, maxV = 32, 256
+		case "piggybackAckMs":
+			minV, maxV = 0, 20
+		case "kcpIntervalMs":
+			minV, maxV = 10, 40
+		case "smuxFrameSize":
+			minV, maxV = 1024, 8192
+		}
+		if err != nil || val < minV || val > maxV {
+			b.sendMessage(chatID,
+				fmt.Sprintf("⚠️ Nilai tidak valid. Masukkan angka bulat antara <b>%d</b> sampai <b>%d</b>.", minV, maxV),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdminTuning(chatID, 0, user.ID, map[string]any{field: val})
+
+	case "admin_create_name":
+		clean := sanitizeAccountName(text)
+		if len(clean) < 3 {
+			b.sendMessage(chatID, "⚠️ Nama akun minimal 3 karakter (huruf, angka, <code>-</code>, atau <code>_</code>). Ketik ulang atau tekan Nama Otomatis:",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+					{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
+					{{Text: "❌ Batal", CallbackData: "a:home"}},
+				}})
+			return
+		}
+		b.promptAdminCreateMaxIP(chatID, 0, user.ID, clean)
+
+	case "admin_create_ip":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 1024 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat 0–1024 untuk Limit IP (contoh: <code>2</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.promptAdminCreateQuota(chatID, 0, user.ID, act.DraftName, val)
+
+	case "admin_create_quota":
+		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val > 1048576 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka valid &gt;= 0 dalam GB (contoh: <code>10</code>, <code>25.5</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.promptAdminCreateDays(chatID, 0, user.ID, act.DraftName, act.DraftMaxIP, val)
+
+	case "admin_create_days":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 3650 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka hari 0–3650 (contoh: <code>30</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.executeAdminCreateAccount(chatID, 0, user, act.DraftName, act.DraftMaxIP, act.DraftQuotaGB, val)
 
 	case "admin_fsub_add":
 		parsedChatID, explicitURL, err := parseForceJoinInput(text)

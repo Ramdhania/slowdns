@@ -12,6 +12,6 @@
   "window": 8192,
   "maxSessions": 256,
   "maxStreams": 2048,
-  "workers": 16,
+  "workers": 32,
   "maxQPS": 50000
 }

@@ -7,7 +7,10 @@ HC_DIR="$CONFIG_DIR/hc"
 HC_KEY="$HC_DIR/server.key"
 HC_PUB="$HC_DIR/server.pub"
 HC_BIN=/usr/local/bin/dns-vless-hc-bin
+HC_ENV="$CONFIG_DIR/hc.env"
 HC_UNIT=/etc/systemd/system/dns-vless-hc.service
+HC_RELOAD_PATH=/etc/systemd/system/dns-vless-hc-reload.path
+HC_RELOAD_UNIT=/etc/systemd/system/dns-vless-hc-reload.service
 SRV_BIN=/usr/local/bin/dns-vless-server
 SRV_UNIT=dns-vless-server.service
 
@@ -89,6 +92,17 @@ do_install() {
     echo "==> Mempertahankan kunci HC yang sudah ada di $HC_DIR..."
   fi
 
+  # Pastikan file environment HC_MTU ada & dapat ditulis user dns-vless untuk edit live via Telegram
+  if [[ ! -s "$HC_ENV" ]]; then
+    printf 'HC_MTU=1232\n' > "$HC_ENV"
+  fi
+  if id dns-vless >/dev/null 2>&1; then
+    chown dns-vless:dns-vless "$HC_ENV"
+  fi
+  chmod 640 "$HC_ENV"
+
+  local systemctl_bin
+  systemctl_bin="$(command -v systemctl || echo /bin/systemctl)"
   local hc_domain="${HC_SUB}.${DOMAIN}"
   echo "==> Menulis service $HC_UNIT ($hc_domain -> $HC_RELAY -> $HC_VLESS)..."
   cat > "$HC_UNIT" <<EOF
@@ -96,11 +110,14 @@ do_install() {
 Description=HTTP Custom SlowDNS Relay Backend (loopback only)
 After=network-online.target $SRV_UNIT
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=$HC_DIR
-ExecStart=$HC_BIN -udp $HC_RELAY -privkey-file $HC_KEY $hc_domain $HC_VLESS
+Environment=HC_MTU=1232
+EnvironmentFile=-$HC_ENV
+ExecStart=$HC_BIN -udp $HC_RELAY -mtu \${HC_MTU} -privkey-file $HC_KEY $hc_domain $HC_VLESS
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=65536
@@ -109,6 +126,30 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
   chmod 644 "$HC_UNIT"
+
+  cat > "$HC_RELOAD_UNIT" <<EOF
+[Unit]
+Description=Reload HTTP Custom SlowDNS after MTU update
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=$systemctl_bin try-restart dns-vless-hc.service
+EOF
+  chmod 644 "$HC_RELOAD_UNIT"
+
+  cat > "$HC_RELOAD_PATH" <<EOF
+[Unit]
+Description=Watch HTTP Custom MTU config ($HC_ENV)
+
+[Path]
+PathModified=$HC_ENV
+Unit=dns-vless-hc-reload.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$HC_RELOAD_PATH"
   systemctl daemon-reload
 
   echo "==> Mengaktifkan HC Relay & VLESS Loopback di $CONFIG..."
@@ -137,6 +178,7 @@ PY
   mv -f "$tmp_cfg" "$CONFIG"
 
   systemctl enable dns-vless-hc.service >/dev/null 2>&1 || true
+  systemctl enable --now dns-vless-hc-reload.path >/dev/null 2>&1 || true
   if ! systemctl restart dns-vless-hc.service; then
     echo "PERINGATAN: dns-vless-hc gagal start. Memulihkan $CONFIG agar server utama tetap aman..." >&2
     install -o root -g dns-vless -m 640 "$backup_cfg" "$CONFIG"
@@ -170,15 +212,15 @@ PY
   printf 'Setelan Server VLESS di HTTP Custom:\n'
   printf '  Alamat:Port  : %s:80 (Keamanan mati) atau %s:443 (Keamanan TLS)\n' "$NAMESERVER" "$NAMESERVER"
   printf '  UUID         : (sama dengan akun VLESS di Bot Telegram Anda)\n'
-  printf '  Transport    : RAW (none) atau WS (Path: /vless)\n'
+  printf '  Transport    : WS (Path: /vless?ed=2048) atau RAW (none)\n'
   printf '============================================================\n'
 }
 
 do_uninstall() {
   require_root
-  systemctl stop dns-vless-hc.service 2>/dev/null || true
-  systemctl disable dns-vless-hc.service 2>/dev/null || true
-  rm -f "$HC_UNIT"
+  systemctl stop dns-vless-hc-reload.path dns-vless-hc.service 2>/dev/null || true
+  systemctl disable dns-vless-hc-reload.path dns-vless-hc.service 2>/dev/null || true
+  rm -f "$HC_UNIT" "$HC_RELOAD_PATH" "$HC_RELOAD_UNIT"
   systemctl daemon-reload
 
   if [[ -f "$CONFIG" ]]; then
@@ -213,6 +255,7 @@ do_status() {
   read_cfg_meta
   echo "HC Domain    : ${HC_SUB}.${DOMAIN}"
   echo "HC Relay     : ${HC_RELAY} -> VLESS ${HC_VLESS}"
+  if [[ -f "$HC_ENV" ]]; then echo "HC Env       : $(tr '\n' ' ' < "$HC_ENV")"; fi
   if [[ -f "$HC_PUB" ]]; then
     echo "HC PubKey    : $(cat "$HC_PUB")"
   else

@@ -50,6 +50,8 @@ def req(method, path, payload=None):
 try:
     if action == "stats":
         print(json.dumps(req("GET", "/api/status"), indent=2))
+    elif action == "tuning":
+        print(json.dumps(req("GET", "/api/tuning"), indent=2))
     elif action == "user-list":
         data = req("GET", "/api/accounts")
         accs = data.get("accounts", [])
@@ -185,7 +187,7 @@ PY
   if ! systemctl is-active --quiet "$SERVICE";then cp "$BACKUP" "$CONFIG";chown root:dns-vless "$CONFIG";chmod 640 "$CONFIG";systemctl restart "$SERVICE" || true;echo 'Service gagal; konfigurasi lama dipulihkan.' >&2;exit 1;fi
   echo "Tuning $MODE aktif."
   ;;
- stats|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+ stats|tuning|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
  bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
@@ -194,7 +196,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | update | ssl [--force] | stats | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
+  Server : status | log | restart | update | ssl [--force] | stats | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune balanced|fast
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

@@ -104,3 +104,49 @@ for rule in "${RULES[@]}"; do
       -m comment --comment dns-vless-notrack -j CT --notrack 2>/dev/null || true
   fi
 done
+
+# Deteksi port loopback HC Relay (misal 127.0.0.1:5353) agar jalur internal HC
+# juga bebas dari tabel nf_conntrack kernel pada beban tinggi.
+mapfile -t HC_LO_PORTS < <(python3 - "$CONFIG" <<'PY'
+import json, sys
+
+cfg_path = sys.argv[1]
+try:
+    with open(cfg_path) as f:
+        c = json.load(f)
+except Exception:
+    sys.exit(0)
+
+seen = set()
+val = (c.get("hcRelayTarget") or "").strip()
+if ":" in val:
+    ip, port = val.rsplit(":", 1)
+    if ip.startswith("127.") and port.isdigit() and port not in seen:
+        seen.add(port)
+        print(port)
+PY
+)
+
+for hc_port in "${HC_LO_PORTS[@]}"; do
+  [[ -n "$hc_port" ]] || continue
+  if [[ "$ACTION" == "start" ]]; then
+    for dir in "--dport" "--sport"; do
+      iptables -w 5 -t raw -C PREROUTING -i lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || \
+      iptables -w 5 -t raw -I PREROUTING 1 -i lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+
+      iptables -w 5 -t raw -C OUTPUT -o lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || \
+      iptables -w 5 -t raw -I OUTPUT 1 -o lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+    done
+  else
+    for dir in "--dport" "--sport"; do
+      iptables -w 5 -t raw -D PREROUTING -i lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+      iptables -w 5 -t raw -D OUTPUT -o lo -p udp "$dir" "$hc_port" \
+        -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
+    done
+  fi
+done

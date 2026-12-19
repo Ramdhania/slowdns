@@ -1,0 +1,340 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+func (s *Server) newAPIServer() *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", s.withAPIAuth(s.handleAPIStatus))
+	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
+	mux.HandleFunc("/api/restore", s.withAPIAuth(s.handleAPIRestore))
+	mux.HandleFunc("/api/bulk/limit", s.withAPIAuth(s.handleAPIBulkLimit))
+	mux.HandleFunc("/api/accounts", s.withAPIAuth(s.handleAPIAccounts))
+	mux.HandleFunc("/api/accounts/", s.withAPIAuth(s.handleAPIAccountItem))
+
+	return &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+}
+
+func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.APIToken != "" {
+			token := r.Header.Get("X-API-Token")
+			if token == "" {
+				if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+					token = strings.TrimPrefix(auth, "Bearer ")
+				}
+			}
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.APIToken)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	totalAcc, activeAcc, onlineSess := s.accounts.Stats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":         s.cfg.Domain,
+		"nameserver":     s.cfg.Nameserver,
+		"publicKey":      s.PublicKeyHex(),
+		"hcDomain":       s.HCDomain(),
+		"hcPublicKey":    s.HCPublicKeyHex(),
+		"listen":         s.Addr(),
+		"altListen":      s.AltAddr(),
+		"maxSessions":    s.cfg.MaxSessions,
+		"totalAccounts":  totalAcc,
+		"activeAccounts": activeAcc,
+		"onlineSessions": onlineSess,
+		"diagnostics":    s.Diagnostics(),
+		"stats":          s.Snapshot(),
+	})
+}
+
+func (s *Server) handleAPIBulkLimit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		MaxIP   *int     `json:"maxIP"`
+		QuotaGB *float64 `json:"quotaGB"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	updated, err := s.accounts.UpdateAllLimits(req.MaxIP, req.QuotaGB)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "updated": updated})
+}
+
+func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"domain":      s.cfg.Domain,
+			"nameserver":  s.cfg.Nameserver,
+			"publicKey":   s.PublicKeyHex(),
+			"hcDomain":    s.HCDomain(),
+			"hcPublicKey": s.HCPublicKeyHex(),
+			"accounts":    s.accounts.ListAccounts(),
+		})
+	case http.MethodPost:
+		var req struct {
+			Name    string  `json:"name"`
+			UUID    string  `json:"uuid"`
+			Days    int     `json:"days"`
+			MaxIP   int     `json:"maxIP"`
+			QuotaGB float64 `json:"quotaGB"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		view, err := s.accounts.CreateAccount(req.Name, req.UUID, req.Days, req.MaxIP, req.QuotaGB)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, ErrAccountExists) {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"domain":      s.cfg.Domain,
+			"nameserver":  s.cfg.Nameserver,
+			"publicKey":   s.PublicKeyHex(),
+			"hcDomain":    s.HCDomain(),
+			"hcPublicKey": s.HCPublicKeyHex(),
+			"account":     view,
+		})
+	case http.MethodDelete:
+		deleted, err := s.accounts.DeleteAllAccounts()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted_all", "deleted": deleted})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleAPIAccountItem(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/accounts/")
+	if trimmed == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing account identifier"})
+		return
+	}
+
+	parts := strings.Split(trimmed, "/")
+	id, err := url.PathUnescape(parts[0])
+	if err != nil || id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid account identifier"})
+		return
+	}
+
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			view, err := s.accounts.GetAccount(id)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"domain":      s.cfg.Domain,
+				"nameserver":  s.cfg.Nameserver,
+				"publicKey":   s.PublicKeyHex(),
+				"hcDomain":    s.HCDomain(),
+				"hcPublicKey": s.HCPublicKeyHex(),
+				"account":     view,
+			})
+		case http.MethodDelete:
+			if err := s.accounts.DeleteAccount(id); err != nil {
+				code := http.StatusInternalServerError
+				if errors.Is(err, ErrAccountNotFound) {
+					code = http.StatusNotFound
+				}
+				writeJSON(w, code, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+		return
+	}
+
+	if len(parts) != 2 || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid endpoint or method"})
+		return
+	}
+
+	action := parts[1]
+	switch action {
+	case "renew":
+		var req struct {
+			Days int `json:"days"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		view, err := s.accounts.RenewAccount(id, req.Days)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": view})
+
+	case "limit":
+		var req struct {
+			MaxIP   *int     `json:"maxIP"`
+			QuotaGB *float64 `json:"quotaGB"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		view, err := s.accounts.UpdateLimits(id, req.MaxIP, req.QuotaGB)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": view})
+
+	case "add-quota":
+		var req struct {
+			AddGB float64 `json:"addGB"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		view, err := s.accounts.AddQuotaGB(id, req.AddGB)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": view})
+
+	case "reset":
+		view, err := s.accounts.ResetQuota(id)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": view})
+
+	case "toggle":
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		view, err := s.accounts.SetEnabled(id, req.Enabled)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": view})
+
+	case "kick":
+		kicked, err := s.accounts.KickByIdentifier(id)
+		if err != nil {
+			writeAccountErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "kicked", "sessionsClosed": kicked})
+
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
+	}
+}
+
+func writeAccountErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrAccountNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) handleAPIBackup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":     s.cfg.Domain,
+		"nameserver": s.cfg.Nameserver,
+		"publicKey":  s.PublicKeyHex(),
+		"exportedAt": time.Now().UTC(),
+		"accounts":   s.accounts.ExportRecords(),
+	})
+}
+
+func (s *Server) handleAPIRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+	var req struct {
+		Accounts []AccountRecord `json:"accounts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if req.Accounts == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing accounts array"})
+		return
+	}
+	restored, err := s.accounts.RestoreRecords(req.Accounts)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "restored",
+		"restored": restored,
+	})
+}

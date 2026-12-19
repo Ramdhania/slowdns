@@ -1,0 +1,1685 @@
+package main
+
+import (
+	"fmt"
+	"html"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const pageSize = 6
+
+func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	cfg := b.store.Settings()
+	totalUsers := b.store.TotalUsers(b.admins)
+
+	var st struct {
+		Domain         string           `json:"domain"`
+		Nameserver     string           `json:"nameserver"`
+		MaxSessions    int              `json:"maxSessions"`
+		TotalAccounts  int64            `json:"totalAccounts"`
+		ActiveAccounts int64            `json:"activeAccounts"`
+		OnlineSessions int64            `json:"onlineSessions"`
+		Stats          map[string]int64 `json:"stats"`
+	}
+	serverLine := "🔴 Server API Offline"
+	accLine := "-"
+	sessLine := "-"
+	if err := b.callAPI(http.MethodGet, "/api/status", nil, &st); err == nil {
+		serverLine = fmt.Sprintf("🟢 Online (<code>%s</code>)", html.EscapeString(st.Domain))
+		accLine = fmt.Sprintf("<b>%d aktif</b> / %d total", st.ActiveAccounts, st.TotalAccounts)
+		sessLine = fmt.Sprintf("<b>%d</b> / %d", st.OnlineSessions, st.MaxSessions)
+	}
+
+	text := fmt.Sprintf(
+		"🛠 <b>ADMIN PANEL DNS-VLESS</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📡 Server : %s\n"+
+			"• 👥 Total User Bot : <b>%d user</b>\n"+
+			"• 🔑 Akun VPN : %s\n"+
+			"• ⚡ Sesi Online : %s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"🔐 <b>Kontrol Akses Bot</b>\n"+
+			"• Akses Publik : <b>%s</b>\n"+
+			"• Wajib Join : <b>%s</b>\n"+
+			"• 💬 Chat Admin : <b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"⚙️ <b>Setting Global Aktif</b>\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n"+
+			"• 💾 Limit Kuota : <b>%s</b>\n"+
+			"• 📅 Masa Aktif : <b>%s</b>\n"+
+			"• 🎟 Default Slot User : <b>%d akun / ID</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Pilih menu pengelolaan di bawah:",
+		serverLine,
+		totalUsers,
+		accLine,
+		sessLine,
+		formatPublicAccessBadge(cfg),
+		formatForceJoinBadge(cfg),
+		formatAdminContactBadge(cfg),
+		formatLimitIPText(cfg.MaxIP),
+		formatQuotaGBText(cfg.QuotaGB),
+		formatDaysText(cfg.Days),
+		cfg.DefaultUserSlots,
+	)
+
+	accessBtnLabel := "🟢 Akses Bot: ON"
+	if !cfg.IsPublicAccess() {
+		accessBtnLabel = "🔴 Akses Bot: OFF"
+	}
+	fsubBtnLabel := fmt.Sprintf("📣 Wajib Join (%d)", len(cfg.ForceJoinChannels))
+	if cfg.IsForceJoinEffective() {
+		fsubBtnLabel = fmt.Sprintf("📣 Wajib Join: ON (%d)", len(cfg.ForceJoinChannels))
+	}
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: accessBtnLabel, CallbackData: "a:togglepub"},
+				{Text: fsubBtnLabel, CallbackData: "a:fsub:0"},
+			},
+			{
+				{Text: "📋 List Akun", CallbackData: "a:accs:active:0"},
+				{Text: "👥 Kelola User", CallbackData: "a:users:0"},
+			},
+			{
+				{Text: "⚙️ Setting Global", CallbackData: "a:global"},
+				{Text: "📢 Broadcast", CallbackData: "a:bc"},
+			},
+			{
+				{Text: "🎁 +Kuota Semua User", CallbackData: "a:uaddall"},
+				{Text: "📊 Status Server", CallbackData: "a:status"},
+			},
+			{
+				{Text: "💾 Backup & Restore", CallbackData: "a:backup"},
+				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+			},
+			{
+				{Text: "➕ Buat Akun (Admin)", CallbackData: "u:create"},
+				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
+				{Text: "🔄 Refresh", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+// ==============================================================================
+// Force Join (Wajib Join Multi Channel / Grup)
+// ==============================================================================
+
+func (b *Bot) showAdminForceJoin(chatID, msgID int64, adminID int64, page int) {
+	b.clearPending(adminID)
+	cfg := b.store.Settings()
+	channels := cfg.ForceJoinChannels
+
+	totalPages := (len(channels) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+	if page < 0 {
+		page = 0
+	}
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+
+	toggleState := "🔴 OFF"
+	if cfg.ForceJoinEnabled {
+		toggleState = "🟢 ON"
+	}
+	effectiveState := "⚪ NONAKTIF"
+	if cfg.IsForceJoinEffective() {
+		effectiveState = fmt.Sprintf("🟢 AKTIF (%d wajib join)", len(channels))
+	} else if cfg.ForceJoinEnabled && len(channels) == 0 {
+		effectiveState = "🟡 DIANGGAP OFF (belum ada channel/grup)"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("📣 <b>PENGATURAN WAJIB JOIN CHANNEL / GRUP</b>\n")
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString(fmt.Sprintf("• 🔘 Saklar Admin : <b>%s</b>\n", toggleState))
+	sb.WriteString(fmt.Sprintf("• 📡 Status Efektif : <b>%s</b>\n", effectiveState))
+	sb.WriteString(fmt.Sprintf("• 📋 Total Channel/Grup : <b>%d</b>\n", len(channels)))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+
+	if len(channels) == 0 {
+		sb.WriteString("<i>Belum ada channel/grup yang ditambahkan.</i>\n")
+		sb.WriteString("<i>Catatan: Jika status ON namun daftar kosong, fitur otomatis dianggap OFF.</i>\n")
+	} else {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(channels) {
+			end = len(channels)
+		}
+		for i := start; i < end; i++ {
+			ch := channels[i]
+			sb.WriteString(fmt.Sprintf("%d. <b>%s</b>\n   🆔 <code>%s</code>\n   🔗 %s\n",
+				i+1, html.EscapeString(ch.Title), html.EscapeString(ch.ChatID), html.EscapeString(ch.URL)))
+		}
+	}
+
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString("<i>Tips: Pastikan bot sudah dijadikan <b>Admin</b> di setiap channel/grup agar pengecekan join berjalan akurat.</i>")
+
+	toggleBtnText := "🟢 Aktifkan Wajib Join"
+	if cfg.ForceJoinEnabled {
+		toggleBtnText = "🔴 Matikan Wajib Join"
+	}
+
+	rows := [][]tgButton{
+		{
+			{Text: toggleBtnText, CallbackData: "a:fsub:tog"},
+			{Text: "➕ Tambah Channel/Grup", CallbackData: "a:fsub:add"},
+		},
+	}
+
+	if len(channels) > 0 {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(channels) {
+			end = len(channels)
+		}
+		for i := start; i < end; i++ {
+			ch := channels[i]
+			title := ch.Title
+			if len([]rune(title)) > 24 {
+				title = string([]rune(title)[:24]) + "…"
+			}
+			rows = append(rows, []tgButton{
+				{Text: "🗑 Hapus: " + title, CallbackData: "a:fsub:del:" + ch.ID},
+			})
+		}
+	}
+
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "⬅️ Prev", CallbackData: fmt.Sprintf("a:fsub:%d", page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next ➡️", CallbackData: fmt.Sprintf("a:fsub:%d", page+1)})
+		}
+		rows = append(rows, nav)
+	}
+
+	if len(channels) > 0 {
+		rows = append(rows, []tgButton{
+			{Text: "🧹 Hapus Semua Channel/Grup", CallbackData: "a:fsub:clear"},
+		})
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:fsub:%d", page)},
+		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+	})
+
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) promptAdminAddForceJoin(chatID, msgID int64, adminID int64) {
+	b.setPending(adminID, PendingAction{Kind: "admin_fsub_add"})
+	text := "➕ <b>TAMBAH CHANNEL / GRUP WAJIB JOIN</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Kirim salah satu format berikut:\n\n" +
+		"<b>1. Channel/Grup Publik:</b>\n" +
+		"• <code>@namachannel</code>\n" +
+		"• <code>https://t.me/namachannel</code>\n\n" +
+		"<b>2. Channel/Grup Privat:</b>\n" +
+		"• <code>-1001234567890 https://t.me/+LinkInvite</code>\n" +
+		"• atau cukup <code>-1001234567890</code> (jika bot sudah jadi admin &amp; punya invite link)\n\n" +
+		"<i>Pastikan bot sudah masuk sebagai <b>Admin</b> di channel/grup tersebut.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:fsub:0"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmClearForceJoin(chatID, msgID int64) {
+	text := "🧹 <b>HAPUS SEMUA CHANNEL / GRUP WAJIB JOIN?</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Seluruh daftar channel/grup wajib join akan dikosongkan dan fitur wajib join akan otomatis dianggap OFF.\n\n" +
+		"Lanjutkan?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Hapus Semua", CallbackData: "a:fsub:clearok"},
+				{Text: "❌ Batal", CallbackData: "a:fsub:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func parseForceJoinInput(raw string) (chatID string, explicitURL string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", fmt.Errorf("input kosong")
+	}
+
+	// Dukungan pemisah "|" atau spasi untuk format privat: "-100123456 https://t.me/+xxx"
+	var parts []string
+	if strings.Contains(raw, "|") {
+		for _, p := range strings.Split(raw, "|") {
+			if t := strings.TrimSpace(p); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	} else {
+		parts = strings.Fields(raw)
+	}
+	if len(parts) == 0 {
+		return "", "", fmt.Errorf("format tidak dikenali")
+	}
+
+	first := parts[0]
+	if len(parts) >= 2 {
+		explicitURL = strings.TrimSpace(parts[1])
+		if !strings.HasPrefix(explicitURL, "https://") && !strings.HasPrefix(explicitURL, "http://") {
+			if strings.HasPrefix(explicitURL, "t.me/") {
+				explicitURL = "https://" + explicitURL
+			} else {
+				return "", "", fmt.Errorf("link invite harus diawali https://t.me/...")
+			}
+		}
+	}
+
+	// Kasus 1: numeric chat ID (-100xxxxxxxxxx)
+	if _, errNum := strconv.ParseInt(first, 10, 64); errNum == nil {
+		return first, explicitURL, nil
+	}
+
+	// Kasus 2: @username
+	if strings.HasPrefix(first, "@") {
+		uname := strings.TrimPrefix(first, "@")
+		if uname == "" || strings.ContainsAny(uname, " /?") {
+			return "", "", fmt.Errorf("username channel/grup tidak valid")
+		}
+		if explicitURL == "" {
+			explicitURL = "https://t.me/" + uname
+		}
+		return "@" + uname, explicitURL, nil
+	}
+
+	// Kasus 3: https://t.me/username atau t.me/username
+	lower := strings.ToLower(first)
+	if strings.HasPrefix(lower, "https://t.me/") || strings.HasPrefix(lower, "http://t.me/") || strings.HasPrefix(lower, "t.me/") {
+		trimmed := first
+		trimmed = strings.TrimPrefix(trimmed, "https://")
+		trimmed = strings.TrimPrefix(trimmed, "http://")
+		trimmed = strings.TrimPrefix(trimmed, "t.me/")
+		trimmed = strings.TrimPrefix(trimmed, "T.ME/")
+		trimmed = strings.SplitN(trimmed, "?", 2)[0]
+		trimmed = strings.Trim(trimmed, "/")
+		if trimmed == "" || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(strings.ToLower(trimmed), "joinchat/") {
+			return "", "", fmt.Errorf("untuk channel/grup privat, kirim format: <code>-100ID_CHAT https://t.me/+LinkInvite</code>")
+		}
+		return "@" + trimmed, "https://t.me/" + trimmed, nil
+	}
+
+	return "", "", fmt.Errorf("format tidak valid. Gunakan <code>@username</code>, <code>https://t.me/username</code>, atau <code>-100ID https://t.me/+invite</code>")
+}
+
+func (b *Bot) showAdminStatus(chatID, msgID int64) {
+	var resp struct {
+		Domain         string           `json:"domain"`
+		Nameserver     string           `json:"nameserver"`
+		PublicKey      string           `json:"publicKey"`
+		HCDomain       string           `json:"hcDomain"`
+		HCPublicKey    string           `json:"hcPublicKey"`
+		MaxSessions    int              `json:"maxSessions"`
+		TotalAccounts  int64            `json:"totalAccounts"`
+		ActiveAccounts int64            `json:"activeAccounts"`
+		OnlineSessions int64            `json:"onlineSessions"`
+		Stats          map[string]int64 `json:"stats"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/status", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat status server:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+	txGB := float64(resp.Stats["txBytes"]) / float64(1024*1024*1024)
+	rxGB := float64(resp.Stats["rxBytes"]) / float64(1024*1024*1024)
+	pubLine := "⚪ Nonaktif (Mode 2 saja)"
+	if resp.PublicKey != "" {
+		pubLine = "<code>" + html.EscapeString(resp.PublicKey) + "</code>"
+	}
+	text := fmt.Sprintf(
+		"📊 <b>STATISTIK SERVER REAL-TIME</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🌍 Domain : <code>%s</code>\n"+
+			"• 🧭 Nameserver : <code>%s</code>\n"+
+			"• 🔐 Public Key : %s\n"+
+			"• 🔑 Akun : <b>%d aktif</b> / %d total\n"+
+			"• ⚡ Sesi Online : <b>%d</b> / %d\n"+
+			"• 👥 User Telegram : <b>%d</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• ⬆️ Upload (TX) : <b>%.3f GB</b>\n"+
+			"• ⬇️ Download (RX) : <b>%.3f GB</b>\n"+
+			"• 📡 DNS Queries : <b>%d</b> (Answers: %d)\n"+
+			"• 🔐 Noise Sesi : OK <b>%d</b> | Fail <b>%d</b>\n"+
+			"• 🌐 TLS / WS : TLS <b>%d</b> (Fail %d) | WS <b>%d</b>\n"+
+			"• ✅ Auth OK : <b>%d</b> | ❌ Fail : <b>%d</b>\n"+
+			"• 🚫 Limit Reject : <b>%d</b> | 🟠 Kuota Habis : <b>%d</b>%s",
+		html.EscapeString(resp.Domain),
+		html.EscapeString(resp.Nameserver),
+		pubLine,
+		resp.ActiveAccounts, resp.TotalAccounts,
+		resp.OnlineSessions, resp.MaxSessions,
+		b.store.TotalUsers(b.admins),
+		txGB, rxGB,
+		resp.Stats["dnsQueries"], resp.Stats["dnsAnswers"],
+		resp.Stats["noiseSessionsOK"], resp.Stats["noiseSessionsFailed"],
+		resp.Stats["tlsStreams"], resp.Stats["tlsFailed"], resp.Stats["wsStreams"],
+		resp.Stats["authenticatedStreams"], resp.Stats["authFailed"],
+		resp.Stats["limitRejected"], resp.Stats["quotaExceeded"],
+		func() string {
+			if resp.HCDomain == "" {
+				return ""
+			}
+			return fmt.Sprintf("\n• 📱 HC Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
+				html.EscapeString(resp.HCDomain), resp.Stats["hcRelayQueries"], resp.Stats["hcRelayAnswers"], resp.Stats["hcRelayDrops"])
+		}(),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🔄 Refresh", CallbackData: "a:status"},
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminGlobalSettings(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	cfg := b.store.Settings()
+	text := fmt.Sprintf(
+		"⚙️ <b>SETTING GLOBAL AKUN</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Pengaturan ini otomatis berlaku &amp; ditampilkan saat user membuat akun baru:\n\n"+
+			"• 🌐 Limit IP Global : <b>%s</b>\n"+
+			"• 💾 Kuota Global : <b>%s</b>\n"+
+			"• 📅 Masa Aktif Global : <b>%s</b>\n"+
+			"• 🎟 Default Kuota Buat Akun : <b>%d akun / ID Tele</b>\n"+
+			"• 💬 Kontak Chat Admin : <b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<i>Catatan: Anda juga bisa menerapkan Limit IP &amp; Kuota GB global ini ke seluruh akun yang sudah ada sekaligus.</i>",
+		formatLimitIPText(cfg.MaxIP),
+		formatQuotaGBText(cfg.QuotaGB),
+		formatDaysText(cfg.Days),
+		cfg.DefaultUserSlots,
+		formatAdminContactBadge(cfg),
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🌐 Ubah Limit IP", CallbackData: "a:gset:ip"},
+				{Text: "💾 Ubah Kuota GB", CallbackData: "a:gset:quota"},
+			},
+			{
+				{Text: "📅 Ubah Masa Aktif", CallbackData: "a:gset:days"},
+				{Text: "💬 Set Chat Admin", CallbackData: "a:gset:contact"},
+			},
+			{
+				{Text: "🔄 Terapkan ke Semua Akun Aktif", CallbackData: "a:gapply"},
+			},
+			{
+				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptGlobalSetting(chatID, msgID int64, adminID int64, field string) {
+	var title, desc string
+	switch field {
+	case "ip":
+		b.setPending(adminID, PendingAction{Kind: "admin_set_ip"})
+		title = "🌐 UBAH LIMIT IP GLOBAL"
+		desc = "Kirim angka maksimal perangkat/IP per akun.\nContoh: <code>2</code> (kirim <code>0</code> untuk Unlimited)"
+	case "quota":
+		b.setPending(adminID, PendingAction{Kind: "admin_set_quota"})
+		title = "💾 UBAH KUOTA GLOBAL (GB)"
+		desc = "Kirim jumlah kuota bandwidth dalam GB.\nContoh: <code>10</code> atau <code>25.5</code> (kirim <code>0</code> untuk Unlimited)"
+	case "days":
+		b.setPending(adminID, PendingAction{Kind: "admin_set_days"})
+		title = "📅 UBAH MASA AKTIF GLOBAL (HARI)"
+		desc = "Kirim masa aktif akun dalam hari.\nContoh: <code>30</code> (kirim <code>0</code> untuk Unlimited)"
+	case "contact":
+		cfg := b.store.Settings()
+		b.setPending(adminID, PendingAction{Kind: "admin_set_contact"})
+		title = "💬 SET KONTAK CHAT ADMIN"
+		desc = fmt.Sprintf(
+			"Kontak saat ini : <b>%s</b>\n\n"+
+				"Kirim <b>username</b> atau <b>link Telegram</b> akun admin yang akan otomatis dibuka saat user menekan tombol <b>💬 Chat Admin</b>:\n"+
+				"• Contoh username : <code>@Ramadhann121</code> atau <code>Ramadhann121</code>\n"+
+				"• Contoh link : <code>https://t.me/Ramadhann121</code>",
+			formatAdminContactBadge(cfg),
+		)
+	default:
+		return
+	}
+
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	var rows [][]tgButton
+	if field == "contact" && strings.TrimSpace(b.store.Settings().AdminContactURL) != "" {
+		rows = append(rows, []tgButton{{Text: "🗑 Hapus Kontak Admin", CallbackData: "a:gset:contact:clear"}})
+	}
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:global"}})
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) confirmApplyGlobalToAll(chatID, msgID int64) {
+	cfg := b.store.Settings()
+	text := fmt.Sprintf(
+		"🔄 <b>TERAPKAN KE SEMUA AKUN?</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Semua akun yang sudah ada di server akan diubah menjadi:\n"+
+			"• 🌐 Limit IP : <b>%s</b>\n"+
+			"• 💾 Limit Kuota : <b>%s</b>\n\n"+
+			"Lanjutkan?",
+		formatLimitIPText(cfg.MaxIP),
+		formatQuotaGBText(cfg.QuotaGB),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Terapkan", CallbackData: "a:gapply:yes"},
+				{Text: "❌ Batal", CallbackData: "a:global"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeApplyGlobalToAll(chatID, msgID int64) {
+	cfg := b.store.Settings()
+	var res struct {
+		Updated int `json:"updated"`
+	}
+	err := b.callAPI(http.MethodPost, "/api/bulk/limit", map[string]any{
+		"maxIP":   cfg.MaxIP,
+		"quotaGB": cfg.QuotaGB,
+	}, &res)
+	if err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal menerapkan ke semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Setting Global", CallbackData: "a:global"}}}},
+		)
+		return
+	}
+	text := fmt.Sprintf(
+		"✅ <b>Berhasil Diterapkan!</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+			"Sebanyak <b>%d akun</b> telah diperbarui ke Limit IP <b>%s</b> &amp; Kuota <b>%s</b>.",
+		res.Updated, formatLimitIPText(cfg.MaxIP), formatQuotaGBText(cfg.QuotaGB),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "⚙️ Setting Global", CallbackData: "a:global"}},
+			{{Text: "🔙 Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int) {
+	var resp struct {
+		Domain     string        `json:"domain"`
+		Nameserver string        `json:"nameserver"`
+		Accounts   []AccountView `json:"accounts"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat daftar akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+
+	var filtered []AccountView
+	activeCount := 0
+	for _, a := range resp.Accounts {
+		if a.Status == "active" {
+			activeCount++
+		}
+		if filter == "active" && a.Status != "active" {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+
+	totalPages := (len(filtered) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+	if page < 0 {
+		page = 0
+	}
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+
+	title := "📋 LIST AKUN AKTIF"
+	if filter == "all" {
+		title = "📋 LIST SEMUA AKUN"
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("<b>%s (%d)</b>\n", title, len(filtered)))
+	sb.WriteString(fmt.Sprintf("<i>Aktif: %d | Total di Server: %d | Hal %d/%d</i>\n", activeCount, len(resp.Accounts), page+1, totalPages))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+
+	var rows [][]tgButton
+	activeBtn := "🟢 Aktif"
+	allBtn := "📋 Semua"
+	if filter == "active" {
+		activeBtn = "✅ Aktif"
+	} else {
+		allBtn = "✅ Semua"
+	}
+	rows = append(rows, []tgButton{
+		{Text: activeBtn, CallbackData: "a:accs:active:0"},
+		{Text: allBtn, CallbackData: "a:accs:all:0"},
+	})
+
+	if len(filtered) == 0 {
+		sb.WriteString("Belum ada akun pada kategori ini.\n")
+	} else {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		for i := start; i < end; i++ {
+			a := filtered[i]
+			ownerInfo := "Admin/CLI"
+			ownerPlain := "Admin"
+			if ow, ok := b.store.GetOwner(a.UUID); ok {
+				ownerInfo = fmt.Sprintf("%s (<code>%d</code>)", formatUserHandle(ow.OwnerUsername, ow.OwnerFirstName, ow.OwnerID), ow.OwnerID)
+				ownerPlain = formatOwnerLabelPlain(ow.OwnerUsername, ow.OwnerFirstName, ow.OwnerID)
+			}
+			quotaStr := fmt.Sprintf("%.2f GB / Unlim", a.UsedGB)
+			if a.QuotaBytes > 0 {
+				quotaStr = fmt.Sprintf("%.2f / %.2f GB", a.UsedGB, a.QuotaGB)
+			}
+			ipStr := fmt.Sprintf("%d/Unlim", a.ActiveSessions)
+			if a.MaxIP > 0 {
+				ipStr = fmt.Sprintf("%d/%d", a.ActiveSessions, a.MaxIP)
+			}
+			sb.WriteString(fmt.Sprintf(
+				"%d. %s <b>%s</b>\n   👤 %s\n   💾 %s | 🌐 IP: %s\n",
+				i+1, formatShortStatusIcon(a.Status), html.EscapeString(a.Name),
+				ownerInfo, quotaStr, ipStr,
+			))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("%s %s • %s (%.2fGB)", formatShortStatusIcon(a.Status), a.Name, ownerPlain, a.UsedGB),
+					CallbackData: "a:acc:" + a.UUID,
+				},
+			})
+		}
+	}
+
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "⬅️ Prev", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next ➡️", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page+1)})
+		}
+		rows = append(rows, nav)
+	}
+
+	if len(resp.Accounts) > 0 {
+		rows = append(rows, []tgButton{
+			{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
+		})
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page)},
+		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+	})
+
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid string) {
+	b.clearPending(adminID)
+	var resp struct {
+		Domain      string      `json:"domain"`
+		Nameserver  string      `json:"nameserver"`
+		PublicKey   string      `json:"publicKey"`
+		HCDomain    string      `json:"hcDomain"`
+		HCPublicKey string      `json:"hcPublicKey"`
+		Account     AccountView `json:"account"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Akun tidak ditemukan: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:active:0"}}}},
+		)
+		return
+	}
+
+	a := resp.Account
+	ownerText := "Admin / CLI (tanpa owner Telegram)"
+	var ownerID int64
+	if ow, ok := b.store.GetOwner(a.UUID); ok {
+		ownerID = ow.OwnerID
+		uname := "<i>tidak ada username</i>"
+		if ow.OwnerUsername != "" {
+			uname = "@" + html.EscapeString(ow.OwnerUsername)
+		}
+		fname := strings.TrimSpace(ow.OwnerFirstName)
+		if fname == "" {
+			fname = "-"
+		}
+		ownerText = fmt.Sprintf("%s (%s)\n• 🆔 ID User : <code>%d</code>",
+			html.EscapeString(fname), uname, ow.OwnerID)
+	}
+
+	ipText := fmt.Sprintf("%d / Unlimited", a.ActiveSessions)
+	if a.MaxIP > 0 {
+		ipText = fmt.Sprintf("%d / %d Perangkat", a.ActiveSessions, a.MaxIP)
+	}
+
+	quotaBlock := fmt.Sprintf("• 💾 Kuota Terpakai : <b>%.3f GB / Unlimited</b>\n", a.UsedGB)
+	if a.QuotaBytes > 0 {
+		quotaBlock = fmt.Sprintf(
+			"• 💾 Kuota Terpakai : <b>%.3f GB / %.2f GB</b>\n"+
+				"• 📈 Progress : <code>%s</code>\n",
+			a.UsedGB, a.QuotaGB, quotaProgressBar(a.UsedGB, a.QuotaGB),
+		)
+	}
+
+	deemDomain := resp.Domain
+	if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
+		deemDomain = "dx." + deemDomain
+	}
+	dnsttURI := b.buildProfileURI(a, deemDomain, resp.Nameserver, b.cfg.DefaultQType)
+	hcURI := b.buildHCVlessURI(a, resp.Nameserver, 80)
+	linkSection := fmt.Sprintf("🔗 <b>Link DeemXray (%s):</b>\n<code>%s</code>",
+		html.EscapeString(b.cfg.DefaultQType), html.EscapeString(dnsttURI))
+	if resp.PublicKey != "" {
+		noTLS := false
+		maxURI := b.buildMaxDNSURIWithOptions(a, resp.Domain, resp.Nameserver, resp.PublicKey, "max", 80, &noTLS)
+		oneFTURI := b.build1FTunnelURI(a, resp.Domain, resp.Nameserver, resp.PublicKey, 80)
+		hcExtra := ""
+		if resp.HCDomain != "" {
+			hcExtra = fmt.Sprintf("\n📱 <b>HTTP Custom (WS :80):</b>\n<code>%s</code>\n• NS HC: <code>%s</code>", html.EscapeString(hcURI), html.EscapeString(resp.HCDomain))
+			if resp.HCPublicKey != "" {
+				hcExtra += fmt.Sprintf("\n• PubKey HC: <code>%s</code>", html.EscapeString(resp.HCPublicKey))
+			}
+		}
+		linkSection = fmt.Sprintf(
+			"⚡ <b>App MaxDNS (MAX :80):</b>\n<code>%s</code>\n\n"+
+				"🚀 <b>1FTunnel (WS :80):</b>\n<code>%s</code>%s\n\n"+
+				"🔗 <b>DeemXray (%s):</b>\n<code>%s</code>",
+			html.EscapeString(maxURI),
+			html.EscapeString(oneFTURI),
+			hcExtra,
+			html.EscapeString(b.cfg.DefaultQType),
+			html.EscapeString(dnsttURI),
+		)
+	}
+	text := fmt.Sprintf(
+		"🔎 <b>DETAIL AKUN (ADMIN)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🏷 Nama : <b>%s</b>\n"+
+			"• 📡 Status : <b>%s</b>\n"+
+			"• 👤 Pemilik : %s\n"+
+			"• 🔑 UUID : <code>%s</code>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🌐 Limit IP / Sesi : <b>%s</b>\n"+
+			"%s"+
+			"• 📅 Expired : <b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"%s",
+		html.EscapeString(a.Name),
+		formatStatusBadge(a.Status),
+		ownerText,
+		html.EscapeString(a.UUID),
+		ipText,
+		quotaBlock,
+		formatExpiryWIB(a.ExpiresAt, a.DaysLeft),
+		linkSection,
+	)
+
+	toggleLabel := "🔒 Nonaktifkan"
+	toggleVal := "0"
+	if !a.Enabled {
+		toggleLabel = "🔓 Aktifkan"
+		toggleVal = "1"
+	}
+
+	rows := [][]tgButton{
+		{
+			{Text: "📱 Semua Mode Config (MaxDNS/1FT/HC/Deem)", CallbackData: "u:acc:" + a.UUID + ":MAXMULTI_80"},
+		},
+		{
+			{Text: "➕ Tambah Kuota GB", CallbackData: "a:accgb:" + a.UUID},
+			{Text: "🔄 Reset Kuota GB", CallbackData: "a:accrst:" + a.UUID},
+		},
+		{
+			{Text: "📅 +30 Hari", CallbackData: "a:accrenew:" + a.UUID},
+			{Text: "⚡ Kick Sesi", CallbackData: "a:acckick:" + a.UUID},
+		},
+		{
+			{Text: toggleLabel, CallbackData: "a:acctog:" + toggleVal + ":" + a.UUID},
+			{Text: "🗑 Hapus Akun", CallbackData: "a:accdel:" + a.UUID},
+		},
+	}
+	if ownerID > 0 {
+		rows = append(rows, []tgButton{
+			{Text: "👤 Lihat Profil User Pemilik", CallbackData: fmt.Sprintf("a:user:%d", ownerID)},
+		})
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh", CallbackData: "a:acc:" + a.UUID},
+		{Text: "🔙 List Akun", CallbackData: "a:accs:active:0"},
+	})
+
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) confirmDeleteOneAccount(chatID, msgID int64, uuid string) {
+	text := "⚠️ <b>KONFIRMASI HAPUS AKUN</b>\n━━━━━━━━━━━━━━━━━━━━\n" +
+		"Yakin ingin menghapus akun <code>" + html.EscapeString(uuid) + "</code>?\n" +
+		"Semua sesi aktif milik akun ini akan langsung diputus."
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Hapus", CallbackData: "a:accdelok:" + uuid},
+				{Text: "❌ Batal", CallbackData: "a:acc:" + uuid},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, uuid string) {
+	if err := b.callAPI(http.MethodDelete, "/api/accounts/"+url.PathEscape(uuid), nil, nil); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal menghapus akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:active:0"}}}},
+		)
+		return
+	}
+	if err := b.store.RemoveOwner(uuid); err != nil {
+		log.Printf("RemoveOwner error: %v", err)
+	}
+	b.renderScreen(chatID, msgID,
+		"✅ <b>Akun Berhasil Dihapus</b>\nSeluruh sesi aktif telah diputus.",
+		&tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{{Text: "📋 Kembali ke List Akun", CallbackData: "a:accs:active:0"}},
+				{{Text: "🔙 Panel Admin", CallbackData: "a:home"}},
+			},
+		},
+	)
+}
+
+func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64) {
+	text := "🚨 <b>HAPUS SEMUA AKUN?</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Tindakan ini akan <b>menghapus seluruh akun VPN</b> yang ada di server dan langsung memutus semua koneksi yang sedang aktif.\n\n" +
+		"<i>Data user Telegram tetap tersimpan. Tindakan ini tidak bisa dibatalkan.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🚨 Ya, Hapus SEMUA", CallbackData: "a:delall:yes"},
+				{Text: "❌ Batal", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeDeleteAllAccounts(chatID, msgID int64) {
+	var res struct {
+		Deleted int `json:"deleted"`
+	}
+	if err := b.callAPI(http.MethodDelete, "/api/accounts", nil, &res); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal menghapus semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+	if err := b.store.ClearAllOwners(); err != nil {
+		log.Printf("ClearAllOwners error: %v", err)
+	}
+	text := fmt.Sprintf(
+		"✅ <b>Semua Akun Dihapus</b>\n━━━━━━━━━━━━━━━━━━━━\nTotal <b>%d akun</b> telah dihapus permanen dari server.",
+		res.Deleted,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "🔙 Kembali ke Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminUsersList(chatID, msgID int64, page int) {
+	users := b.store.ListUsers(b.admins)
+
+	totalPages := (len(users) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+	if page < 0 {
+		page = 0
+	}
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("👥 <b>KELOLA USER TELEGRAM (%d)</b>\n", len(users)))
+	sb.WriteString(fmt.Sprintf("<i>Halaman %d / %d</i>\n", page+1, totalPages))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+
+	var rows [][]tgButton
+	rows = append(rows,
+		[]tgButton{
+			{Text: "🎁 Tambah Kuota SEMUA User", CallbackData: "a:uaddall"},
+		},
+		[]tgButton{
+			{Text: "🔄 Reset Limit Kuota All User", CallbackData: "a:urstall"},
+		},
+	)
+
+	if len(users) == 0 {
+		sb.WriteString("Belum ada user non-admin yang memulai bot.\n")
+	} else {
+		start := page * pageSize
+		end := start + pageSize
+		if end > len(users) {
+			end = len(users)
+		}
+		for i := start; i < end; i++ {
+			u := users[i]
+			sb.WriteString(fmt.Sprintf(
+				"%d. %s • <code>%d</code>\n   🎟 Kuota Buat Akun: <b>%d/%d</b> <i>(sisa %d)</i>\n",
+				i+1, formatUserHandle(u.Username, u.FirstName, u.ID), u.ID,
+				u.SlotUsed, u.SlotLimit, u.RemainingSlots(),
+			))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("👤 %s • Sisa %d (%d/%d)", formatOwnerLabelPlain(u.Username, u.FirstName, u.ID), u.RemainingSlots(), u.SlotUsed, u.SlotLimit),
+					CallbackData: fmt.Sprintf("a:user:%d", u.ID),
+				},
+			})
+		}
+	}
+
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "⬅️ Prev", CallbackData: fmt.Sprintf("a:users:%d", page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next ➡️", CallbackData: fmt.Sprintf("a:users:%d", page+1)})
+		}
+		rows = append(rows, nav)
+	}
+
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:users:%d", page)},
+		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+	})
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) showAdminUserDetail(chatID, msgID int64, adminID, targetID int64) {
+	b.clearPending(adminID)
+	u, ok := b.store.GetUser(targetID)
+	if !ok {
+		b.renderScreen(chatID, msgID,
+			"❌ User tidak ditemukan.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Daftar User", CallbackData: "a:users:0"}}}},
+		)
+		return
+	}
+
+	var apiResp struct {
+		Accounts []AccountView `json:"accounts"`
+	}
+	_ = b.callAPI(http.MethodGet, "/api/accounts", nil, &apiResp)
+	owned := b.store.OwnerUUIDSet(targetID)
+	var userAccs []AccountView
+	for _, a := range apiResp.Accounts {
+		if owned[strings.ToLower(a.UUID)] {
+			userAccs = append(userAccs, a)
+		}
+	}
+
+	uname := "<i>tidak ada username</i>"
+	if u.Username != "" {
+		uname = "@" + html.EscapeString(u.Username)
+	}
+	fname := strings.TrimSpace(u.FirstName)
+	if fname == "" {
+		fname = "-"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("👤 <b>DETAIL USER TELEGRAM</b>\n")
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString(fmt.Sprintf("• 📛 Nama : <b>%s</b>\n", html.EscapeString(fname)))
+	sb.WriteString(fmt.Sprintf("• 🔗 Username : %s\n", uname))
+	sb.WriteString(fmt.Sprintf("• 🆔 ID User : <code>%d</code>\n", u.ID))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString(fmt.Sprintf("• 🎟 Kuota Buat Akun : <b>%d terpakai / %d batas</b>\n", u.SlotUsed, u.SlotLimit))
+	sb.WriteString(fmt.Sprintf("• ✅ Sisa Kuota Buat Akun : <b>%d akun</b>\n", u.RemainingSlots()))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	sb.WriteString(fmt.Sprintf("📋 <b>Akun Dimiliki (%d):</b>\n", len(userAccs)))
+
+	var rows [][]tgButton
+	rows = append(rows, []tgButton{
+		{Text: "➕ Tambah Kuota User", CallbackData: fmt.Sprintf("a:uadd:%d", u.ID)},
+		{Text: "🔄 Reset Limit Kuota", CallbackData: fmt.Sprintf("a:urst:%d", u.ID)},
+	})
+
+	if len(userAccs) == 0 {
+		sb.WriteString("<i>Belum ada akun aktif di server.</i>\n")
+	} else {
+		const maxAccShow = 15
+		show := userAccs
+		if len(show) > maxAccShow {
+			show = show[:maxAccShow]
+		}
+		for _, a := range show {
+			qStr := fmt.Sprintf("%.2f GB / Unlim", a.UsedGB)
+			if a.QuotaBytes > 0 {
+				qStr = fmt.Sprintf("%.2f / %.2f GB", a.UsedGB, a.QuotaGB)
+			}
+			sb.WriteString(fmt.Sprintf("• %s <b>%s</b> — %s\n", formatShortStatusIcon(a.Status), html.EscapeString(a.Name), qStr))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("🔎 Akun: %s (%s)", a.Name, qStr),
+					CallbackData: "a:acc:" + a.UUID,
+				},
+			})
+		}
+		if len(userAccs) > maxAccShow {
+			sb.WriteString(fmt.Sprintf("<i>...dan %d akun lainnya (lihat di List Akun).</i>\n", len(userAccs)-maxAccShow))
+		}
+	}
+
+	rows = append(rows, []tgButton{
+		{Text: "🔙 Daftar User", CallbackData: "a:users:0"},
+		{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+	})
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) promptAddUserQuota(chatID, msgID int64, adminID, targetID int64) {
+	u, ok := b.store.GetUser(targetID)
+	if !ok {
+		b.showAdminUsersList(chatID, msgID, 0)
+		return
+	}
+	b.setPending(adminID, PendingAction{
+		Kind:     "admin_add_slot_one",
+		TargetID: targetID,
+	})
+	text := fmt.Sprintf(
+		"➕ <b>TAMBAH KUOTA BUAT AKUN</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"User : %s (<code>%d</code>)\n"+
+			"Kuota saat ini : <b>%d/%d</b> (sisa <b>%d</b>)\n\n"+
+			"Ketik jumlah tambahan kuota buat akun yang diinginkan (angka &gt; 0).\n"+
+			"Contoh: <code>1</code> atau <code>5</code>",
+		formatUserHandle(u.Username, u.FirstName, u.ID), u.ID,
+		u.SlotUsed, u.SlotLimit, u.RemainingSlots(),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: fmt.Sprintf("a:user:%d", targetID)}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAddAllUsersQuota(chatID, msgID int64, adminID int64) {
+	total := b.store.TotalUsers(b.admins)
+	b.setPending(adminID, PendingAction{Kind: "admin_add_slot_all"})
+	text := fmt.Sprintf(
+		"🎁 <b>TAMBAH KUOTA SEMUA USER</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Total target user terdaftar : <b>%d user</b>\n\n"+
+			"Ketik jumlah tambahan kuota buat akun yang akan diberikan ke <b>SEMUA user</b> (angka &gt; 0).\n"+
+			"Contoh: <code>1</code> atau <code>3</code>",
+		total,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:users:0"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmResetAllUsersQuota(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	total := b.store.TotalUsers(b.admins)
+	text := fmt.Sprintf(
+		"🔄 <b>RESET LIMIT KUOTA ALL USER</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Total user terdaftar : <b>%d user</b>\n\n"+
+			"Tindakan ini akan mereset pemakaian kuota buat akun (<code>SlotUsed</code>) seluruh user non-admin menjadi <b>0</b>.\n"+
+			"Lanjutkan?",
+		total,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset Semua", CallbackData: "a:urstall:yes"},
+				{Text: "❌ Batal", CallbackData: "a:users:0"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeResetAllUsersQuota(chatID, msgID int64) {
+	count, err := b.store.ResetAllUsersQuota(b.admins)
+	if err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal mereset limit kuota semua user: <code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Daftar User", CallbackData: "a:users:0"}}}},
+		)
+		return
+	}
+	text := fmt.Sprintf(
+		"✅ <b>LIMIT KUOTA ALL USER DIRESET</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Sebanyak <b>%d user</b> telah direset kuota buat akunnya ke <b>0 terpakai</b>.",
+		count,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "👥 Lihat Daftar User", CallbackData: "a:users:0"}},
+			{{Text: "🏠 Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminBroadcast(chatID, msgID int64, adminID int64) {
+	total := b.store.TotalUsers(b.admins)
+	b.setPending(adminID, PendingAction{Kind: "admin_broadcast"})
+	text := fmt.Sprintf(
+		"📢 <b>BROADCAST PESAN KE SEMUA USER</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Total penerima terdaftar : <b>%d user</b>\n\n"+
+			"Kirim konten broadcast di chat ini:\n"+
+			"• 📝 <b>Teks saja</b> — ketik &amp; kirim pesan\n"+
+			"• 🖼 <b>Gambar saja</b> — kirim foto tanpa caption\n"+
+			"• 🖼+📝 <b>Gambar + Teks</b> — kirim foto disertai caption (atau gabungkan di pratinjau)",
+		total,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminBroadcastAddText(chatID, msgID int64, adminID int64, photoID, currentText string) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_broadcast_addtext",
+		DraftPhotoID: photoID,
+		DraftText:    currentText,
+	})
+	text := "✏️ <b>TAMBAH / UBAH TEKS GAMBAR BROADCAST</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Ketik teks/caption yang ingin digabungkan dengan gambar broadcast, lalu kirim di chat ini."
+	rows := [][]tgButton{
+		{{Text: "🗑 Hapus Teks (Gambar Saja)", CallbackData: "a:bc:cleartext"}},
+		{{Text: "❌ Batal", CallbackData: "a:home"}},
+	}
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) promptAdminBroadcastAddPhoto(chatID, msgID int64, adminID int64, currentText string) {
+	b.setPending(adminID, PendingAction{
+		Kind:      "admin_broadcast_addphoto",
+		DraftText: currentText,
+	})
+	text := "🖼 <b>TAMBAH / GANTI GAMBAR BROADCAST</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Kirim <b>foto (gambar)</b> di chat ini untuk digabungkan dengan teks broadcast Anda."
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:home"}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminBroadcastPreview(chatID, adminID int64, draftText, draftPhotoID string) {
+	b.setPending(adminID, PendingAction{
+		Kind:         "admin_broadcast_confirm",
+		DraftText:    draftText,
+		DraftPhotoID: draftPhotoID,
+	})
+	total := b.store.TotalUsers(b.admins)
+
+	if draftPhotoID != "" && draftText != "" {
+		rawRunes := []rune(draftText)
+		note := ""
+		previewSrc := draftText
+		if len(rawRunes) > 650 {
+			previewSrc = string(rawRunes[:650]) + "..."
+			note = "\n<i>(Teks panjang &gt;1024 karakter akan dikirim otomatis sebagai foto + pesan teks penuh.)</i>"
+		}
+		previewText := html.EscapeString(previewSrc)
+		capText := fmt.Sprintf(
+			"📢 <b>PRATINJAU BROADCAST (GAMBAR + TEKS)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"%s%s\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"Kirim gambar + teks ini ke <b>%d user</b>?",
+			previewText, note, total,
+		)
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{
+					{Text: "✅ Kirim Gambar + Teks", CallbackData: "a:bc:send"},
+				},
+				{
+					{Text: "✏️ Ubah Teks", CallbackData: "a:bc:addtext"},
+					{Text: "🖼 Ganti Gambar", CallbackData: "a:bc:addphoto"},
+				},
+				{
+					{Text: "❌ Batal", CallbackData: "a:home"},
+				},
+			},
+		}
+		b.sendPhoto(chatID, draftPhotoID, capText, kb)
+		return
+	}
+
+	if draftPhotoID != "" {
+		capText := fmt.Sprintf(
+			"🖼 <b>PRATINJAU BROADCAST (GAMBAR SAJA)</b>\n"+
+				"━━━━━━━━━━━━━━━━━━━━\n"+
+				"Kirim gambar ini (tanpa teks) ke <b>%d user</b>?",
+			total,
+		)
+		kb := &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{
+					{Text: "✅ Kirim Gambar Saja", CallbackData: "a:bc:send"},
+					{Text: "✏️ Tambah Teks", CallbackData: "a:bc:addtext"},
+				},
+				{
+					{Text: "❌ Batal", CallbackData: "a:home"},
+				},
+			},
+		}
+		b.sendPhoto(chatID, draftPhotoID, capText, kb)
+		return
+	}
+
+	preview := "📢 <b>PRATINJAU BROADCAST (TEKS SAJA)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		html.EscapeString(draftText) + "\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		fmt.Sprintf("Kirim pesan teks ini ke <b>%d user</b>?", total)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Kirim Teks Saja", CallbackData: "a:bc:send"},
+				{Text: "🖼 Tambah Gambar", CallbackData: "a:bc:addphoto"},
+			},
+			{
+				{Text: "❌ Batal", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.sendMessage(chatID, preview, kb)
+}
+
+func (b *Bot) executeAdminBroadcast(chatID, msgID int64, rawText, photoFileID string) {
+	if !b.broadcasting.CompareAndSwap(false, true) {
+		b.renderScreen(chatID, msgID,
+			"⏳ Broadcast lain sedang berjalan. Tunggu hingga selesai.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+	defer b.broadcasting.Store(false)
+
+	users := b.store.ListUsers(b.admins)
+	if len(users) == 0 {
+		b.renderScreen(chatID, msgID,
+			"ℹ️ Belum ada user terdaftar untuk dikirimi pesan.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+		)
+		return
+	}
+
+	modeLabel := "Teks"
+	if photoFileID != "" && rawText != "" {
+		modeLabel = "Gambar + Teks"
+	} else if photoFileID != "" {
+		modeLabel = "Gambar"
+	}
+	b.renderScreen(chatID, msgID, fmt.Sprintf("⏳ Mengirim broadcast (<b>%s</b>) ke <b>%d user</b>...", modeLabel, len(users)), nil)
+
+	var msgToSend string
+	if rawText != "" {
+		msgToSend = "📢 <b>PENGUMUMAN ADMIN</b>\n━━━━━━━━━━━━━━━━━━━━\n" + html.EscapeString(rawText)
+	}
+	sent, failed := 0, 0
+	for _, u := range users {
+		var err error
+		switch {
+		case photoFileID != "" && rawText == "":
+			err = b.sendPhotoErr(u.ID, photoFileID, "", nil)
+		case photoFileID != "" && rawText != "":
+			if len([]rune(msgToSend)) <= 1024 {
+				err = b.sendPhotoErr(u.ID, photoFileID, msgToSend, nil)
+			} else {
+				err = b.sendPhotoErr(u.ID, photoFileID, "", nil)
+				if err == nil {
+					err = b.sendMessageErr(u.ID, msgToSend, nil)
+				}
+			}
+		default:
+			err = b.sendMessageErr(u.ID, msgToSend, nil)
+		}
+		if err != nil {
+			failed++
+		} else {
+			sent++
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+
+	report := fmt.Sprintf(
+		"✅ <b>BROADCAST SELESAI</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📦 Tipe : <b>%s</b>\n"+
+			"• 📤 Terkirim : <b>%d user</b>\n"+
+			"• ❌ Gagal / Blokir : <b>%d user</b>",
+		modeLabel, sent, failed,
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "🔙 Kembali ke Panel Admin", CallbackData: "a:home"}},
+		},
+	}
+	b.sendMessage(chatID, report, kb)
+}
+
+func (b *Bot) promptAdminAddAccountGB(chatID, msgID int64, adminID int64, uuid string) {
+	b.setPending(adminID, PendingAction{
+		Kind:       "admin_acc_add_gb",
+		TargetUUID: uuid,
+	})
+	text := "➕ <b>TAMBAH KUOTA BANDWIDTH AKUN (GB)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Ketik jumlah GB yang ingin ditambahkan ke akun ini.\n" +
+		"Contoh: <code>5</code> atau <code>10.5</code>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{{Text: "❌ Batal", CallbackData: "a:acc:" + uuid}},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction) {
+	text := strings.TrimSpace(msg.Text)
+	chatID := msg.Chat.ID
+
+	if strings.HasPrefix(act.Kind, "admin_") && !b.isAdmin(user.ID) {
+		b.clearPending(user.ID)
+		b.showUserHome(chatID, 0, user)
+		return
+	}
+
+	switch act.Kind {
+	case "user_create_name":
+		clean := sanitizeAccountName(text)
+		if len(clean) < 3 {
+			b.sendMessage(chatID, "⚠️ Nama akun minimal 3 karakter (huruf, angka, <code>-</code>, atau <code>_</code>). Ketik ulang atau tekan Batal:",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "u:create"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.executeUserCreateAccount(chatID, 0, user, clean)
+
+	case "admin_fsub_add":
+		parsedChatID, explicitURL, err := parseForceJoinInput(text)
+		if err != nil {
+			b.sendMessage(chatID, "⚠️ "+err.Error(),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		info, chatErr := b.getChat(parsedChatID)
+		if chatErr != nil {
+			b.sendMessage(chatID,
+				"❌ <b>Gagal memverifikasi channel/grup:</b>\n"+
+					"<code>"+html.EscapeString(chatErr.Error())+"</code>\n\n"+
+					"Pastikan username/ID benar dan bot sudah dimasukkan sebagai <b>Admin</b> di channel/grup tersebut.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		if info.Type != "channel" && info.Type != "group" && info.Type != "supergroup" {
+			b.sendMessage(chatID, "⚠️ Target harus berupa Channel atau Grup Telegram.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+
+		finalChatID := strconv.FormatInt(info.ID, 10)
+		finalURL := explicitURL
+		if finalURL == "" {
+			if info.Username != "" {
+				finalURL = "https://t.me/" + info.Username
+			} else if info.InviteLink != "" {
+				finalURL = info.InviteLink
+			}
+		}
+		if finalURL == "" {
+			b.sendMessage(chatID,
+				"⚠️ Channel/grup privat tidak memiliki link invite otomatis.\n"+
+					"Kirim ulang dengan format:\n<code>"+html.EscapeString(finalChatID)+" https://t.me/+LinkInviteAnda</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:fsub:0"}}}})
+			return
+		}
+		title := strings.TrimSpace(info.Title)
+		if title == "" {
+			if info.Username != "" {
+				title = "@" + info.Username
+			} else {
+				title = finalChatID
+			}
+		}
+
+		b.clearPending(user.ID)
+		added, addErr := b.store.AddForceJoinChannel(ForceJoinChannel{
+			ChatID: finalChatID,
+			Title:  title,
+			URL:    finalURL,
+		})
+		if addErr != nil {
+			b.sendMessage(chatID, "⚠️ "+html.EscapeString(addErr.Error()), nil)
+			b.showAdminForceJoin(chatID, 0, user.ID, 0)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf(
+			"✅ <b>Channel/Grup Ditambahkan!</b>\n• 📛 Nama : <b>%s</b>\n• 🆔 ID : <code>%s</code>\n• 🔗 Link : %s",
+			html.EscapeString(added.Title), html.EscapeString(added.ChatID), html.EscapeString(added.URL),
+		), nil)
+		b.showAdminForceJoin(chatID, 0, user.ID, 0)
+
+	case "admin_set_ip":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 1024 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat 0–1024 (contoh: <code>2</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:global"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateGlobalMaxIP(val); err != nil {
+			log.Printf("UpdateGlobalMaxIP error: %v", err)
+			b.sendMessage(chatID, "❌ Gagal menyimpan setting: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Limit IP Global diubah menjadi <b>%s</b>.", formatLimitIPText(val)), nil)
+		b.showAdminGlobalSettings(chatID, 0, user.ID)
+
+	case "admin_set_quota":
+		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val > 1048576 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka valid &gt;= 0 dalam GB (contoh: <code>10</code> atau <code>15.5</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:global"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateGlobalQuotaGB(val); err != nil {
+			log.Printf("UpdateGlobalQuotaGB error: %v", err)
+			b.sendMessage(chatID, "❌ Gagal menyimpan setting: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Kuota Global diubah menjadi <b>%s</b>.", formatQuotaGBText(val)), nil)
+		b.showAdminGlobalSettings(chatID, 0, user.ID)
+
+	case "admin_set_days":
+		val, err := strconv.Atoi(text)
+		if err != nil || val < 0 || val > 3650 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka hari 0–3650 (contoh: <code>30</code>, atau <code>0</code> untuk Unlimited).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:global"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateGlobalDays(val); err != nil {
+			log.Printf("UpdateGlobalDays error: %v", err)
+			b.sendMessage(chatID, "❌ Gagal menyimpan setting: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Masa Aktif Global diubah menjadi <b>%s</b>.", formatDaysText(val)), nil)
+		b.showAdminGlobalSettings(chatID, 0, user.ID)
+
+	case "admin_set_contact":
+		parsedURL, err := parseAdminContactInput(text)
+		if err != nil {
+			b.sendMessage(chatID, "⚠️ "+html.EscapeString(err.Error())+"\n\nContoh: <code>@usernameadmin</code> atau <code>https://t.me/usernameadmin</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:global"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateAdminContactURL(parsedURL); err != nil {
+			log.Printf("UpdateAdminContactURL error: %v", err)
+			b.sendMessage(chatID, "❌ Gagal menyimpan kontak admin: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Kontak <b>💬 Chat Admin</b> berhasil disimpan:\n<code>%s</code>", html.EscapeString(parsedURL)),
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "💬 Tes Buka Chat Admin", URL: parsedURL}}}})
+		b.showAdminGlobalSettings(chatID, 0, user.ID)
+
+	case "admin_add_slot_one":
+		val, err := strconv.Atoi(text)
+		if err != nil || val <= 0 || val > 1000 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat 1–1000 (contoh: <code>1</code> atau <code>5</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: fmt.Sprintf("a:user:%d", act.TargetID)}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		updated, err := b.store.AddUserQuota(act.TargetID, val)
+		if err != nil {
+			b.sendMessage(chatID, "❌ "+html.EscapeString(err.Error()), nil)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf(
+			"✅ Kuota buat akun untuk %s (<code>%d</code>) ditambah <b>+%d</b>.\nTotal batas sekarang: <b>%d</b> (sisa <b>%d</b>).",
+			formatUserHandle(updated.Username, updated.FirstName, updated.ID), updated.ID,
+			val, updated.SlotLimit, updated.RemainingSlots(),
+		), nil)
+		_ = b.sendMessageErr(updated.ID, fmt.Sprintf(
+			"🎉 <b>Kuota Buat Akun Ditambah!</b>\nAdmin menambahkan <b>+%d kuota buat akun</b> ke akun Anda.\nSisa kuota buat akun sekarang: <b>%d</b>.",
+			val, updated.RemainingSlots(),
+		), &tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "➕ Buat Akun Sekarang", CallbackData: "u:create"}}}})
+		b.showAdminUserDetail(chatID, 0, user.ID, act.TargetID)
+
+	case "admin_add_slot_all":
+		val, err := strconv.Atoi(text)
+		if err != nil || val <= 0 || val > 1000 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat 1–1000 (contoh: <code>1</code> atau <code>3</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:users:0"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		count, err := b.store.AddAllUsersQuota(val, b.admins)
+		if err != nil {
+			b.sendMessage(chatID, "❌ "+html.EscapeString(err.Error()), nil)
+			return
+		}
+		if count == 0 {
+			b.sendMessage(chatID, "ℹ️ Belum ada user non-admin yang terdaftar di bot.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}})
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf(
+			"🎉 <b>Berhasil!</b>\nSebanyak <b>%d user</b> masing-masing mendapat tambahan <b>+%d kuota buat akun</b>.",
+			count, val,
+		), &tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+			{{Text: "👥 Lihat Daftar User", CallbackData: "a:users:0"}},
+			{{Text: "🔙 Panel Admin", CallbackData: "a:home"}},
+		}})
+		users := b.store.ListUsers(b.admins)
+		go func(list []BotUser, add int) {
+			kb := &tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "➕ Buat Akun Sekarang", CallbackData: "u:create"}}}}
+			for _, u := range list {
+				_ = b.sendMessageErr(u.ID, fmt.Sprintf(
+					"🎁 <b>Bonus Kuota Buat Akun!</b>\nAdmin menambahkan <b>+%d kuota buat akun</b> untuk semua user.\nSisa kuota Anda sekarang: <b>%d</b>.",
+					add, u.RemainingSlots(),
+				), kb)
+				time.Sleep(35 * time.Millisecond)
+			}
+		}(users, val)
+
+	case "admin_broadcast":
+		var photoID string
+		if len(msg.Photo) > 0 {
+			photoID = msg.Photo[len(msg.Photo)-1].FileID
+		}
+		caption := strings.TrimSpace(msg.Caption)
+		draftText := text
+		if photoID != "" {
+			draftText = caption
+		}
+		if photoID == "" && draftText == "" {
+			b.sendMessage(chatID, "⚠️ Kirim pesan teks, foto, atau foto beserta caption untuk broadcast.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		b.showAdminBroadcastPreview(chatID, user.ID, draftText, photoID)
+
+	case "admin_broadcast_addtext":
+		if text == "" {
+			b.sendMessage(chatID, "⚠️ Ketik teks/caption untuk gambar broadcast, atau tekan Hapus Teks.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+					{{Text: "🗑 Hapus Teks (Gambar Saja)", CallbackData: "a:bc:cleartext"}},
+					{{Text: "❌ Batal", CallbackData: "a:home"}},
+				}})
+			return
+		}
+		b.showAdminBroadcastPreview(chatID, user.ID, text, act.DraftPhotoID)
+
+	case "admin_broadcast_addphoto":
+		if len(msg.Photo) == 0 {
+			b.sendMessage(chatID, "⚠️ Silakan kirim <b>foto (gambar)</b>, bukan pesan teks.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:home"}}}})
+			return
+		}
+		photoID := msg.Photo[len(msg.Photo)-1].FileID
+		draftText := act.DraftText
+		if draftText == "" {
+			draftText = strings.TrimSpace(msg.Caption)
+		}
+		b.showAdminBroadcastPreview(chatID, user.ID, draftText, photoID)
+
+	case "admin_restore_file":
+		b.sendMessage(chatID, "⚠️ Silakan <b>upload / kirim file backup .json</b> sebagai Document, bukan pesan teks.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:backup"}}}})
+
+	case "admin_acc_add_gb":
+		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 || val > 1048576 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka GB valid &gt; 0 (contoh: <code>5</code> atau <code>10.5</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:acc:" + act.TargetUUID}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(act.TargetUUID)+"/add-quota", map[string]any{"addGB": val}, nil); err != nil {
+			b.sendMessage(chatID, "❌ Gagal tambah kuota GB: <code>"+html.EscapeString(err.Error())+"</code>", nil)
+			b.showAdminAccountDetail(chatID, 0, user.ID, act.TargetUUID)
+			return
+		}
+		b.sendMessage(chatID, fmt.Sprintf("✅ Berhasil menambahkan <b>+%.2f GB</b> ke akun.", val), nil)
+		b.showAdminAccountDetail(chatID, 0, user.ID, act.TargetUUID)
+	}
+}
+
+// parseAdminContactInput memvalidasi dan menormalkan username atau link Telegram admin
+// menjadi URL https://t.me/... yang valid untuk tombol inline URL Telegram.
+func parseAdminContactInput(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("Username atau link Telegram admin tidak boleh kosong.")
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("Username atau link tidak boleh mengandung spasi.")
+	}
+
+	// Bentuk link: https://t.me/..., http://t.me/..., t.me/..., telegram.me/...
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "t.me/") || strings.HasPrefix(lower, "telegram.me/") ||
+		strings.HasPrefix(lower, "www.t.me/") || strings.HasPrefix(lower, "www.telegram.me/") {
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("Format link Telegram tidak valid.")
+		}
+		host := strings.ToLower(u.Host)
+		if host != "t.me" && host != "www.t.me" && host != "telegram.me" && host != "www.telegram.me" {
+			return "", fmt.Errorf("Gunakan link resmi Telegram (https://t.me/username).")
+		}
+		path := strings.TrimPrefix(strings.Trim(u.Path, "/"), "@")
+		if path == "" {
+			return "", fmt.Errorf("Link t.me harus menyertakan username admin (contoh: https://t.me/namaadmin).")
+		}
+		// Normalisasi ke https://t.me/<path>
+		norm := "https://t.me/" + path
+		if u.RawQuery != "" {
+			norm += "?" + u.RawQuery
+		}
+		return norm, nil
+	}
+
+	// Bentuk username: @username atau username
+	uname := strings.TrimPrefix(s, "@")
+	if len(uname) < 5 || len(uname) > 32 {
+		return "", fmt.Errorf("Username Telegram harus 5–32 karakter (huruf, angka, atau garis bawah).")
+	}
+	for i, r := range uname {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 && !isLetter {
+			return "", fmt.Errorf("Username Telegram harus diawali huruf.")
+		}
+		if !isLetter && !isDigit && r != '_' {
+			return "", fmt.Errorf("Username Telegram hanya boleh berisi huruf, angka, dan garis bawah (_).")
+		}
+	}
+	return "https://t.me/" + uname, nil
+}

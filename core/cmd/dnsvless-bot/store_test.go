@@ -226,23 +226,23 @@ func TestURIBuildersMaxDNS1FTunnelAndHC(t *testing.T) {
 
 	// 2. 1FTunnel Port 80 & 443 WS: exact same format, only port changes
 	oneFT80 := bot.build1FTunnelURI(acc, "nsx-sg4-1forcr.zivpn.site", "sg4-1forcr.zivpn.site", pub, 80)
-	want1FT80 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:80?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
+	want1FT80 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:80?type=ws&path=%2Fvless&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
 	if oneFT80 != want1FT80 {
 		t.Fatalf("1FTunnel WS:80 mismatch:\n got: %s\nwant: %s", oneFT80, want1FT80)
 	}
 	oneFT443 := bot.build1FTunnelURI(acc, "nsx-sg4-1forcr.zivpn.site", "sg4-1forcr.zivpn.site", pub, 443)
-	want1FT443 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:443?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
+	want1FT443 := "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@sg4-1forcr.zivpn.site:443?type=ws&path=%2Fvless&security=none&host=sg4-1forcr.zivpn.site&encryption=none&slowdns=nsx-sg4-1forcr.zivpn.site&slowdnskey=" + pub + "#trial4471-slowdns"
 	if oneFT443 != want1FT443 {
 		t.Fatalf("1FTunnel WS:443 mismatch:\n got: %s\nwant: %s", oneFT443, want1FT443)
 	}
 
 	// 3. HC VLESS Port 80 & Port 443: exact same format, only port changes
 	hc80 := bot.buildHCVlessURI(acc, "dns.example.com", 80)
-	if hc80 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:80?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
+	if hc80 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:80?type=ws&path=%2Fvless&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
 		t.Fatalf("unexpected HC WS:80 URI: %s", hc80)
 	}
 	hc443 := bot.buildHCVlessURI(acc, "dns.example.com", 443)
-	if hc443 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:443?type=ws&path=%2Fvless%3Fed%3D2048&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
+	if hc443 != "vless://a2a808d8-31c5-4632-b465-e3eac11a97ac@dns.example.com:443?type=ws&path=%2Fvless&security=none&host=dns.example.com&encryption=none#trial4471-hc" {
 		t.Fatalf("unexpected HC WS:443 URI: %s", hc443)
 	}
 }

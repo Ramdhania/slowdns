@@ -17,9 +17,8 @@ type BackupAccountRecord struct {
 	UUID       string    `json:"uuid"`
 	Name       string    `json:"name"`
 	CreatedAt  time.Time `json:"createdAt"`
-	ExpiresAt          time.Time `json:"expiresAt"`
-	PausedRemainingSec int64     `json:"pausedRemainingSec,omitempty"`
-	MaxIP              int       `json:"maxIP"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	MaxIP      int       `json:"maxIP"`
 	QuotaBytes int64     `json:"quotaBytes"`
 	UsedBytes  int64     `json:"usedBytes"`
 	Enabled    bool      `json:"enabled"`

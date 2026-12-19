@@ -54,7 +54,7 @@ func (c *Config) Defaults() {
 		c.MaxStreams = 256
 	}
 	if c.Workers == 0 {
-		c.Workers = 32
+		c.Workers = 16
 	}
 	if c.MaxQPS == 0 {
 		c.MaxQPS = 20000

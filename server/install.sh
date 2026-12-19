@@ -23,7 +23,6 @@ BIN=/usr/local/bin/dns-vless-server
 BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
-REBOOT_BIN=/usr/local/bin/dns-vless-reboot
 SSL_BIN=/usr/local/bin/dns-vless-ssl
 HC_BIN=/usr/local/bin/dns-vless-hc
 
@@ -405,7 +404,7 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -429,57 +428,11 @@ install -o root -g root -m 755 "$TMP/src/server/setup-ssl.sh" "$SSL_BIN"
 if [[ -f "$TMP/src/server/setup-hc.sh" ]]; then
   install -o root -g root -m 755 "$TMP/src/server/setup-hc.sh" "$HC_BIN"
 fi
-if [[ -f "$TMP/src/server/vps-reboot.sh" ]]; then
-  install -o root -g root -m 755 "$TMP/src/server/vps-reboot.sh" "$REBOOT_BIN"
-  rm -f "$CONFIG_DIR/.reboot-request"
-  cat >/etc/systemd/system/dns-vless-vps-reboot.service <<EOF
-[Unit]
-Description=Safe VPS Reboot Triggered from DNS-VLESS Admin Panel
-StartLimitIntervalSec=0
-
-[Service]
-Type=oneshot
-ExecStart=$REBOOT_BIN
-EOF
-  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.service
-  cat >/etc/systemd/system/dns-vless-vps-reboot.path <<EOF
-[Unit]
-Description=Watch Admin VPS Reboot Request ($CONFIG_DIR/.reboot-request)
-
-[Path]
-PathExists=$CONFIG_DIR/.reboot-request
-Unit=dns-vless-vps-reboot.service
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  chmod 644 /etc/systemd/system/dns-vless-vps-reboot.path
-fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
-# Optimasi buffer soket UDP kernel + TCP BBR otomatis (mencegah UdpRcvbufErrors & mempercepat browsing)
-modprobe tcp_bbr >/dev/null 2>&1 || true
-cat >/etc/sysctl.d/99-slowdns-tuning.conf <<'SYSCTL'
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.core.rmem_default=4194304
-net.core.wmem_default=4194304
-net.core.netdev_max_backlog=16384
-SYSCTL
-if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-  cat >>/etc/sysctl.d/99-slowdns-tuning.conf <<'SYSCTL_BBR'
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-SYSCTL_BBR
-fi
-sysctl -p /etc/sysctl.d/99-slowdns-tuning.conf >/dev/null 2>&1 || true
-
 systemctl daemon-reload
 systemctl enable dns-vless-server.service >/dev/null 2>&1 || true
-if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
-  systemctl enable --now dns-vless-vps-reboot.path >/dev/null 2>&1 || true
-fi
 
 rollback() {
   if [[ -n "$BACKUP_CFG" && -f "$BACKUP_CFG" ]]; then
@@ -585,8 +538,6 @@ fi
 printf 'Buka UDP 53, TCP 53, dan TCP 80 (SSL) di firewall provider VPS Anda.\n'
 printf 'Jangan pasang record AAAA pada host nameserver ini.\n\n'
 
-TCP_CC=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown)
-printf 'Kernel TCP   : %s (UDP buffer 16 MB + NOTRACK loopback HC)\n' "$TCP_CC"
 if [[ "$SSL_ACTIVE" == "1" ]]; then
   printf "SSL Port 443 : AKTIF (Let's Encrypt ECDSA - %s)\n" "$NAMESERVER"
 else

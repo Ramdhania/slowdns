@@ -337,13 +337,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !tcp && budget > 0 {
 		p.budget.Store(int32(budget))
 	}
-	rt := s.CurrentTuning()
-	// Cap UDP DNS answers at live rt.UDPCap (default 1024B on 1232B configs)
-	// to avoid silent >1050B UDP drops on mobile operator resolvers while still
-	// packing 2x450B KCP segments cleanly into short poll answers.
-	if !tcp && s.cfg.MaxUDP <= 1232 && rt.UDPCap >= MinUDPCap && budget > rt.UDPCap {
-		budget = rt.UDPCap
-	}
 	p.qtype.Store(uint32(effType))
 	p.deemMode.Store(deemMode)
 	// Never hold the state-map lock while waiting for KCP output.
@@ -353,13 +346,9 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		budget = 512
 	}
 	payload := make([]byte, 0, budget)
-	waited := false
 	for {
-		var packet []byte
-		if len(p.stash) > 0 {
-			packet = p.stash[0]
-			p.stash = p.stash[1:]
-		}
+		packet := p.stash
+		p.stash = nil
 		if packet == nil {
 			select {
 			case packet = <-p.outgoing:
@@ -368,25 +357,14 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 					return finish()
 				}
-				// Piggyback ACK (default 10 ms, live-tunable 0..20 ms): when this query
-				// carried an upstream KCP packet, wait briefly OUTSIDE p.send.Lock() so
-				// KCP ACK / fast replies ride the same DNS round-trip without blocking polls.
-				if !waited && len(packets) > 0 && rt.PiggybackAckMs > 0 && len(s.jobs) < 12 {
-					waited = true
-					p.send.Unlock()
-					timer := time.NewTimer(time.Duration(rt.PiggybackAckMs) * time.Millisecond)
+				if len(s.jobs) < 4 {
+					timer := time.NewTimer(2 * time.Millisecond)
 					select {
 					case packet = <-p.outgoing:
 					case <-timer.C:
 					case <-s.ctx.Done():
 					}
 					timer.Stop()
-					p.send.Lock()
-					if packet != nil && len(p.stash) > 0 {
-						p.stash = append(p.stash, packet)
-						packet = p.stash[0]
-						p.stash = p.stash[1:]
-					}
 				}
 			}
 		}
@@ -398,21 +376,12 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		r.Answer = s.encodeAnswers(q.Name, effType, candidate, deemMode)
 		wire := send()
 		if len(wire) > budget {
+			p.stash = packet
 			if len(payload) == 0 {
-				p.stashFails++
-				if p.stashFails >= 3 {
-					p.stashFails = 0
-					s.hub.drops.Add(1)
-				} else {
-					p.stash = append([][]byte{packet}, p.stash...)
-					r.Flags |= 0x0200
-				}
-			} else {
-				p.stash = append([][]byte{packet}, p.stash...)
+				r.Flags |= 0x0200
 			}
 			break
 		}
-		p.stashFails = 0
 		payload = candidate
 	}
 	r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)

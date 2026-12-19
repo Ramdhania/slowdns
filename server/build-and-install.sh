@@ -117,16 +117,44 @@ WantedBy=multi-user.target
 EOF
   chmod 644 /etc/systemd/system/dns-vless-service-restart.path
 fi
+if [[ -f "$SCRIPT_DIR/node-firewall.sh" ]]; then
+  install -o root -g root -m 755 "$SCRIPT_DIR/node-firewall.sh" /usr/local/bin/dns-vless-node-fw
+  cat >/etc/systemd/system/dns-vless-node-fw.service <<'EOF'
+[Unit]
+Description=Apply DNS-VLESS Node API Firewall Whitelist (TCP 8089)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/dns-vless-node-fw /etc/dns-vless-server/config.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-node-fw.service
+fi
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-server.service" /etc/systemd/system/dns-vless-server.service
 install -o root -g root -m 644 "$SCRIPT_DIR/dns-vless-bot.service" /etc/systemd/system/dns-vless-bot.service
 
-# Pastikan tidak ada sisa sysctl 4MB/BBR atau NOTRACK loopback 5353 agar kernel tetap standar Ubuntu
+# Bersihkan sisa NOTRACK loopback 5353 & file lama 99-slowdns-tuning.conf (digantikan 99-slowdns-kernel.conf)
 rm -f /etc/sysctl.d/99-slowdns-tuning.conf
 if command -v iptables >/dev/null 2>&1; then
   for hc_dir in "--dport" "--sport"; do
     iptables -w 5 -t raw -D PREROUTING -i lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
     iptables -w 5 -t raw -D OUTPUT -o lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
   done
+fi
+
+# Default Kernel Sysctl: Setelan Hard (bbr, fq, 4MB/16MB) bila belum dipilih manual di Bot Telegram
+if [[ ! -s /etc/dns-vless-server/kernel.env ]] || ! grep -q '^KERNEL_PROFILE=' /etc/dns-vless-server/kernel.env 2>/dev/null; then
+  printf 'KERNEL_PROFILE=hard\n' > /etc/dns-vless-server/kernel.env
+fi
+chown dns-vless:dns-vless /etc/dns-vless-server/kernel.env 2>/dev/null || true
+chmod 640 /etc/dns-vless-server/kernel.env 2>/dev/null || true
+if [[ -x /usr/local/bin/dns-vless-kernel-apply ]]; then
+  /usr/local/bin/dns-vless-kernel-apply || true
 fi
 
 CONFIG=/etc/dns-vless-server/config.json
@@ -191,7 +219,11 @@ else
 import json, sys
 srv = json.load(open(sys.argv[1]))
 bot = json.load(open(sys.argv[2]))
-bot["apiUrl"] = "http://" + srv.get("apiListen", "127.0.0.1:8089")
+_al = str(srv.get("apiListen", "127.0.0.1:8089"))
+_ah, _, _ap = _al.rpartition(":")
+_dial = f"127.0.0.1:{_ap}" if _ah in ("", "0.0.0.0", "::", "[::]") else _al
+_sch = "https" if srv.get("apiTlsCertFile") and srv.get("apiTlsKeyFile") else "http"
+bot["apiUrl"] = f"{_sch}://{_dial}"
 bot["apiToken"] = srv.get("apiToken", "")
 bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
 if bot.get("defaultResolver") in ("", None, "1.1.1.1:53"):
@@ -212,6 +244,12 @@ for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.js
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
+  fi
+done
+for tf in /etc/dns-vless-server/tls-cert.pem /etc/dns-vless-server/tls-key.pem /etc/dns-vless-server/api-tls.crt /etc/dns-vless-server/api-tls.key; do
+  if [[ -f "$tf" ]]; then
+    chown root:dns-vless "$tf"
+    chmod 640 "$tf"
   fi
 done
 

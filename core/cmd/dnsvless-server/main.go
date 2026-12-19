@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.5.5.3-hybrid-v4.7hc-restartbtn"
+const version = "0.6.1-hybrid-v4.7hc-multiserver"
 
 func main() { os.Exit(run()) }
 
@@ -29,6 +29,8 @@ func run() int {
 	user := flag.String("user", "", "account name or UUID for -profile (optional)")
 	qtype := flag.String("qtype", "SPF", "profile QTYPE (for dnstt format)")
 	resolver := flag.String("resolver", "112.215.198.248:53", "profile recursive resolver")
+	apiCertInit := flag.Bool("api-cert-init", false, "ensure API TLS cert exists and print SHA-256 fingerprint")
+	apiCertIP := flag.String("api-cert-ip", "", "optional public IPv4 to include in API TLS cert SAN")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -62,6 +64,19 @@ func run() int {
 	}
 	if *check {
 		fmt.Println("Config valid:", cfg.Summary())
+		return 0
+	}
+	if *apiCertInit {
+		if cfg.APITLSCertFile == "" || cfg.APITLSKeyFile == "" {
+			fmt.Fprintln(os.Stderr, "apiTlsCertFile and apiTlsKeyFile are not set in config.json")
+			return 2
+		}
+		fp, err := server.EnsureAPITLSCert(cfg.APITLSCertFile, cfg.APITLSKeyFile, cfg.Nameserver, *apiCertIP)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Failed to initialize API TLS cert:", err)
+			return 2
+		}
+		fmt.Println(fp)
 		return 0
 	}
 	if *showPubKey {

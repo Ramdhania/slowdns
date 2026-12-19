@@ -8,9 +8,11 @@ BRANCH="${SLOWDNS_BRANCH:-main}"
 TARBALL_URL="https://github.com/$REPO/archive/refs/heads/$BRANCH.tar.gz"
 
 NONINTERACTIVE="${SLOWDNS_NONINTERACTIVE:-0}"
+INSTALL_NODE="${SLOWDNS_NODE:-0}"
 for arg in "$@"; do
   case "$arg" in
     --update|-y|--yes) NONINTERACTIVE=1 ;;
+    --node|node) INSTALL_NODE=1 ;;
   esac
 done
 
@@ -26,6 +28,7 @@ NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
 REBOOT_BIN=/usr/local/bin/dns-vless-reboot
 KERNEL_APPLY_BIN=/usr/local/bin/dns-vless-kernel-apply
 SERVICE_RESTART_BIN=/usr/local/bin/dns-vless-restart-services
+NODE_FW_BIN=/usr/local/bin/dns-vless-node-fw
 SSL_BIN=/usr/local/bin/dns-vless-ssl
 HC_BIN=/usr/local/bin/dns-vless-hc
 
@@ -225,18 +228,47 @@ PY
   TUNNEL="${META[0]}"
   NAMESERVER="${META[1]}"
   LISTEN_IP="${META[2]}"
+  if python3 - "$TMP/config.json" <<'PY' 2>/dev/null
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if c.get("apiTlsCertFile") else 1)
+PY
+  then
+    INSTALL_NODE=1
+  fi
 else
   [[ "$NONINTERACTIVE" == "0" ]] || fail 'Instalasi baru memerlukan input domain (jangan pakai --update).'
-  prompt_read $'\nDomain yang DNS-nya Anda kuasai (contoh: contoh.com): ' DOMAIN
+  if [[ "$INSTALL_NODE" == "1" ]]; then
+    printf '\n============================================================\n'
+    printf 'MODE NODE MULTI-SERVER (HTTPS + FIREWALL WHITELIST IP MASTER)\n'
+    printf '============================================================\n'
+  fi
+  prompt_read $'\nDomain utama yang DNS-nya Anda kuasai (contoh: budistoremail.my.id): ' DOMAIN
   DOMAIN=$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
   [[ -n "$DOMAIN" ]] || fail 'Domain wajib diisi.'
-  TUNNEL="dnstt.$DOMAIN"
-  NAMESERVER="dns.$DOMAIN"
+
+  NODE_MASTER_IPS=""
+  if [[ "$INSTALL_NODE" == "1" ]]; then
+    prompt_read 'Prefix subdomain unik untuk VPS Node ini (contoh: sgdo / sglw / id1, kosongkan jika pakai default dnstt/dns): ' NODE_PREFIX
+    NODE_PREFIX=$(printf '%s' "$NODE_PREFIX" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')
+    if [[ -n "$NODE_PREFIX" ]]; then
+      TUNNEL="dnstt-${NODE_PREFIX}.${DOMAIN}"
+      NAMESERVER="dns-${NODE_PREFIX}.${DOMAIN}"
+    else
+      TUNNEL="dnstt.$DOMAIN"
+      NAMESERVER="dns.$DOMAIN"
+    fi
+    prompt_read 'IPv4 publik VPS Master (yang menjalankan Bot Telegram, pisah koma jika >1): ' NODE_MASTER_IPS
+    [[ -n "$NODE_MASTER_IPS" ]] || fail 'IPv4 VPS Master wajib diisi untuk whitelist firewall API Node.'
+  else
+    TUNNEL="dnstt.$DOMAIN"
+    NAMESERVER="dns.$DOMAIN"
+  fi
   LISTEN_IP="${DNS_VLESS_LISTEN_IP:-$LOCAL_IP}"
 
-  python3 - "$TMP/config.json" "$TUNNEL" "$NAMESERVER" "$LISTEN_IP" <<'PY'
-import json, secrets, sys
-path, domain, ns, ip = sys.argv[1:]
+  python3 - "$TMP/config.json" "$TUNNEL" "$NAMESERVER" "$LISTEN_IP" "$INSTALL_NODE" "$NODE_MASTER_IPS" <<'PY'
+import ipaddress, json, secrets, sys
+path, domain, ns, ip, is_node, raw_masters = sys.argv[1:]
 c = {
     "listen": ip + ":53",
     "altListen": ip + ":5300",
@@ -254,6 +286,23 @@ c = {
     "workers": 32,
     "maxQPS": 50000,
 }
+if is_node == "1":
+    masters = []
+    for part in raw_masters.replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "/" in part:
+            ipaddress.ip_network(part, strict=False)
+        else:
+            ipaddress.ip_address(part)
+        masters.append(part)
+    if not masters:
+        raise SystemExit("Minimal 1 IPv4 VPS Master yang valid wajib diisi.")
+    c["apiListen"] = "0.0.0.0:8089"
+    c["apiTlsCertFile"] = "/etc/dns-vless-server/api-tls.crt"
+    c["apiTlsKeyFile"] = "/etc/dns-vless-server/api-tls.key"
+    c["apiAllowedIps"] = masters
 with open(path, "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
@@ -271,25 +320,47 @@ except ValueError:
 PY
 )
 if [[ -z "$PUBLIC_DEFAULT" ]]; then
-  DETECTED_IP=$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)
-  if python3 - "$DETECTED_IP" <<'PY' 2>/dev/null
+  for ip_url in https://api.ipify.org https://ifconfig.me/ip https://ipv4.icanhazip.com https://checkip.amazonaws.com; do
+    DETECTED_IP=$(curl -4 -fsS --max-time 3 "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ -n "$DETECTED_IP" ]] && python3 - "$DETECTED_IP" <<'PY' 2>/dev/null
 import ipaddress, sys
 a = ipaddress.IPv4Address(sys.argv[1])
 sys.exit(0 if a.is_global and not a.is_multicast and not a.is_reserved else 1)
 PY
-  then
+    then
+      PUBLIC_DEFAULT="$DETECTED_IP"
+      break
+    fi
+  done
+fi
+if [[ -z "$PUBLIC_DEFAULT" && -n "${NAMESERVER:-}" ]]; then
+  DETECTED_IP=$(python3 - "$NAMESERVER" <<'PY' 2>/dev/null || true
+import ipaddress, socket, sys
+try:
+    ip = socket.gethostbyname(sys.argv[1])
+    a = ipaddress.IPv4Address(ip)
+    if a.is_global and not a.is_multicast and not a.is_reserved:
+        print(ip)
+except Exception:
+    pass
+PY
+  )
+  if [[ -n "$DETECTED_IP" ]]; then
     PUBLIC_DEFAULT="$DETECTED_IP"
   fi
 fi
 
-if [[ "$NONINTERACTIVE" == "1" && -n "$PUBLIC_DEFAULT" ]]; then
+if [[ "$NONINTERACTIVE" == "1" ]]; then
+  PUBLIC_IP="${PUBLIC_DEFAULT:-$LOCAL_IP}"
+elif [[ "$IS_UPGRADE" == "1" && -n "$PUBLIC_DEFAULT" ]]; then
   PUBLIC_IP="$PUBLIC_DEFAULT"
 else
   prompt_read "IPv4 publik VPS untuk record A [${PUBLIC_DEFAULT:-wajib diisi}]: " PUBLIC_IP
   PUBLIC_IP="${PUBLIC_IP:-$PUBLIC_DEFAULT}"
 fi
 
-python3 - "$PUBLIC_IP" <<'PY' || fail 'IPv4 publik tidak valid.'
+if [[ "$NONINTERACTIVE" == "0" || "$IS_UPGRADE" == "0" ]]; then
+  python3 - "$PUBLIC_IP" <<'PY' || fail 'IPv4 publik tidak valid.'
 import ipaddress, sys
 try:
     a = ipaddress.IPv4Address(sys.argv[1])
@@ -297,6 +368,7 @@ try:
 except Exception:
     sys.exit(1)
 PY
+fi
 
 if ! systemctl is-active --quiet dns-vless-server.service; then
   python3 - "$LISTEN_IP" <<'PY' || fail 'Port 53/5300 pada IP pilihan sedang dipakai (misal oleh systemd-resolved). Periksa: ss -luntp | grep -E ":53 |:5300 "'
@@ -328,7 +400,11 @@ if [[ -f "$BOT_CONFIG" ]]; then
 import json, sys
 srv = json.load(open(sys.argv[1]))
 bot = json.load(open(sys.argv[2]))
-bot["apiUrl"] = "http://" + srv.get("apiListen", "127.0.0.1:8089")
+_al = str(srv.get("apiListen", "127.0.0.1:8089"))
+_ah, _, _ap = _al.rpartition(":")
+_dial = f"127.0.0.1:{_ap}" if _ah in ("", "0.0.0.0", "::", "[::]") else _al
+_sch = "https" if srv.get("apiTlsCertFile") and srv.get("apiTlsKeyFile") else "http"
+bot["apiUrl"] = f"{_sch}://{_dial}"
 bot["apiToken"] = srv.get("apiToken", "")
 bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
 bot.setdefault("defaultQtype", "SPF")
@@ -356,7 +432,7 @@ PY
 else
   INPUT_BOT_TOKEN=""
   INPUT_ADMIN_IDS=""
-  if [[ "$NONINTERACTIVE" == "0" ]]; then
+  if [[ "$NONINTERACTIVE" == "0" && "$INSTALL_NODE" == "0" ]]; then
     printf '\n--- Pengaturan Bot Telegram (Opsional, bisa diisi nanti) ---\n'
     prompt_read 'Token Bot Telegram dari @BotFather (kosongkan untuk lewati): ' INPUT_BOT_TOKEN
     if [[ -n "$INPUT_BOT_TOKEN" ]]; then
@@ -423,7 +499,7 @@ for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
   fi
 done
-for tf in "$CONFIG_DIR/tls-cert.pem" "$CONFIG_DIR/tls-key.pem"; do
+for tf in "$CONFIG_DIR/tls-cert.pem" "$CONFIG_DIR/tls-key.pem" "$CONFIG_DIR/api-tls.crt" "$CONFIG_DIR/api-tls.key"; do
   if [[ -f "$tf" ]]; then
     chown root:dns-vless "$tf"
     chmod 640 "$tf"
@@ -518,16 +594,48 @@ WantedBy=multi-user.target
 EOF
   chmod 644 /etc/systemd/system/dns-vless-service-restart.path
 fi
+if [[ -f "$TMP/src/server/node-firewall.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/node-firewall.sh" "$NODE_FW_BIN"
+  cat >/etc/systemd/system/dns-vless-node-fw.service <<EOF
+[Unit]
+Description=Apply DNS-VLESS Node API Firewall Whitelist (TCP 8089)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$NODE_FW_BIN $CONFIG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-node-fw.service
+fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
-# Pastikan tidak ada sisa sysctl 4MB/BBR atau NOTRACK loopback 5353 dari v5.1/v5.2 agar kernel tetap standar Ubuntu
+# Bersihkan sisa NOTRACK loopback 5353 & file lama 99-slowdns-tuning.conf (digantikan 99-slowdns-kernel.conf)
 rm -f /etc/sysctl.d/99-slowdns-tuning.conf
 if command -v iptables >/dev/null 2>&1; then
   for hc_dir in "--dport" "--sport"; do
     iptables -w 5 -t raw -D PREROUTING -i lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
     iptables -w 5 -t raw -D OUTPUT -o lo -p udp "$hc_dir" 5353 -m comment --comment dns-vless-hc-notrack -j CT --notrack 2>/dev/null || true
   done
+fi
+
+# Default Kernel Sysctl saat instal baru maupun update: Setelan Hard (bbr, fq, 4MB/16MB).
+# Jika admin sudah memilih profil lain lewat Bot Telegram (kernel.env sudah ada), pilihan admin tetap dipertahankan.
+if [[ ! -s "$CONFIG_DIR/kernel.env" ]] || ! grep -q '^KERNEL_PROFILE=' "$CONFIG_DIR/kernel.env" 2>/dev/null; then
+  printf 'KERNEL_PROFILE=hard\n' > "$CONFIG_DIR/kernel.env"
+fi
+if id dns-vless >/dev/null 2>&1; then
+  chown dns-vless:dns-vless "$CONFIG_DIR/kernel.env"
+fi
+chmod 640 "$CONFIG_DIR/kernel.env"
+if [[ -x "$KERNEL_APPLY_BIN" ]]; then
+  echo '==> Menerapkan profil Kernel Sysctl aktif (default: Setelan Hard — bisa diubah dari Bot Telegram)...'
+  "$KERNEL_APPLY_BIN" || true
 fi
 
 systemctl daemon-reload
@@ -540,6 +648,19 @@ if [[ -f /etc/systemd/system/dns-vless-kernel-apply.path ]]; then
 fi
 if [[ -f /etc/systemd/system/dns-vless-service-restart.path ]]; then
   systemctl enable --now dns-vless-service-restart.path >/dev/null 2>&1 || true
+fi
+if [[ "$INSTALL_NODE" == "1" ]]; then
+  "$BIN" -config "$CONFIG" -api-cert-init -api-cert-ip "$PUBLIC_IP" >/dev/null 2>&1 || true
+  for tf in "$CONFIG_DIR/api-tls.crt" "$CONFIG_DIR/api-tls.key"; do
+    if [[ -f "$tf" ]]; then
+      chown root:dns-vless "$tf"
+      chmod 640 "$tf"
+    fi
+  done
+  if [[ -x "$NODE_FW_BIN" ]]; then
+    "$NODE_FW_BIN" "$CONFIG" || true
+    systemctl enable dns-vless-node-fw.service >/dev/null 2>&1 || true
+  fi
 fi
 
 rollback() {
@@ -649,6 +770,12 @@ fi
 printf 'Buka UDP 53, TCP 53, dan TCP 80 (SSL) di firewall provider VPS Anda.\n'
 printf 'Jangan pasang record AAAA pada host nameserver ini.\n\n'
 
+CUR_KERNEL_PROF="hard"
+if [[ -f "$CONFIG_DIR/kernel.env" ]]; then
+  _kp=$(grep -m1 '^KERNEL_PROFILE=' "$CONFIG_DIR/kernel.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]"' | tr -d "'")
+  if [[ -n "$_kp" ]]; then CUR_KERNEL_PROF="$_kp"; fi
+fi
+printf 'Kernel Sysctl: %s (ubah kapan saja di Bot -> Tuning Performa -> Kernel Sysctl)\n' "$CUR_KERNEL_PROF"
 if [[ "$SSL_ACTIVE" == "1" ]]; then
   printf "SSL Port 443 : AKTIF (Let's Encrypt ECDSA - %s)\n" "$NAMESERVER"
 else
@@ -666,12 +793,30 @@ fi
 if [[ "$BOT_READY" == "1" ]]; then
   printf 'Bot Telegram : AKTIF (kirim /start ke bot Anda)\n'
   printf 'Cek bot      : dns-vlessctl bot-status\n'
+elif [[ "$INSTALL_NODE" == "1" ]]; then
+  printf 'Bot Telegram : NONAKTIF (Mode Node — dikontrol dari Bot VPS Master)\n'
 else
   printf 'Bot Telegram : BELUM AKTIF (belum diisi token/adminIds)\n'
   printf 'Aktifkan bot : nano /etc/dns-vless-server/bot.json\n'
   printf 'Lalu jalankan: systemctl enable --now dns-vless-bot\n'
 fi
 
+if [[ "$INSTALL_NODE" == "1" ]]; then
+  JOIN_CODE=$("$CTL_BIN" join-code 2>/dev/null || true)
+  printf '\n============================================================\n'
+  printf 'JOIN CODE NODE MULTI-SERVER (TEMPEL DI BOT TELEGRAM MASTER)\n'
+  printf '============================================================\n'
+  if [[ -n "$JOIN_CODE" ]]; then
+    printf '%s\n' "$JOIN_CODE"
+  else
+    printf 'Jalankan: sudo dns-vlessctl join-code\n'
+  fi
+  printf '------------------------------------------------------------\n'
+  printf 'Buka Panel Admin Bot Master -> 🌐 Kelola Server -> ➕ Tambah Server\n'
+  printf 'Pastikan port TCP 8089 terbuka di firewall provider VPS Node ini\n'
+  printf '(di dalam OS sudah otomatis di-whitelist khusus IP VPS Master).\n'
+  printf '============================================================\n'
+fi
 printf '\nPerintah cepat CLI:\n'
 printf '  dns-vlessctl status\n'
 printf "  dns-vlessctl ssl           (pasang / perbarui SSL Let's Encrypt Port 443)\n"

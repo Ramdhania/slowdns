@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"net/url"
@@ -155,7 +156,8 @@ type RuntimeTuningView struct {
 type PendingAction struct {
 	Kind         string
 	TargetID     int64
-	TargetUUID   string
+	TargetUUID     string
+	TargetServerID string
 	DraftText    string
 	DraftPhotoID string
 	DraftName    string
@@ -172,9 +174,15 @@ type Bot struct {
 	tgClient *http.Client
 	api      *http.Client
 
-	pendMu       sync.Mutex
-	pending      map[int64]PendingAction
-	broadcasting atomic.Bool
+	srvMu          sync.RWMutex
+	selectedServer map[int64]string
+	tlsMu          sync.RWMutex
+	tlsTransports  map[string]*http.Transport
+
+	pendMu         sync.Mutex
+	pending        map[int64]PendingAction
+	broadcasting      atomic.Bool
+	autoBackupRunning atomic.Bool
 }
 
 func main() {
@@ -211,6 +219,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("gagal inisialisasi bot store: %v", err)
 	}
+	store.EnsureLocalServer(cfg.APIURL, cfg.APIToken)
 
 	admins := make(map[int64]bool, len(cfg.AdminIDs))
 	for _, id := range cfg.AdminIDs {
@@ -223,7 +232,9 @@ func main() {
 		store:    store,
 		tgClient: &http.Client{Timeout: 45 * time.Second},
 		api:      &http.Client{Timeout: 10 * time.Second},
-		pending:  make(map[int64]PendingAction),
+		selectedServer: make(map[int64]string),
+		tlsTransports:  make(map[string]*http.Transport),
+		pending:        make(map[int64]PendingAction),
 	}
 
 	bot.deleteWebhook()
@@ -232,7 +243,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v5.5.3-hybrid (Restart Server & HC + Kernel 3-Mode + Persistent Stats + My VPS + HC Dual-Mode) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.1-hybrid (Multi-Server Per-Server HTTPS + Firewall Whitelist + Restart/Kernel/Stats/MyVPS + HC v4.7) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
 
@@ -433,15 +445,72 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 
 	case data == "u:create":
 		b.answerCallback(cbID, "")
-		b.showUserCreateScreen(chatID, msgID, user)
+		b.showUserCreateScreen(chatID, msgID, user, "")
+
+	case strings.HasPrefix(data, "u:create:full:"):
+		srvID := strings.TrimPrefix(data, "u:create:full:")
+		if srv, ok := b.store.GetServer(srvID); ok && srv.Enabled {
+			b.answerCallback(cbID, "")
+			b.showUserCreateScreen(chatID, msgID, user, srv.ID)
+			return
+		}
+		b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru. Silakan pilih server lain yang berwarna hijau (🟢).")
+
+	case strings.HasPrefix(data, "u:create:srv:"):
+		srvID := strings.TrimPrefix(data, "u:create:srv:")
+		if srv, ok := b.store.GetServer(srvID); ok && !srv.Enabled {
+			b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru. Silakan pilih server lain.")
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.showUserCreateScreen(chatID, msgID, user, srvID)
 
 	case data == "u:create:auto":
+		firstSrv := b.serverByID(LocalServerID)
+		if srvs := b.store.ListServers(); len(srvs) > 0 {
+			firstSrv = srvs[0]
+		}
+		if !firstSrv.Enabled {
+			b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru.")
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
 		b.answerCallback(cbID, "Membuat akun...")
-		b.executeUserCreateAccount(chatID, msgID, user, "")
+		b.executeUserCreateAccount(chatID, msgID, user, firstSrv.ID, "")
+
+	case strings.HasPrefix(data, "u:create:auto:"):
+		srvID := strings.TrimPrefix(data, "u:create:auto:")
+		if srv, ok := b.store.GetServer(srvID); ok && !srv.Enabled {
+			b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru.")
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
+		b.answerCallback(cbID, "Membuat akun...")
+		b.executeUserCreateAccount(chatID, msgID, user, srvID, "")
 
 	case data == "u:create:custom":
+		firstSrv := b.serverByID(LocalServerID)
+		if srvs := b.store.ListServers(); len(srvs) > 0 {
+			firstSrv = srvs[0]
+		}
+		if !firstSrv.Enabled {
+			b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru.")
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
 		b.answerCallback(cbID, "")
-		b.promptUserCustomName(chatID, msgID, user)
+		b.promptUserCustomName(chatID, msgID, user, firstSrv.ID)
+
+	case strings.HasPrefix(data, "u:create:custom:"):
+		srvID := strings.TrimPrefix(data, "u:create:custom:")
+		if srv, ok := b.store.GetServer(srvID); ok && !srv.Enabled {
+			b.answerCallbackAlert(cbID, "🔴 Server Full!\n\nServer ini sedang penuh / ditutup sementara untuk pembuatan akun baru.")
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
+		b.answerCallback(cbID, "")
+		b.promptUserCustomName(chatID, msgID, user, srvID)
 
 	case data == "u:detail":
 		b.answerCallback(cbID, "Memuat detail akun...")
@@ -533,9 +602,150 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.answerCallback(cbID, "")
 		b.showAdminForceJoin(chatID, msgID, admin.ID, page)
 
+	case data == "a:srvs":
+		b.answerCallback(cbID, "Memuat daftar server...")
+		b.showAdminServers(chatID, msgID, admin.ID, "")
+
+	case strings.HasPrefix(data, "a:srvs:pick:"):
+		target := strings.TrimPrefix(data, "a:srvs:pick:")
+		b.answerCallback(cbID, "Memuat daftar server...")
+		b.showAdminServerPicker(chatID, msgID, admin.ID, target)
+
+	case data == "a:srv:add":
+		b.answerCallback(cbID, "")
+		b.promptAdminAddServerName(chatID, msgID, admin.ID)
+
+	case data == "a:srv:tut:1":
+		b.answerCallback(cbID, "")
+		b.showAdminAddServerTutorial(chatID, msgID, admin.ID, 1)
+
+	case data == "a:srv:tut:2":
+		b.answerCallback(cbID, "")
+		b.showAdminAddServerTutorial(chatID, msgID, admin.ID, 2)
+
+	case strings.HasPrefix(data, "a:srv:pick:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "a:srv:pick:"), ":", 2)
+		srvID := parts[0]
+		target := "home"
+		if len(parts) == 2 && parts[1] != "" {
+			target = parts[1]
+		}
+		if srv, ok := b.setAdminServer(admin.ID, srvID); ok {
+			b.answerCallback(cbID, "Target: "+srv.Name)
+		} else {
+			b.answerCallback(cbID, "Server tidak ditemukan")
+		}
+		b.navigateAdminTarget(chatID, msgID, admin, target)
+
+	case strings.HasPrefix(data, "a:srv:go:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "a:srv:go:"), ":", 2)
+		srvID := parts[0]
+		target := "home"
+		if len(parts) == 2 && parts[1] != "" {
+			target = parts[1]
+		}
+		b.setAdminServer(admin.ID, srvID)
+		b.answerCallback(cbID, "Membuka...")
+		b.navigateAdminTarget(chatID, msgID, admin, target)
+
+	case strings.HasPrefix(data, "a:srv:use:"):
+		srvID := strings.TrimPrefix(data, "a:srv:use:")
+		if srv, ok := b.setAdminServer(admin.ID, srvID); ok {
+			b.answerCallback(cbID, "✅ Server aktif: "+srv.Name)
+		} else {
+			b.answerCallback(cbID, "Server tidak ditemukan")
+		}
+		b.showAdminHome(chatID, msgID, admin.ID)
+
+	case strings.HasPrefix(data, "a:srv:ren:"):
+		srvID := strings.TrimPrefix(data, "a:srv:ren:")
+		b.answerCallback(cbID, "")
+		b.promptAdminRenameServer(chatID, msgID, admin.ID, srvID)
+
+	case strings.HasPrefix(data, "a:srv:qtog:"):
+		srvID := strings.TrimPrefix(data, "a:srv:qtog:")
+		srv, ok := b.store.GetServer(srvID)
+		if !ok {
+			b.answerCallback(cbID, "Server tidak ditemukan")
+			b.showAdminServers(chatID, msgID, admin.ID, "")
+			return
+		}
+		next := !srv.Enabled
+		var notice string
+		if err := b.store.SetServerEnabled(srvID, next); err != nil {
+			b.answerCallback(cbID, "Gagal mengubah status server")
+			notice = "❌ Gagal mengubah status server."
+		} else if next {
+			b.answerCallback(cbID, "🟢 Server ON di Bot Telegram")
+			notice = fmt.Sprintf("🟢 <b>%s</b> diaktifkan kembali di Bot Telegram.", html.EscapeString(srv.Name))
+		} else {
+			b.answerCallback(cbID, "🔴 Server OFF di Bot (User lihat: Server Full)")
+			notice = fmt.Sprintf("🔴 <b>%s</b> dinonaktifkan di Bot Telegram (tampil merah &amp; <b>Server Full</b> ke user • layanan VPN tetap berjalan normal).", html.EscapeString(srv.Name))
+		}
+		b.showAdminServers(chatID, msgID, admin.ID, notice)
+
+	case strings.HasPrefix(data, "a:srv:tog:"):
+		srvID := strings.TrimPrefix(data, "a:srv:tog:")
+		srv, ok := b.store.GetServer(srvID)
+		if !ok {
+			b.answerCallback(cbID, "Server tidak ditemukan")
+			b.showAdminServers(chatID, msgID, admin.ID, "")
+			return
+		}
+		next := !srv.Enabled
+		var notice string
+		if err := b.store.SetServerEnabled(srvID, next); err != nil {
+			b.answerCallback(cbID, "Gagal mengubah status server")
+		} else if next {
+			b.answerCallback(cbID, "🟢 Server ON di Bot Telegram")
+			notice = "🟢 <b>Server diaktifkan di Bot Telegram!</b> User dapat membuat akun baru di server ini."
+		} else {
+			b.answerCallback(cbID, "🔴 Server OFF di Bot (User lihat: Server Full)")
+			notice = "🔴 <b>Server dinonaktifkan di Bot Telegram!</b> Pada menu user server berwarna merah &amp; muncul notif <b>Server Full</b>, sedangkan layanan VPN di server ini tetap berjalan seperti biasa."
+		}
+		b.showAdminServerDetail(chatID, msgID, admin.ID, srvID, notice)
+
+	case strings.HasPrefix(data, "a:srv:test:"):
+		srvID := strings.TrimPrefix(data, "a:srv:test:")
+		b.answerCallback(cbID, "Menguji koneksi HTTPS...")
+		srv, ok := b.store.GetServer(srvID)
+		if !ok {
+			b.showAdminServers(chatID, msgID, admin.ID, "❌ Server tidak ditemukan.")
+			return
+		}
+		p := b.probeNode(srv)
+		notice := fmt.Sprintf("✅ <b>Tes Koneksi Sukses!</b> Respon: <b>%d ms</b> (Sesi: %d/%d)", p.LatencyMs, p.OnlineSessions, p.MaxSessions)
+		if !p.Online {
+			notice = "❌ <b>Tes Koneksi Gagal:</b> <code>" + html.EscapeString(trimRunes(p.ErrMsg, 120)) + "</code>"
+		}
+		b.showAdminServerDetail(chatID, msgID, admin.ID, srvID, notice)
+
+	case strings.HasPrefix(data, "a:srv:del:"):
+		srvID := strings.TrimPrefix(data, "a:srv:del:")
+		b.answerCallback(cbID, "")
+		b.confirmAdminDeleteServer(chatID, msgID, admin.ID, srvID)
+
+	case strings.HasPrefix(data, "a:srv:delok:"):
+		srvID := strings.TrimPrefix(data, "a:srv:delok:")
+		if err := b.store.RemoveServer(srvID); err != nil {
+			b.answerCallback(cbID, "Gagal menghapus server")
+			b.showAdminServers(chatID, msgID, admin.ID, "❌ "+html.EscapeString(err.Error()))
+			return
+		}
+		if b.adminServer(admin.ID).ID == srvID {
+			b.setAdminServer(admin.ID, LocalServerID)
+		}
+		b.answerCallback(cbID, "🗑 Server dihapus dari bot")
+		b.showAdminServers(chatID, msgID, admin.ID, "✅ <b>Server berhasil dihapus dari daftar Bot Master.</b>")
+
+	case strings.HasPrefix(data, "a:srv:"):
+		srvID := strings.TrimPrefix(data, "a:srv:")
+		b.answerCallback(cbID, "Memuat detail server...")
+		b.showAdminServerDetail(chatID, msgID, admin.ID, srvID, "")
+
 	case data == "a:status":
 		b.answerCallback(cbID, "Memuat status...")
-		b.showAdminStatus(chatID, msgID, "")
+		b.showAdminStatus(chatID, msgID, admin.ID, "")
 
 	case data == "a:status:reset":
 		b.answerCallback(cbID, "")
@@ -670,11 +880,11 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case data == "a:gapply":
 		b.answerCallback(cbID, "")
-		b.confirmApplyGlobalToAll(chatID, msgID)
+		b.confirmApplyGlobalToAll(chatID, msgID, admin.ID)
 
 	case data == "a:gapply:yes":
 		b.answerCallback(cbID, "Menerapkan...")
-		b.executeApplyGlobalToAll(chatID, msgID)
+		b.executeApplyGlobalToAll(chatID, msgID, admin.ID)
 
 	case strings.HasPrefix(data, "a:accs:"):
 		parts := strings.Split(strings.TrimPrefix(data, "a:accs:"), ":")
@@ -687,7 +897,7 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 			page, _ = strconv.Atoi(parts[1])
 		}
 		b.answerCallback(cbID, "")
-		b.showAdminAccountsList(chatID, msgID, filter, page)
+		b.showAdminAccountsList(chatID, msgID, admin.ID, filter, page)
 
 	case strings.HasPrefix(data, "a:acc:"):
 		uuid := strings.TrimPrefix(data, "a:acc:")
@@ -701,7 +911,7 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case strings.HasPrefix(data, "a:accrst:"):
 		uuid := strings.TrimPrefix(data, "a:accrst:")
-		if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/reset", nil, nil); err != nil {
+		if err := b.callNodeAPI(b.findAccountServer(admin.ID, uuid), http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/reset", nil, nil); err != nil {
 			b.answerCallback(cbID, "Gagal reset kuota")
 		} else {
 			b.answerCallback(cbID, "Kuota GB direset ke 0")
@@ -710,7 +920,7 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case strings.HasPrefix(data, "a:accrenew:"):
 		uuid := strings.TrimPrefix(data, "a:accrenew:")
-		if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/renew", map[string]any{"days": 30}, nil); err != nil {
+		if err := b.callNodeAPI(b.findAccountServer(admin.ID, uuid), http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/renew", map[string]any{"days": 30}, nil); err != nil {
 			b.answerCallback(cbID, "Gagal perpanjang")
 		} else {
 			b.answerCallback(cbID, "Diperpanjang +30 hari")
@@ -722,7 +932,7 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		var res struct {
 			SessionsClosed int `json:"sessionsClosed"`
 		}
-		if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/kick", nil, &res); err != nil {
+		if err := b.callNodeAPI(b.findAccountServer(admin.ID, uuid), http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/kick", nil, &res); err != nil {
 			b.answerCallback(cbID, "Gagal kick sesi")
 		} else {
 			b.answerCallback(cbID, fmt.Sprintf("%d sesi diputus", res.SessionsClosed))
@@ -734,7 +944,7 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		if len(parts) == 2 {
 			enable := parts[0] == "1"
 			uuid := parts[1]
-			if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/toggle", map[string]any{"enabled": enable}, nil); err != nil {
+			if err := b.callNodeAPI(b.findAccountServer(admin.ID, uuid), http.MethodPost, "/api/accounts/"+url.PathEscape(uuid)+"/toggle", map[string]any{"enabled": enable}, nil); err != nil {
 				b.answerCallback(cbID, "Gagal ubah status")
 			} else if enable {
 				b.answerCallback(cbID, "Akun diaktifkan")
@@ -747,28 +957,28 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 	case strings.HasPrefix(data, "a:accdel:"):
 		uuid := strings.TrimPrefix(data, "a:accdel:")
 		b.answerCallback(cbID, "")
-		b.confirmDeleteOneAccount(chatID, msgID, uuid)
+		b.confirmDeleteOneAccount(chatID, msgID, admin.ID, uuid)
 
 	case strings.HasPrefix(data, "a:accdelok:"):
 		uuid := strings.TrimPrefix(data, "a:accdelok:")
 		b.answerCallback(cbID, "Menghapus akun...")
-		b.executeDeleteOneAccount(chatID, msgID, uuid)
+		b.executeDeleteOneAccount(chatID, msgID, admin.ID, uuid)
 
 	case data == "a:accall:off":
 		b.answerCallback(cbID, "")
-		b.confirmBulkToggleAccounts(chatID, msgID, false)
+		b.confirmBulkToggleAccounts(chatID, msgID, admin.ID, false)
 
 	case data == "a:accall:on":
 		b.answerCallback(cbID, "")
-		b.confirmBulkToggleAccounts(chatID, msgID, true)
+		b.confirmBulkToggleAccounts(chatID, msgID, admin.ID, true)
 
 	case data == "a:accall:off:yes":
 		b.answerCallback(cbID, "Menonaktifkan & mem-pause semua akun...")
-		b.executeBulkToggleAccounts(chatID, msgID, false)
+		b.executeBulkToggleAccounts(chatID, msgID, admin.ID, false)
 
 	case data == "a:accall:on:yes":
 		b.answerCallback(cbID, "Mengaktifkan kembali semua akun...")
-		b.executeBulkToggleAccounts(chatID, msgID, true)
+		b.executeBulkToggleAccounts(chatID, msgID, admin.ID, true)
 
 	case data == "a:create":
 		b.answerCallback(cbID, "")
@@ -826,11 +1036,11 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case data == "a:delall":
 		b.answerCallback(cbID, "")
-		b.confirmDeleteAllAccounts(chatID, msgID)
+		b.confirmDeleteAllAccounts(chatID, msgID, admin.ID)
 
 	case data == "a:delall:yes":
 		b.answerCallback(cbID, "Menghapus semua akun...")
-		b.executeDeleteAllAccounts(chatID, msgID)
+		b.executeDeleteAllAccounts(chatID, msgID, admin.ID)
 
 	case strings.HasPrefix(data, "a:users:"):
 		page, _ := strconv.Atoi(strings.TrimPrefix(data, "a:users:"))
@@ -937,6 +1147,53 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 	case data == "a:backup:run":
 		b.answerCallback(cbID, "Membuat file backup JSON...")
 		go b.executeAdminBackup(chatID, msgID, admin.ID)
+
+	case data == "a:backup:auto":
+		b.answerCallback(cbID, "")
+		b.showAdminAutoBackupMenu(chatID, msgID, admin.ID, "")
+
+	case data == "a:backup:auto:tog":
+		cur := b.store.Settings().AutoBackupEnabled
+		next := !cur
+		var notice string
+		if err := b.store.SetAutoBackupEnabled(next); err != nil {
+			b.answerCallback(cbID, "Gagal mengubah backup otomatis")
+			notice = "❌ Gagal menyimpan pengaturan backup otomatis."
+		} else if next {
+			iv := formatAutoBackupInterval(b.store.Settings().EffectiveAutoBackupHours())
+			b.answerCallback(cbID, "🟢 Backup Otomatis AKTIF")
+			notice = fmt.Sprintf("🟢 <b>Backup Otomatis AKTIF!</b> Jadwal: <b>%s</b>.", html.EscapeString(iv))
+		} else {
+			b.answerCallback(cbID, "⚪ Backup Otomatis NONAKTIF")
+			notice = "⚪ <b>Backup Otomatis dimatikan.</b>"
+		}
+		b.showAdminAutoBackupMenu(chatID, msgID, admin.ID, notice)
+
+	case strings.HasPrefix(data, "a:backup:auto:h:"):
+		h, err := strconv.Atoi(strings.TrimPrefix(data, "a:backup:auto:h:"))
+		if err != nil || h < 1 || h > 720 {
+			b.answerCallback(cbID, "Interval tidak valid")
+			return
+		}
+		if err := b.store.UpdateAutoBackupIntervalHours(h); err != nil {
+			b.answerCallback(cbID, "Gagal menyimpan interval")
+			b.showAdminAutoBackupMenu(chatID, msgID, admin.ID, "❌ "+html.EscapeString(err.Error()))
+			return
+		}
+		b.answerCallback(cbID, "✅ Interval: "+formatAutoBackupShort(h))
+		b.showAdminAutoBackupMenu(chatID, msgID, admin.ID, "✅ <b>Interval backup otomatis diubah menjadi:</b> "+html.EscapeString(formatAutoBackupInterval(h)))
+
+	case data == "a:backup:auto:ch":
+		b.answerCallback(cbID, "")
+		b.promptAdminAutoBackupCustom(chatID, msgID, admin.ID, "hours")
+
+	case data == "a:backup:auto:cd":
+		b.answerCallback(cbID, "")
+		b.promptAdminAutoBackupCustom(chatID, msgID, admin.ID, "days")
+
+	case data == "a:backup:auto:now":
+		b.answerCallback(cbID, "Mengirim backup otomatis sekarang...")
+		go b.runAutoBackupJob(chatID, true)
 
 	case data == "a:restore:prompt":
 		b.answerCallback(cbID, "")

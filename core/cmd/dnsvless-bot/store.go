@@ -23,14 +23,17 @@ type ForceJoinChannel struct {
 }
 
 type GlobalSettings struct {
-	MaxIP             int                `json:"maxIP"`
-	QuotaGB           float64            `json:"quotaGB"`
-	Days              int                `json:"days"`
-	DefaultUserSlots  int                `json:"defaultUserSlots"`
-	PublicAccess      *bool              `json:"publicAccess,omitempty"`
-	ForceJoinEnabled  bool               `json:"forceJoinEnabled"`
-	ForceJoinChannels []ForceJoinChannel `json:"forceJoinChannels,omitempty"`
-	AdminContactURL   string             `json:"adminContactUrl,omitempty"`
+	MaxIP                   int                `json:"maxIP"`
+	QuotaGB                 float64            `json:"quotaGB"`
+	Days                    int                `json:"days"`
+	DefaultUserSlots        int                `json:"defaultUserSlots"`
+	PublicAccess            *bool              `json:"publicAccess,omitempty"`
+	ForceJoinEnabled        bool               `json:"forceJoinEnabled"`
+	ForceJoinChannels       []ForceJoinChannel `json:"forceJoinChannels,omitempty"`
+	AdminContactURL         string             `json:"adminContactUrl,omitempty"`
+	AutoBackupEnabled       bool               `json:"autoBackupEnabled"`
+	AutoBackupIntervalHours int                `json:"autoBackupIntervalHours,omitempty"`
+	AutoBackupLastRun       time.Time          `json:"autoBackupLastRun,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -47,6 +50,16 @@ func (g GlobalSettings) IsPublicAccess() bool {
 // Jika ON tetapi daftar channel/grup kosong, otomatis dianggap OFF.
 func (g GlobalSettings) IsForceJoinEffective() bool {
 	return g.ForceJoinEnabled && len(g.ForceJoinChannels) > 0
+}
+
+func (g GlobalSettings) EffectiveAutoBackupHours() int {
+	if g.AutoBackupIntervalHours < 1 {
+		return 24
+	}
+	if g.AutoBackupIntervalHours > 720 {
+		return 720
+	}
+	return g.AutoBackupIntervalHours
 }
 
 type BotUser struct {
@@ -67,9 +80,25 @@ func (u BotUser) RemainingSlots() int {
 	return rem
 }
 
+const LocalServerID = "local"
+
+type ServerNode struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	APIURL     string    `json:"apiUrl"`
+	APIToken   string    `json:"apiToken"`
+	CertSHA256 string    `json:"certSha256,omitempty"`
+	Enabled    bool      `json:"enabled"`
+	IsLocal    bool      `json:"isLocal,omitempty"`
+	Domain     string    `json:"domain,omitempty"`
+	AddedAt    time.Time `json:"addedAt"`
+}
+
 type AccountOwner struct {
 	UUID           string    `json:"uuid"`
 	AccountName    string    `json:"accountName"`
+	ServerID       string    `json:"serverId,omitempty"`
+	ServerName     string    `json:"serverName,omitempty"`
 	OwnerID        int64     `json:"ownerId"`
 	OwnerUsername  string    `json:"ownerUsername"`
 	OwnerFirstName string    `json:"ownerFirstName"`
@@ -80,6 +109,7 @@ type BotState struct {
 	Settings GlobalSettings          `json:"settings"`
 	Users    map[int64]*BotUser      `json:"users"`
 	Owners   map[string]AccountOwner `json:"owners"`
+	Servers  []ServerNode            `json:"servers,omitempty"`
 }
 
 type BotStore struct {
@@ -95,8 +125,10 @@ func defaultGlobalSettings() GlobalSettings {
 		QuotaGB:          10,
 		Days:             30,
 		DefaultUserSlots: 1,
-		PublicAccess:     boolPtr(true),
-		ForceJoinEnabled: false,
+		PublicAccess:            boolPtr(true),
+		ForceJoinEnabled:        false,
+		AutoBackupEnabled:       false,
+		AutoBackupIntervalHours: 24,
 	}
 }
 
@@ -136,6 +168,9 @@ func NewBotStore(filePath string) (*BotStore, error) {
 			}
 			if loaded.Settings.PublicAccess == nil {
 				loaded.Settings.PublicAccess = boolPtr(true)
+			}
+			if loaded.Settings.AutoBackupIntervalHours <= 0 {
+				loaded.Settings.AutoBackupIntervalHours = 24
 			}
 			for i := range loaded.Settings.ForceJoinChannels {
 				if strings.TrimSpace(loaded.Settings.ForceJoinChannels[i].ID) == "" {
@@ -177,10 +212,16 @@ func (s *BotStore) saveSnapshotLocked() BotState {
 	for k, v := range s.state.Owners {
 		ownersCopy[k] = v
 	}
+	var serversCopy []ServerNode
+	if len(s.state.Servers) > 0 {
+		serversCopy = make([]ServerNode, len(s.state.Servers))
+		copy(serversCopy, s.state.Servers)
+	}
 	return BotState{
 		Settings: cloneGlobalSettings(s.state.Settings),
 		Users:    usersCopy,
 		Owners:   ownersCopy,
+		Servers:  serversCopy,
 	}
 }
 
@@ -460,10 +501,28 @@ func (s *BotStore) CanUserCreate(id int64) (bool, BotUser) {
 }
 
 func (s *BotStore) RecordAccountCreated(uuid, accName string, owner BotUser, consumeSlot bool) error {
+	return s.RecordAccountCreatedOnServer(uuid, accName, LocalServerID, "", owner, consumeSlot)
+}
+
+func (s *BotStore) RecordAccountCreatedOnServer(uuid, accName, serverID, serverName string, owner BotUser, consumeSlot bool) error {
+	serverID = strings.TrimSpace(serverID)
+	if serverID == "" {
+		serverID = LocalServerID
+	}
 	s.mu.Lock()
+	if strings.TrimSpace(serverName) == "" {
+		for _, srv := range s.state.Servers {
+			if srv.ID == serverID {
+				serverName = srv.Name
+				break
+			}
+		}
+	}
 	s.state.Owners[strings.ToLower(uuid)] = AccountOwner{
 		UUID:           strings.ToLower(uuid),
 		AccountName:    accName,
+		ServerID:       serverID,
+		ServerName:     serverName,
 		OwnerID:        owner.ID,
 		OwnerUsername:  owner.Username,
 		OwnerFirstName: owner.FirstName,
@@ -473,6 +532,32 @@ func (s *BotStore) RecordAccountCreated(uuid, accName string, owner BotUser, con
 		if u, ok := s.state.Users[owner.ID]; ok {
 			u.SlotUsed++
 		}
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) ClearOwnersForServer(serverID string) error {
+	serverID = strings.TrimSpace(serverID)
+	if serverID == "" {
+		serverID = LocalServerID
+	}
+	s.mu.Lock()
+	changed := false
+	for k, ow := range s.state.Owners {
+		sid := strings.TrimSpace(ow.ServerID)
+		if sid == "" {
+			sid = LocalServerID
+		}
+		if sid == serverID {
+			delete(s.state.Owners, k)
+			changed = true
+		}
+	}
+	if !changed {
+		s.mu.Unlock()
+		return nil
 	}
 	snap := s.saveSnapshotLocked()
 	s.mu.Unlock()
@@ -614,6 +699,9 @@ func (s *BotStore) RestoreState(loaded BotState) error {
 	if loaded.Settings.PublicAccess == nil {
 		loaded.Settings.PublicAccess = boolPtr(true)
 	}
+	if loaded.Settings.AutoBackupIntervalHours <= 0 {
+		loaded.Settings.AutoBackupIntervalHours = 24
+	}
 	for i := range loaded.Settings.ForceJoinChannels {
 		if strings.TrimSpace(loaded.Settings.ForceJoinChannels[i].ID) == "" {
 			loaded.Settings.ForceJoinChannels[i].ID = randomShortID()
@@ -652,11 +740,291 @@ func (s *BotStore) RestoreState(loaded BotState) error {
 	}
 
 	s.mu.Lock()
+	serversCopy := make([]ServerNode, 0, len(loaded.Servers))
+	if len(loaded.Servers) > 0 {
+		serversCopy = append(serversCopy, loaded.Servers...)
+	} else if len(s.state.Servers) > 0 {
+		// Preserve existing multi-server list when restoring a legacy v5.x backup
+		serversCopy = append(serversCopy, s.state.Servers...)
+	}
 	s.state = BotState{
 		Settings: cloneGlobalSettings(loaded.Settings),
 		Users:    usersCopy,
 		Owners:   ownersCopy,
+		Servers:  serversCopy,
 	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+// ==============================================================================
+// Multi-Server Registry (1 Master + N Remote HTTPS Nodes)
+// ==============================================================================
+
+func (s *BotStore) EnsureLocalServer(apiURL, apiToken string) {
+	apiURL = strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if apiURL == "" {
+		apiURL = "http://127.0.0.1:8089"
+	}
+	s.mu.Lock()
+	found := false
+	changed := false
+	for i := range s.state.Servers {
+		if s.state.Servers[i].ID == LocalServerID || s.state.Servers[i].IsLocal {
+			found = true
+			if s.state.Servers[i].ID != LocalServerID {
+				s.state.Servers[i].ID = LocalServerID
+				changed = true
+			}
+			if !s.state.Servers[i].IsLocal {
+				s.state.Servers[i].IsLocal = true
+				changed = true
+			}
+			if s.state.Servers[i].APIURL != apiURL || s.state.Servers[i].APIToken != apiToken {
+				s.state.Servers[i].APIURL = apiURL
+				s.state.Servers[i].APIToken = apiToken
+				changed = true
+			}
+			if strings.TrimSpace(s.state.Servers[i].Name) == "" {
+				s.state.Servers[i].Name = "🏠 Server Utama"
+				changed = true
+			}
+			break
+		}
+	}
+	if !found {
+		localNode := ServerNode{
+			ID:       LocalServerID,
+			Name:     "🏠 Server Utama",
+			APIURL:   apiURL,
+			APIToken: apiToken,
+			Enabled:  true,
+			IsLocal:  true,
+			AddedAt:  time.Now().UTC(),
+		}
+		s.state.Servers = append([]ServerNode{localNode}, s.state.Servers...)
+		changed = true
+	}
+	var snap BotState
+	if changed {
+		snap = s.saveSnapshotLocked()
+	}
+	s.mu.Unlock()
+	if changed {
+		if err := s.persist(snap); err != nil {
+			log.Printf("EnsureLocalServer persist error: %v", err)
+		}
+	}
+}
+
+func (s *BotStore) ListServers() []ServerNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ServerNode, len(s.state.Servers))
+	copy(out, s.state.Servers)
+	return out
+}
+
+func (s *BotStore) EnabledServers() []ServerNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ServerNode, 0, len(s.state.Servers))
+	for _, srv := range s.state.Servers {
+		if srv.Enabled {
+			out = append(out, srv)
+		}
+	}
+	return out
+}
+
+func (s *BotStore) GetServer(id string) (ServerNode, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = LocalServerID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, srv := range s.state.Servers {
+		if srv.ID == id {
+			return srv, true
+		}
+	}
+	return ServerNode{}, false
+}
+
+func (s *BotStore) AddServer(node ServerNode) (ServerNode, error) {
+	node.Name = strings.TrimSpace(node.Name)
+	node.APIURL = strings.TrimRight(strings.TrimSpace(node.APIURL), "/")
+	node.APIToken = strings.TrimSpace(node.APIToken)
+	node.CertSHA256 = strings.ToLower(strings.TrimSpace(node.CertSHA256))
+	node.Domain = strings.TrimSpace(node.Domain)
+	if node.Name == "" {
+		return ServerNode{}, fmt.Errorf("nama server tidak boleh kosong")
+	}
+	if node.APIURL == "" || node.APIToken == "" {
+		return ServerNode{}, fmt.Errorf("apiUrl dan apiToken wajib diisi")
+	}
+	if node.ID == "" || node.ID == LocalServerID {
+		node.ID = randomShortID()
+	}
+	node.IsLocal = false
+	if node.AddedAt.IsZero() {
+		node.AddedAt = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	for _, ex := range s.state.Servers {
+		if strings.EqualFold(ex.APIURL, node.APIURL) {
+			s.mu.Unlock()
+			return ServerNode{}, fmt.Errorf("server dengan alamat API %s sudah terdaftar (%s)", node.APIURL, ex.Name)
+		}
+		if ex.ID == node.ID {
+			node.ID = randomShortID()
+		}
+	}
+	s.state.Servers = append(s.state.Servers, node)
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return node, s.persist(snap)
+}
+
+func (s *BotStore) UpdateServerName(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("nama server tidak boleh kosong")
+	}
+	s.mu.Lock()
+	found := false
+	for i := range s.state.Servers {
+		if s.state.Servers[i].ID == id {
+			s.state.Servers[i].Name = name
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.mu.Unlock()
+		return fmt.Errorf("server tidak ditemukan")
+	}
+	// Update cached serverName on owners for cleaner display
+	for k, ow := range s.state.Owners {
+		sid := strings.TrimSpace(ow.ServerID)
+		if sid == "" {
+			sid = LocalServerID
+		}
+		if sid == id {
+			ow.ServerName = name
+			s.state.Owners[k] = ow
+		}
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) UpdateServerDomain(id, domain string) {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return
+	}
+	s.mu.Lock()
+	changed := false
+	for i := range s.state.Servers {
+		if s.state.Servers[i].ID == id && s.state.Servers[i].Domain != domain {
+			s.state.Servers[i].Domain = domain
+			changed = true
+			break
+		}
+	}
+	var snap BotState
+	if changed {
+		snap = s.saveSnapshotLocked()
+	}
+	s.mu.Unlock()
+	if changed {
+		_ = s.persist(snap)
+	}
+}
+
+func (s *BotStore) SetServerEnabled(id string, enabled bool) error {
+	s.mu.Lock()
+	found := false
+	for i := range s.state.Servers {
+		if s.state.Servers[i].ID == id {
+			s.state.Servers[i].Enabled = enabled
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.mu.Unlock()
+		return fmt.Errorf("server tidak ditemukan")
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) RemoveServer(id string) error {
+	if id == LocalServerID {
+		return fmt.Errorf("server utama lokal tidak dapat dihapus (bisa di-pause/maintenance)")
+	}
+	s.mu.Lock()
+	idx := -1
+	for i := range s.state.Servers {
+		if s.state.Servers[i].ID == id {
+			if s.state.Servers[i].IsLocal {
+				s.mu.Unlock()
+				return fmt.Errorf("server utama lokal tidak dapat dihapus")
+			}
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("server tidak ditemukan")
+	}
+	s.state.Servers = append(s.state.Servers[:idx], s.state.Servers[idx+1:]...)
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) SetAutoBackupEnabled(enabled bool) error {
+	s.mu.Lock()
+	wasEnabled := s.state.Settings.AutoBackupEnabled
+	s.state.Settings.AutoBackupEnabled = enabled
+	if s.state.Settings.AutoBackupIntervalHours <= 0 {
+		s.state.Settings.AutoBackupIntervalHours = 24
+	}
+	if enabled && !wasEnabled {
+		// Mulai hitung mundur interval dari saat admin mengaktifkan agar tidak langsung spam
+		s.state.Settings.AutoBackupLastRun = time.Now().UTC()
+	}
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) UpdateAutoBackupIntervalHours(hours int) error {
+	if hours < 1 || hours > 720 {
+		return fmt.Errorf("interval backup otomatis harus antara 1 sampai 720 jam (30 hari)")
+	}
+	s.mu.Lock()
+	s.state.Settings.AutoBackupIntervalHours = hours
+	snap := s.saveSnapshotLocked()
+	s.mu.Unlock()
+	return s.persist(snap)
+}
+
+func (s *BotStore) MarkAutoBackupRun(t time.Time) error {
+	if t.IsZero() {
+		t = time.Now().UTC()
+	}
+	s.mu.Lock()
+	s.state.Settings.AutoBackupLastRun = t.UTC()
 	snap := s.saveSnapshotLocked()
 	s.mu.Unlock()
 	return s.persist(snap)

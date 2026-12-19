@@ -40,6 +40,9 @@ type Server struct {
 	tlsCfg                              *tls.Config
 	apiListener                         net.Listener
 	apiServer                           *http.Server
+	apiTLSCfg                           *tls.Config
+	apiCertSHA256                       string
+	apiAllowedNets                      []*net.IPNet
 	udp                                 *net.UDPConn
 	udpAlt                              *net.UDPConn
 	tcp                                 net.Listener
@@ -139,8 +142,38 @@ func New(c Config) (*Server, error) {
 		udp.Close()
 		return nil, e
 	}
+	var apiAllowedNets []*net.IPNet
+	if len(c.APIAllowedIPs) > 0 {
+		apiAllowedNets, e = parseAllowedAPIAddrs(c.APIAllowedIPs)
+		if e != nil {
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, e
+		}
+	}
+	var apiTLSCfg *tls.Config
+	var apiCertSHA256 string
 	var apiLn net.Listener
 	if c.APIListen != "" {
+		if c.APITLSCertFile != "" && c.APITLSKeyFile != "" {
+			if _, e = EnsureAPITLSCert(c.APITLSCertFile, c.APITLSKeyFile, c.Nameserver, ""); e != nil {
+				tcpAlt.Close()
+				udpAlt.Close()
+				tcp.Close()
+				udp.Close()
+				return nil, e
+			}
+			apiTLSCfg, apiCertSHA256, e = loadAPITLSConfig(c.APITLSCertFile, c.APITLSKeyFile)
+			if e != nil {
+				tcpAlt.Close()
+				udpAlt.Close()
+				tcp.Close()
+				udp.Close()
+				return nil, e
+			}
+		}
 		apiLn, e = net.Listen("tcp", c.APIListen)
 		if e != nil {
 			tcpAlt.Close()
@@ -148,6 +181,9 @@ func New(c Config) (*Server, error) {
 			tcp.Close()
 			udp.Close()
 			return nil, e
+		}
+		if apiTLSCfg != nil {
+			apiLn = tls.NewListener(apiLn, apiTLSCfg)
 		}
 	}
 	maxPeers := c.MaxSessions * 2
@@ -226,7 +262,10 @@ func New(c Config) (*Server, error) {
 		noisePub:     noisePub,
 		pubKeyHex:    pubKeyHex,
 		tlsCfg:       tlsCfg,
-		apiListener:  apiLn,
+		apiListener:    apiLn,
+		apiTLSCfg:      apiTLSCfg,
+		apiCertSHA256:  apiCertSHA256,
+		apiAllowedNets: apiAllowedNets,
 		udp:          udp,
 		udpAlt:       udpAlt,
 		tcp:          tcp,

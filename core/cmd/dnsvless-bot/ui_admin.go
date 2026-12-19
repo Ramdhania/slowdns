@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,11 +30,13 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		AllPaused      bool             `json:"allPaused"`
 		Stats          map[string]int64 `json:"stats"`
 	}
-	serverLine := "🔴 Server API Offline"
+	srv := b.adminServer(adminID)
+	totalSrvs := len(b.store.ListServers())
+	serverLine := fmt.Sprintf("🔴 %s (Offline)", html.EscapeString(srv.Name))
 	accLine := "-"
 	sessLine := "-"
-	if err := b.callAPI(http.MethodGet, "/api/status", nil, &st); err == nil {
-		serverLine = fmt.Sprintf("🟢 Online (<code>%s</code>)", html.EscapeString(st.Domain))
+	if err := b.callNodeAPIWithTimeout(srv, 5*time.Second, http.MethodGet, "/api/status", nil, &st); err == nil {
+		serverLine = fmt.Sprintf("🟢 <b>%s</b> (<code>%s</code>)", html.EscapeString(srv.Name), html.EscapeString(st.Domain))
 		accLine = fmt.Sprintf("<b>%d aktif</b> / %d total", st.ActiveAccounts, st.TotalAccounts)
 		if st.AllPaused {
 			accLine += " <i>(⏸ DI-PAUSE)</i>"
@@ -83,12 +86,16 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 		fsubBtnLabel = fmt.Sprintf("📣 Wajib Join: ON (%d)", len(cfg.ForceJoinChannels))
 	}
 
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{
-				{Text: accessBtnLabel, CallbackData: "a:togglepub"},
-				{Text: fsubBtnLabel, CallbackData: "a:fsub:0"},
-			},
+	srvBtnLabel := fmt.Sprintf("🌐 Kelola Server (%d)", totalSrvs)
+	rows := [][]tgButton{
+		{
+			{Text: srvBtnLabel, CallbackData: "a:srvs"},
+			{Text: "📖 Tutorial +Server", CallbackData: "a:srv:tut:1"},
+		},
+		{
+			{Text: accessBtnLabel, CallbackData: "a:togglepub"},
+			{Text: fsubBtnLabel, CallbackData: "a:fsub:0"},
+		},
 			{
 				{Text: "📋 List Akun", CallbackData: "a:accs:active:0"},
 				{Text: "👥 Kelola User", CallbackData: "a:users:0"},
@@ -113,12 +120,12 @@ func (b *Bot) showAdminHome(chatID, msgID int64, adminID int64) {
 				{Text: "🗑 Hapus Semua Akun", CallbackData: "a:delall"},
 				{Text: "🖥 My VPS", CallbackData: "a:vps"},
 			},
-			{
-				{Text: "👤 Preview Menu User", CallbackData: "u:home"},
-				{Text: "🔄 Refresh", CallbackData: "a:home"},
-			},
+		{
+			{Text: "👤 Preview Menu User", CallbackData: "u:home"},
+			{Text: "🔄 Refresh", CallbackData: "a:home"},
 		},
 	}
+	kb := &tgInlineKeyboard{InlineKeyboard: rows}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
@@ -496,19 +503,24 @@ func buildHtopProcTable(procs []VPSProcessView, limit int, cmdWidth int) string 
 
 func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
 	var st VPSStatsView
-	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/system/vps", nil, &st); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat monitor My VPS:\n<code>"+html.EscapeString(err.Error())+"</code>",
-			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
-				{
-					{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
-					{Text: "🔄 Coba Lagi", CallbackData: "a:vps"},
-				},
-				{
-					{Text: "🔙 Panel Admin", CallbackData: "a:home"},
-				},
-			}},
+			&tgInlineKeyboard{InlineKeyboard: func() [][]tgButton {
+				r := [][]tgButton{
+					{
+						{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
+						{Text: "🔄 Coba Lagi", CallbackData: "a:vps"},
+					},
+				}
+				if sw := b.serverSwitchRow("vps"); sw != nil {
+					r = append(r, sw)
+				}
+				r = append(r, []tgButton{{Text: "🔙 Panel Admin", CallbackData: "a:home"}})
+				return r
+			}()},
 		)
 		return
 	}
@@ -558,7 +570,7 @@ func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 	}
 
 	text := fmt.Sprintf(
-		"🖥 <b>MY VPS — REAL-TIME HTOP &amp; TRAFIK</b>\n"+
+		"🖥 <b>MY VPS — " + html.EscapeString(srv.Name) + "</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🏷 Host : <code>%s</code> (%s)\n"+
 			"• ⏱ Uptime : <b>%s</b> | %s CPU <b>%.1f%%</b>\n"+
@@ -582,33 +594,35 @@ func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 		html.EscapeString(procBlock),
 	)
 
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{
-				{Text: "📅 Harian", CallbackData: "a:vps:tr:day"},
-				{Text: "📆 Mingguan", CallbackData: "a:vps:tr:week"},
-			},
-			{
-				{Text: "🗓 Bulanan", CallbackData: "a:vps:tr:month"},
-				{Text: "🌐 All Trafik", CallbackData: "a:vps:tr:all"},
-			},
-			{
-				{Text: "📟 Live htop (Top 12)", CallbackData: "a:vps:htop"},
-				{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
-			},
-			{
-				{Text: "🔄 Refresh Live", CallbackData: "a:vps"},
-				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
-			},
+	rows := [][]tgButton{
+		{
+			{Text: "📅 Harian", CallbackData: "a:vps:tr:day"},
+			{Text: "📆 Mingguan", CallbackData: "a:vps:tr:week"},
+		},
+		{
+			{Text: "🗓 Bulanan", CallbackData: "a:vps:tr:month"},
+			{Text: "🌐 All Trafik", CallbackData: "a:vps:tr:all"},
+		},
+		{
+			{Text: "📟 Live htop (Top 12)", CallbackData: "a:vps:htop"},
+			{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
 		},
 	}
+	if sw := b.serverSwitchRow("vps"); sw != nil {
+		rows = append(rows, sw)
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔄 Refresh Live", CallbackData: "a:vps"},
+		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
+	})
+	kb := &tgInlineKeyboard{InlineKeyboard: rows}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
 func (b *Bot) showAdminVPSHtop(chatID, msgID int64, adminID int64, sortBy string) {
 	b.clearPending(adminID)
 	var st VPSStatsView
-	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodGet, "/api/system/vps", nil, &st); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat Live htop:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 My VPS", CallbackData: "a:vps"}}}},
@@ -708,7 +722,7 @@ func formatTrafficTableRows(rows []TrafficBucketView, withSub bool) string {
 func (b *Bot) showAdminVPSTraffic(chatID, msgID int64, adminID int64, tab string) {
 	b.clearPending(adminID)
 	var st VPSStatsView
-	if err := b.callAPI(http.MethodGet, "/api/system/vps", nil, &st); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodGet, "/api/system/vps", nil, &st); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat data trafik VPS:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 My VPS", CallbackData: "a:vps"}}}},
@@ -824,7 +838,8 @@ func (b *Bot) showAdminVPSTraffic(chatID, msgID int64, adminID int64, tab string
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) showAdminStatus(chatID, msgID int64, notice string) {
+func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string) {
+	srv := b.adminServer(adminID)
 	var resp struct {
 		Domain         string           `json:"domain"`
 		Nameserver     string           `json:"nameserver"`
@@ -839,7 +854,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, notice string) {
 		StatsResetAt   string           `json:"statsResetAt"`
 		Stats          map[string]int64 `json:"stats"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/status", nil, &resp); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/status", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat status server:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
@@ -866,7 +881,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, notice string) {
 		}
 	}
 	text := fmt.Sprintf(
-		"%s📊 <b>STATISTIK SERVER REAL-TIME</b>\n"+
+		"%s📊 <b>STATISTIK SERVER — " + html.EscapeString(srv.Name) + "</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🌍 Domain : <code>%s</code>\n"+
 			"• 🧭 Nameserver : <code>%s</code>\n"+
@@ -904,21 +919,21 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, notice string) {
 		}(),
 		persistLine,
 	)
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{
-				{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
-				{Text: "🖥 My VPS", CallbackData: "a:vps"},
-			},
-			{
-				{Text: "♻️ Reset Statistik", CallbackData: "a:status:reset"},
-				{Text: "🔄 Refresh", CallbackData: "a:status"},
-			},
-			{
-				{Text: "🔙 Panel Admin", CallbackData: "a:home"},
-			},
+	rows := [][]tgButton{
+		{
+			{Text: "🛠 Tuning Performa", CallbackData: "a:tune"},
+			{Text: "🖥 My VPS", CallbackData: "a:vps"},
+		},
+		{
+			{Text: "♻️ Reset Statistik", CallbackData: "a:status:reset"},
+			{Text: "🔄 Refresh", CallbackData: "a:status"},
 		},
 	}
+	if sw := b.serverSwitchRow("status"); sw != nil {
+		rows = append(rows, sw)
+	}
+	rows = append(rows, []tgButton{{Text: "🔙 Panel Admin", CallbackData: "a:home"}})
+	kb := &tgInlineKeyboard{InlineKeyboard: rows}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
@@ -945,11 +960,11 @@ func (b *Bot) confirmAdminResetStats(chatID, msgID int64, adminID int64) {
 
 func (b *Bot) executeAdminResetStats(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
-	if err := b.callAPI(http.MethodPost, "/api/status/reset", nil, nil); err != nil {
-		b.showAdminStatus(chatID, msgID, "❌ Gagal mereset statistik server: <code>"+html.EscapeString(err.Error())+"</code>")
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/status/reset", nil, nil); err != nil {
+		b.showAdminStatus(chatID, msgID, adminID, "❌ Gagal mereset statistik server: <code>"+html.EscapeString(err.Error())+"</code>")
 		return
 	}
-	b.showAdminStatus(chatID, msgID, "♻️ <b>Statistik server berhasil direset ke 0!</b>")
+	b.showAdminStatus(chatID, msgID, adminID, "♻️ <b>Statistik server berhasil direset ke 0!</b>")
 }
 
 
@@ -979,13 +994,14 @@ func formatHCModeBadge(mode string, mtu int) string {
 
 func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string) {
 	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
 	var resp struct {
 		Tuning          RuntimeTuningView `json:"tuning"`
 		HCEnabled       bool              `json:"hcEnabled"`
 		LiveKCPSessions int               `json:"liveKCPSessions"`
 		Kernel          KernelStatusView  `json:"kernel"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/tuning", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat setelan Tuning Performa:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
@@ -1034,7 +1050,7 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 	kernelBtnLabel := formatKernelButtonLabel(resp.Kernel)
 
 	text := fmt.Sprintf(
-		"%s🛠 <b>TUNING PERFORMA &amp; MTU</b>\n"+
+		"%s🛠 <b>TUNING PERFORMA — " + html.EscapeString(srv.Name) + "</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🎯 Preset Utama : <b>%s</b>\n"+
 			"• ⚡ Sesi KCP Live : <b>%d sesi</b>\n"+
@@ -1104,6 +1120,9 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			},
 		},
 	}
+	if sw := b.serverSwitchRow("tune"); sw != nil {
+		kb.InlineKeyboard = append(kb.InlineKeyboard[:len(kb.InlineKeyboard)-1], sw, kb.InlineKeyboard[len(kb.InlineKeyboard)-1])
+	}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
@@ -1113,7 +1132,7 @@ func (b *Bot) showAdminHCTuning(chatID, msgID int64, adminID int64, notice strin
 		Tuning    RuntimeTuningView `json:"tuning"`
 		HCEnabled bool              `json:"hcEnabled"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodGet, "/api/tuning", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat setelan HTTP Custom:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Tuning", CallbackData: "a:tune"}}}},
@@ -1186,7 +1205,7 @@ func (b *Bot) applyAdminHCTuning(chatID, msgID int64, adminID int64, payload map
 		HCReloadTriggered bool              `json:"hcReloadTriggered"`
 		HCEnabled         bool              `json:"hcEnabled"`
 	}
-	if err := b.callAPI(http.MethodPost, "/api/tuning", payload, &res); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/tuning", payload, &res); err != nil {
 		b.showAdminHCTuning(chatID, msgID, adminID, "❌ Gagal mengubah setelan HC: <code>"+html.EscapeString(err.Error())+"</code>")
 		return
 	}
@@ -1264,7 +1283,7 @@ func (b *Bot) showAdminKernelTuning(chatID, msgID int64, adminID int64, notice s
 	var resp struct {
 		Kernel KernelStatusView `json:"kernel"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/system/kernel", nil, &resp); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodGet, "/api/system/kernel", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat setelan Kernel Sysctl:\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"}}}},
@@ -1318,7 +1337,7 @@ func (b *Bot) showAdminKernelTuning(chatID, msgID int64, adminID int64, notice s
 			"2️⃣ <b>Setelan Ideal (Sweet Spot) ⭐</b>\n"+
 			"   <code>bbr, fq, default 208 KB / max 8 MB</code>\n"+
 			"   <i>Rekomendasi terbaik: TCP BBR cepat, max 8 MB cegah drop UDP 53, default 208 KB bebas bufferbloat.</i>\n\n"+
-			"3️⃣ <b>Setelan Hard</b>\n"+
+			"3️⃣ <b>Setelan Hard (Default)</b>\n"+
 			"   <code>bbr, fq, default 4 MB / max 16 MB</code>\n"+
 			"   <i>Profil agresif: buffer awal 4 MB &amp; max 16 MB untuk puncak speed tinggi.</i>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
@@ -1360,7 +1379,7 @@ func (b *Bot) applyAdminKernelTuning(chatID, msgID int64, adminID int64, profile
 		Profile string           `json:"profile"`
 		Kernel  KernelStatusView `json:"kernel"`
 	}
-	if err := b.callAPI(http.MethodPost, "/api/system/kernel", map[string]any{"profile": profile}, &res); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/system/kernel", map[string]any{"profile": profile}, &res); err != nil {
 		b.showAdminKernelTuning(chatID, msgID, adminID, "❌ Gagal mengubah profil kernel: <code>"+html.EscapeString(err.Error())+"</code>")
 		return
 	}
@@ -1415,7 +1434,7 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 		"🧬 <b>3. KERNEL SYSCTL VPS (LIVE TANPA RESTART)</b>\n" +
 		"• 🐧 <b>Default Ubuntu (Tanpa File sysctl):</b> <code>cubic, fq_codel, buffer 208 KB</code> — bawaan murni Ubuntu.\n" +
 		"• ⭐ <b>Setelan Ideal (Sweet Spot):</b> <code>bbr, fq, default 208 KB / max 8 MB</code> — paling stabil untuk ping &amp; speed.\n" +
-		"• 🔥 <b>Setelan Hard:</b> <code>bbr, fq, default 4 MB / max 16 MB</code> — profil agresif (tuning lama v5.2)."
+		"• 🔥 <b>Setelan Hard (Default):</b> <code>bbr, fq, default 4 MB / max 16 MB</code> — aktif otomatis saat instal &amp; update (bisa diganti kapan saja)."
 
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
@@ -1461,7 +1480,7 @@ func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[s
 		LiveKCPSessions int               `json:"liveKCPSessions"`
 		HCEnabled       bool              `json:"hcEnabled"`
 	}
-	if err := b.callAPI(http.MethodPost, "/api/tuning", payload, &res); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/tuning", payload, &res); err != nil {
 		b.showAdminTuning(chatID, msgID, adminID, "❌ Gagal menyimpan tuning: <code>"+html.EscapeString(err.Error())+"</code>")
 		return
 	}
@@ -1477,8 +1496,10 @@ func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[s
 
 func (b *Bot) confirmAdminRestartServices(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
 	text := "🔄 <b>KONFIRMASI RESTART SERVER &amp; HC</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
 		"Perintah ini menjalankan hal yang sama persis dengan:\n" +
 		"<code>sudo dns-vlessctl restart &amp;&amp; sudo systemctl restart dns-vless-hc</code>\n\n" +
 		"• ⚡ Merestart layanan <code>dns-vless-server</code> (Server Utama) dan <code>dns-vless-hc</code> (HTTP Custom) secara cepat (<b>±2–3 detik</b>).\n" +
@@ -1499,8 +1520,17 @@ func (b *Bot) confirmAdminRestartServices(chatID, msgID int64, adminID int64) {
 
 func (b *Bot) executeAdminRestartServices(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
-	if err := b.callAPI(http.MethodPost, "/api/system/restart", nil, nil); err != nil {
-		// Fallback: jika API server utama sedang macet/offline, tulis file trigger langsung.
+	srv := b.adminServer(adminID)
+	if err := b.callNodeAPI(srv, http.MethodPost, "/api/system/restart", nil, nil); err != nil {
+		// Fallback lokal HANYA boleh dijalankan jika target adalah VPS lokal (Master).
+		if !srv.IsLocal {
+			b.renderScreen(chatID, msgID,
+				"❌ <b>Gagal mengirim perintah Restart ke "+html.EscapeString(srv.Name)+"</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+					"• API Error: <code>"+html.EscapeString(err.Error())+"</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"}}}},
+			)
+			return
+		}
 		if fbErr := b.writeServiceRestartTriggerFallback(); fbErr != nil {
 			b.renderScreen(chatID, msgID,
 				"❌ <b>Gagal mengirim perintah Restart Server &amp; HC</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
@@ -1513,6 +1543,7 @@ func (b *Bot) executeAdminRestartServices(chatID, msgID int64, adminID int64) {
 	}
 	text := "🔄 <b>RESTART SERVER &amp; HC DIJALANKAN!</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
 		"Layanan <code>dns-vless-server</code> dan <code>dns-vless-hc</code> sedang direstart (setara <code>dns-vlessctl restart &amp;&amp; systemctl restart dns-vless-hc</code>).\n\n" +
 		"<i>Tunggu sekitar 2–3 detik hingga layanan kembali aktif, lalu tekan tombol di bawah untuk memastikan statusnya normal.</i>"
 	kb := &tgInlineKeyboard{
@@ -1528,13 +1559,15 @@ func (b *Bot) executeAdminRestartServices(chatID, msgID int64, adminID int64) {
 
 func (b *Bot) confirmAdminRebootVPS(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
 	text := "⚠️ <b>KONFIRMASI RESTART VPS</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"Tindakan ini akan melakukan <b>reboot penuh pada server VPS</b>.\n\n" +
-		"• ⚡ Seluruh koneksi VPN &amp; Bot Telegram akan terputus sementara selama <b>±30–60 detik</b>.\n" +
-		"• 🔄 Semua layanan (<code>dns-vless-server</code>, <code>dns-vless-hc</code>, <code>dns-vless-bot</code>) akan otomatis aktif kembali saat VPS menyala.\n" +
+		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
+		"Tindakan ini akan melakukan <b>reboot penuh pada VPS tersebut</b>.\n\n" +
+		"• ⚡ Seluruh koneksi VPN pada VPS ini akan terputus sementara selama <b>±30–60 detik</b>.\n" +
+		"• 🔄 Semua layanan akan otomatis aktif kembali saat VPS menyala.\n" +
 		"• 💾 Seluruh akun, kuota, dan pengaturan tuning/HC tetap aman tersimpan.\n\n" +
-		"Yakin ingin me-restart VPS sekarang?"
+		"Yakin ingin me-restart VPS <b>" + html.EscapeString(srv.Name) + "</b> sekarang?"
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{
@@ -1548,8 +1581,17 @@ func (b *Bot) confirmAdminRebootVPS(chatID, msgID int64, adminID int64) {
 
 func (b *Bot) executeAdminRebootVPS(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
-	if err := b.callAPI(http.MethodPost, "/api/system/reboot", nil, nil); err != nil {
-		// Fallback: jika API server utama sedang macet/offline, tulis file trigger langsung.
+	srv := b.adminServer(adminID)
+	if err := b.callNodeAPI(srv, http.MethodPost, "/api/system/reboot", nil, nil); err != nil {
+		// Fallback lokal HANYA boleh dijalankan jika target adalah VPS lokal (Master).
+		if !srv.IsLocal {
+			b.renderScreen(chatID, msgID,
+				"❌ <b>Gagal mengirim perintah Restart VPS ke "+html.EscapeString(srv.Name)+"</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+					"• API Error: <code>"+html.EscapeString(err.Error())+"</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 My VPS", CallbackData: "a:vps"}}}},
+			)
+			return
+		}
 		if fbErr := b.writeRebootTriggerFallback(); fbErr != nil {
 			b.renderScreen(chatID, msgID,
 				"❌ <b>Gagal mengirim perintah Restart VPS</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
@@ -1562,6 +1604,7 @@ func (b *Bot) executeAdminRebootVPS(chatID, msgID int64, adminID int64) {
 	}
 	text := "🔌 <b>PERINTAH RESTART VPS DIKIRIM!</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
 		"VPS sedang mulai restart dalam <b>2 detik</b>.\n\n" +
 		"<i>Tunggu sekitar 30–60 detik hingga VPS selesai menyala, lalu tekan tombol di bawah untuk memastikan semua layanan sudah kembali online.</i>"
 	kb := &tgInlineKeyboard{
@@ -1786,15 +1829,21 @@ func (b *Bot) promptGlobalSetting(chatID, msgID int64, adminID int64, field stri
 	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
-func (b *Bot) confirmApplyGlobalToAll(chatID, msgID int64) {
+func (b *Bot) confirmApplyGlobalToAll(chatID, msgID int64, adminID int64) {
 	cfg := b.store.Settings()
+	srvs := b.store.ListServers()
+	scopeText := "Semua akun yang sudah ada di server akan diubah menjadi:"
+	if len(srvs) > 1 {
+		scopeText = fmt.Sprintf("Semua akun pada seluruh <b>%d server terdaftar</b> akan diubah menjadi:", len(srvs))
+	}
 	text := fmt.Sprintf(
 		"🔄 <b>TERAPKAN KE SEMUA AKUN?</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"Semua akun yang sudah ada di server akan diubah menjadi:\n"+
+			"%s\n"+
 			"• 🌐 Limit IP : <b>%s</b>\n"+
 			"• 💾 Limit Kuota : <b>%s</b>\n\n"+
 			"Lanjutkan?",
+		scopeText,
 		formatLimitIPText(cfg.MaxIP),
 		formatQuotaGBText(cfg.QuotaGB),
 	)
@@ -1809,27 +1858,68 @@ func (b *Bot) confirmApplyGlobalToAll(chatID, msgID int64) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeApplyGlobalToAll(chatID, msgID int64) {
+func (b *Bot) executeApplyGlobalToAll(chatID, msgID int64, adminID int64) {
 	cfg := b.store.Settings()
-	var res struct {
-		Updated int `json:"updated"`
+	srvs := b.store.ListServers()
+	if len(srvs) == 0 {
+		srvs = []ServerNode{b.adminServer(adminID)}
 	}
-	err := b.callAPI(http.MethodPost, "/api/bulk/limit", map[string]any{
-		"maxIP":   cfg.MaxIP,
-		"quotaGB": cfg.QuotaGB,
-	}, &res)
-	if err != nil {
+	type applyRes struct {
+		name    string
+		updated int
+		err     error
+	}
+	results := make([]applyRes, len(srvs))
+	var wg sync.WaitGroup
+	for i, srv := range srvs {
+		wg.Add(1)
+		go func(idx int, node ServerNode) {
+			defer wg.Done()
+			var res struct {
+				Updated int `json:"updated"`
+			}
+			err := b.callNodeAPI(node, http.MethodPost, "/api/bulk/limit", map[string]any{
+				"maxIP":   cfg.MaxIP,
+				"quotaGB": cfg.QuotaGB,
+			}, &res)
+			results[idx] = applyRes{name: node.Name, updated: res.Updated, err: err}
+		}(i, srv)
+	}
+	wg.Wait()
+
+	totalUpdated := 0
+	okCount := 0
+	var lines strings.Builder
+	for _, r := range results {
+		if r.err != nil {
+			lines.WriteString(fmt.Sprintf("• 🔴 %s : <code>%s</code>\n", html.EscapeString(r.name), html.EscapeString(trimRunes(r.err.Error(), 60))))
+		} else {
+			okCount++
+			totalUpdated += r.updated
+			lines.WriteString(fmt.Sprintf("• ✅ %s : <b>%d akun</b>\n", html.EscapeString(r.name), r.updated))
+		}
+	}
+	if okCount == 0 {
 		b.renderScreen(chatID, msgID,
-			"❌ Gagal menerapkan ke semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
+			"❌ Gagal menerapkan ke semua akun:\n"+lines.String(),
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Setting Global", CallbackData: "a:global"}}}},
 		)
 		return
 	}
-	text := fmt.Sprintf(
-		"✅ <b>Berhasil Diterapkan!</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
-			"Sebanyak <b>%d akun</b> telah diperbarui ke Limit IP <b>%s</b> &amp; Kuota <b>%s</b>.",
-		res.Updated, formatLimitIPText(cfg.MaxIP), formatQuotaGBText(cfg.QuotaGB),
-	)
+	var text string
+	if len(results) > 1 {
+		text = fmt.Sprintf(
+			"✅ <b>Berhasil Diterapkan (%d/%d server)!</b>\n━━━━━━━━━━━━━━━━━━━━\n%s━━━━━━━━━━━━━━━━━━━━\n"+
+				"Total <b>%d akun</b> diperbarui ke Limit IP <b>%s</b> &amp; Kuota <b>%s</b>.",
+			okCount, len(results), lines.String(), totalUpdated, formatLimitIPText(cfg.MaxIP), formatQuotaGBText(cfg.QuotaGB),
+		)
+	} else {
+		text = fmt.Sprintf(
+			"✅ <b>Berhasil Diterapkan!</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+				"Sebanyak <b>%d akun</b> telah diperbarui ke Limit IP <b>%s</b> &amp; Kuota <b>%s</b>.",
+			totalUpdated, formatLimitIPText(cfg.MaxIP), formatQuotaGBText(cfg.QuotaGB),
+		)
+	}
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{{Text: "⚙️ Setting Global", CallbackData: "a:global"}},
@@ -1839,14 +1929,15 @@ func (b *Bot) executeApplyGlobalToAll(chatID, msgID int64) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int) {
+func (b *Bot) showAdminAccountsList(chatID, msgID int64, adminID int64, filter string, page int) {
+	srv := b.adminServer(adminID)
 	var resp struct {
 		Domain     string        `json:"domain"`
 		Nameserver string        `json:"nameserver"`
 		AllPaused  bool          `json:"allPaused"`
 		Accounts   []AccountView `json:"accounts"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/accounts", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat daftar akun: <code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
@@ -1888,6 +1979,7 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>%s (%d)</b>\n", title, len(filtered)))
+	sb.WriteString(fmt.Sprintf("• 🌐 Server : <b>%s</b>\n", html.EscapeString(srv.Name)))
 	sb.WriteString(fmt.Sprintf("<i>Aktif: %d | Total di Server: %d | Hal %d/%d</i>\n", activeCount, len(resp.Accounts), page+1, totalPages))
 	if resp.AllPaused {
 		sb.WriteString("⏸ <b>Status Massal:</b> Semua akun sedang <b>DI-PAUSE</b> <i>(masa aktif dibekukan)</i>\n")
@@ -1968,6 +2060,9 @@ func (b *Bot) showAdminAccountsList(chatID, msgID int64, filter string, page int
 			},
 		)
 	}
+	if sw := b.serverSwitchRow("accs"); sw != nil {
+		rows = append(rows, sw)
+	}
 	rows = append(rows, []tgButton{
 		{Text: "🔄 Refresh", CallbackData: fmt.Sprintf("a:accs:%s:%d", filter, page)},
 		{Text: "🔙 Panel Admin", CallbackData: "a:home"},
@@ -1986,7 +2081,8 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		HCPublicKey string      `json:"hcPublicKey"`
 		Account     AccountView `json:"account"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
+	accSrv := b.findAccountServer(adminID, uuid)
+	if err := b.callNodeAPI(accSrv, http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Akun tidak ditemukan: <code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:active:0"}}}},
@@ -2058,6 +2154,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 	text := fmt.Sprintf(
 		"🔎 <b>DETAIL AKUN (ADMIN)</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🌐 Server : <b>%s</b>\n"+
 			"• 🏷 Nama : <b>%s</b>\n"+
 			"• 📡 Status : <b>%s</b>\n"+
 			"• 👤 Pemilik : %s\n"+
@@ -2068,6 +2165,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 			"• 📅 Expired : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"%s",
+		html.EscapeString(accSrv.Name),
 		html.EscapeString(a.Name),
 		formatStatusBadge(a.Status),
 		ownerText,
@@ -2115,7 +2213,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
-func (b *Bot) confirmDeleteOneAccount(chatID, msgID int64, uuid string) {
+func (b *Bot) confirmDeleteOneAccount(chatID, msgID int64, adminID int64, uuid string) {
 	text := "⚠️ <b>KONFIRMASI HAPUS AKUN</b>\n━━━━━━━━━━━━━━━━━━━━\n" +
 		"Yakin ingin menghapus akun <code>" + html.EscapeString(uuid) + "</code>?\n" +
 		"Semua sesi aktif milik akun ini akan langsung diputus."
@@ -2130,8 +2228,8 @@ func (b *Bot) confirmDeleteOneAccount(chatID, msgID int64, uuid string) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, uuid string) {
-	if err := b.callAPI(http.MethodDelete, "/api/accounts/"+url.PathEscape(uuid), nil, nil); err != nil {
+func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, adminID int64, uuid string) {
+	if err := b.callNodeAPI(b.findAccountServer(adminID, uuid), http.MethodDelete, "/api/accounts/"+url.PathEscape(uuid), nil, nil); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal menghapus akun: <code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:active:0"}}}},
@@ -2157,7 +2255,7 @@ func (b *Bot) executeDeleteOneAccount(chatID, msgID int64, uuid string) {
 // Bulk Pause / Resume All Accounts (Freeze & Restore Remaining Expiry)
 // ==============================================================================
 
-func (b *Bot) confirmBulkToggleAccounts(chatID, msgID int64, enable bool) {
+func (b *Bot) confirmBulkToggleAccounts(chatID, msgID int64, adminID int64, enable bool) {
 	var title, desc, btnLabel, cbOK string
 	if !enable {
 		title = "⏸ NONAKTIFKAN SEMUA AKUN (PAUSE)"
@@ -2188,7 +2286,7 @@ func (b *Bot) confirmBulkToggleAccounts(chatID, msgID int64, enable bool) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, enable bool) {
+func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, adminID int64, enable bool) {
 	var res struct {
 		Status    string `json:"status"`
 		Enabled   bool   `json:"enabled"`
@@ -2196,7 +2294,7 @@ func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, enable bool) {
 		Kicked    int    `json:"kicked"`
 		AllPaused bool   `json:"allPaused"`
 	}
-	if err := b.callAPI(http.MethodPost, "/api/bulk/toggle", map[string]any{"enabled": enable}, &res); err != nil {
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/bulk/toggle", map[string]any{"enabled": enable}, &res); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal mengubah status semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 List Akun", CallbackData: "a:accs:all:0"}}}},
@@ -2239,19 +2337,23 @@ func (b *Bot) executeBulkToggleAccounts(chatID, msgID int64, enable bool) {
 // ==============================================================================
 
 func (b *Bot) promptAdminCreateName(chatID, msgID int64, adminID int64) {
+	srv := b.adminServer(adminID)
 	b.setPending(adminID, PendingAction{Kind: "admin_create_name"})
 	text := "➕ <b>BUAT AKUN KHUSUS ADMIN (1/4)</b>\n" +
+		"• 🌐 Server Target : <b>" + html.EscapeString(srv.Name) + "</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"Mode ini <b>tidak mengikuti Setting Global</b> — Anda bebas menentukan Limit IP, Kuota GB, dan Masa Aktif sendiri.\n\n" +
 		"<b>Langkah 1/4: Nama Akun</b>\n" +
 		"Ketik nama akun yang diinginkan lalu kirim, atau tekan <b>⚡ Nama Otomatis</b>.\n" +
 		"<i>Hanya huruf, angka, tanda hubung (-), atau garis bawah (_) tanpa spasi. Contoh: <code>vip01</code></i>"
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
-			{{Text: "❌ Batal", CallbackData: "a:home"}},
-		},
+	rows := [][]tgButton{
+		{{Text: "⚡ Nama Otomatis", CallbackData: "a:create:auto"}},
 	}
+	if sw := b.serverSwitchRow("create"); sw != nil {
+		rows = append(rows, sw)
+	}
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:home"}})
+	kb := &tgInlineKeyboard{InlineKeyboard: rows}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
@@ -2381,7 +2483,8 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 		HCPublicKey string      `json:"hcPublicKey"`
 		Account     AccountView `json:"account"`
 	}
-	err := b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+	srv := b.adminServer(admin.ID)
+	err := b.callNodeAPI(srv, http.MethodPost, "/api/accounts", map[string]any{
 		"name":    name,
 		"days":    days,
 		"maxIP":   maxIP,
@@ -2389,7 +2492,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 	}, &resp)
 	if err != nil && requestedName == "" && strings.Contains(strings.ToLower(err.Error()), "exists") {
 		name = fmt.Sprintf("%s-%d", name[:minInt(len(name), 12)], time.Now().UnixNano()%100000)
-		err = b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+		err = b.callNodeAPI(srv, http.MethodPost, "/api/accounts", map[string]any{
 			"name":    name,
 			"days":    days,
 			"maxIP":   maxIP,
@@ -2409,7 +2512,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 		return
 	}
 
-	if err := b.store.RecordAccountCreated(resp.Account.UUID, resp.Account.Name, admin, false); err != nil {
+	if err := b.store.RecordAccountCreatedOnServer(resp.Account.UUID, resp.Account.Name, srv.ID, srv.Name, admin, false); err != nil {
 		log.Printf("RecordAccountCreated(admin) error: %v", err)
 	}
 	defaultMode := "MAXMULTI_80"
@@ -2419,11 +2522,13 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
 }
 
-func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64) {
+func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64, adminID int64) {
+	srv := b.adminServer(adminID)
 	text := "🚨 <b>HAPUS SEMUA AKUN?</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"Tindakan ini akan <b>menghapus seluruh akun VPN</b> yang ada di server dan langsung memutus semua koneksi yang sedang aktif.\n\n" +
-		"<i>Data user Telegram tetap tersimpan. Tindakan ini tidak bisa dibatalkan.</i>"
+		"• 🌐 Server Target : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
+		"Tindakan ini akan <b>menghapus seluruh akun VPN</b> pada server <b>" + html.EscapeString(srv.Name) + "</b> saja dan memutus koneksi aktifnya.\n\n" +
+		"<i>Akun di server lain dan data user Telegram tetap aman. Tindakan ini tidak bisa dibatalkan.</i>"
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{
@@ -2435,23 +2540,24 @@ func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64) {
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeDeleteAllAccounts(chatID, msgID int64) {
+func (b *Bot) executeDeleteAllAccounts(chatID, msgID int64, adminID int64) {
+	srv := b.adminServer(adminID)
 	var res struct {
 		Deleted int `json:"deleted"`
 	}
-	if err := b.callAPI(http.MethodDelete, "/api/accounts", nil, &res); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodDelete, "/api/accounts", nil, &res); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal menghapus semua akun: <code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
 		)
 		return
 	}
-	if err := b.store.ClearAllOwners(); err != nil {
-		log.Printf("ClearAllOwners error: %v", err)
+	if err := b.store.ClearOwnersForServer(srv.ID); err != nil {
+		log.Printf("ClearOwnersForServer error: %v", err)
 	}
 	text := fmt.Sprintf(
-		"✅ <b>Semua Akun Dihapus</b>\n━━━━━━━━━━━━━━━━━━━━\nTotal <b>%d akun</b> telah dihapus permanen dari server.",
-		res.Deleted,
+		"✅ <b>Semua Akun Dihapus (%s)</b>\n━━━━━━━━━━━━━━━━━━━━\nTotal <b>%d akun</b> telah dihapus permanen dari server tersebut.",
+		html.EscapeString(srv.Name), res.Deleted,
 	)
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
@@ -2543,16 +2649,33 @@ func (b *Bot) showAdminUserDetail(chatID, msgID int64, adminID, targetID int64) 
 		return
 	}
 
-	var apiResp struct {
-		Accounts []AccountView `json:"accounts"`
-	}
-	_ = b.callAPI(http.MethodGet, "/api/accounts", nil, &apiResp)
 	owned := b.store.OwnerUUIDSet(targetID)
+	allSrvs := b.store.ListServers()
+	if len(allSrvs) == 0 {
+		allSrvs = []ServerNode{b.adminServer(adminID)}
+	}
+	perSrv := make([][]AccountView, len(allSrvs))
+	var wg sync.WaitGroup
+	for i, srv := range allSrvs {
+		wg.Add(1)
+		go func(idx int, node ServerNode) {
+			defer wg.Done()
+			var apiResp struct {
+				Accounts []AccountView `json:"accounts"`
+			}
+			if err := b.callNodeAPIWithTimeout(node, 4*time.Second, http.MethodGet, "/api/accounts", nil, &apiResp); err == nil {
+				for _, a := range apiResp.Accounts {
+					if owned[strings.ToLower(a.UUID)] {
+						perSrv[idx] = append(perSrv[idx], a)
+					}
+				}
+			}
+		}(i, srv)
+	}
+	wg.Wait()
 	var userAccs []AccountView
-	for _, a := range apiResp.Accounts {
-		if owned[strings.ToLower(a.UUID)] {
-			userAccs = append(userAccs, a)
-		}
+	for _, list := range perSrv {
+		userAccs = append(userAccs, list...)
 	}
 
 	uname := "<i>tidak ada username</i>"
@@ -2954,7 +3077,33 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 			return
 		}
 		b.clearPending(user.ID)
-		b.executeUserCreateAccount(chatID, 0, user, clean)
+		b.executeUserCreateAccount(chatID, 0, user, act.TargetServerID, clean)
+
+	case "admin_srv_add_name":
+		name := strings.TrimSpace(text)
+		if len([]rune(name)) < 2 || len([]rune(name)) > 40 {
+			b.sendMessage(chatID, "⚠️ Nama server harus antara <b>2–40 karakter</b>. Contoh: <code>🇸🇬 SG DigitalOcean</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:srvs"}}}})
+			return
+		}
+		b.promptAdminAddServerJoinCode(chatID, 0, user.ID, name)
+
+	case "admin_srv_add_join":
+		b.executeAdminAddServer(chatID, user.ID, act.DraftName, text)
+
+	case "admin_srv_rename":
+		name := strings.TrimSpace(text)
+		if len([]rune(name)) < 2 || len([]rune(name)) > 40 {
+			b.sendMessage(chatID, "⚠️ Nama server harus antara <b>2–40 karakter</b>.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:srv:" + act.TargetServerID}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateServerName(act.TargetServerID, name); err != nil {
+			b.showAdminServers(chatID, 0, user.ID, "❌ Gagal ganti nama: <code>"+html.EscapeString(err.Error())+"</code>")
+			return
+		}
+		b.showAdminServerDetail(chatID, 0, user.ID, act.TargetServerID, "✅ <b>Nama server berhasil diperbarui!</b>")
 
 	case "admin_tune_hcMTU":
 		val, err := strconv.Atoi(strings.TrimSpace(text))
@@ -3267,6 +3416,35 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		b.sendMessage(chatID, "⚠️ Silakan <b>upload / kirim file backup .json</b> sebagai Document, bukan pesan teks.",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:backup"}}}})
 
+	case "admin_autobackup_hours":
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		if err != nil || val < 1 || val > 720 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat antara <b>1</b> sampai <b>720</b> jam (contoh: <code>4</code> atau <code>6</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:backup:auto"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		if err := b.store.UpdateAutoBackupIntervalHours(val); err != nil {
+			b.showAdminAutoBackupMenu(chatID, 0, user.ID, "❌ "+html.EscapeString(err.Error()))
+			return
+		}
+		b.showAdminAutoBackupMenu(chatID, 0, user.ID, "✅ <b>Interval backup otomatis disimpan:</b> "+html.EscapeString(formatAutoBackupInterval(val)))
+
+	case "admin_autobackup_days":
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		if err != nil || val < 1 || val > 30 {
+			b.sendMessage(chatID, "⚠️ Masukkan angka bulat antara <b>1</b> sampai <b>30</b> hari (contoh: <code>1</code> atau <code>3</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:backup:auto"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		hours := val * 24
+		if err := b.store.UpdateAutoBackupIntervalHours(hours); err != nil {
+			b.showAdminAutoBackupMenu(chatID, 0, user.ID, "❌ "+html.EscapeString(err.Error()))
+			return
+		}
+		b.showAdminAutoBackupMenu(chatID, 0, user.ID, "✅ <b>Interval backup otomatis disimpan:</b> "+html.EscapeString(formatAutoBackupInterval(hours)))
+
 	case "admin_acc_add_gb":
 		val, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", "."), 64)
 		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 || val > 1048576 {
@@ -3275,7 +3453,7 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 			return
 		}
 		b.clearPending(user.ID)
-		if err := b.callAPI(http.MethodPost, "/api/accounts/"+url.PathEscape(act.TargetUUID)+"/add-quota", map[string]any{"addGB": val}, nil); err != nil {
+		if err := b.callNodeAPI(b.findAccountServer(user.ID, act.TargetUUID), http.MethodPost, "/api/accounts/"+url.PathEscape(act.TargetUUID)+"/add-quota", map[string]any{"addGB": val}, nil); err != nil {
 			b.sendMessage(chatID, "❌ Gagal tambah kuota GB: <code>"+html.EscapeString(err.Error())+"</code>", nil)
 			b.showAdminAccountDetail(chatID, 0, user.ID, act.TargetUUID)
 			return

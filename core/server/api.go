@@ -36,6 +36,10 @@ func (s *Server) newAPIServer() *http.Server {
 
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if len(s.apiAllowedNets) > 0 && !isAPIRequestAllowed(r.RemoteAddr, s.apiAllowedNets) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: source ip not allowed"})
+			return
+		}
 		if s.cfg.APIToken != "" {
 			token := r.Header.Get("X-API-Token")
 			if token == "" {
@@ -86,6 +90,8 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"allPaused":      s.accounts.IsAllPaused(),
 		"tuning":         s.CurrentTuning(),
 		"diagnostics":    s.Diagnostics(),
+		"apiTls":         s.apiTLSCfg != nil,
+		"apiCertSha256":  s.apiCertSHA256,
 		"statsPersisted": s.StatsPersisted(),
 		"statsResetAt":   s.StatsResetAt(),
 		"stats":          s.Snapshot(),

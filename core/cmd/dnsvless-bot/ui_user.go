@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -113,22 +114,16 @@ func (b *Bot) showUserHome(chatID, msgID int64, user BotUser) {
 	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
-func (b *Bot) showUserCreateScreen(chatID, msgID int64, user BotUser) {
+func (b *Bot) showUserCreateScreen(chatID, msgID int64, user BotUser, serverID string) {
 	b.clearPending(user.ID)
 	cfg := b.store.Settings()
 	isAdm := b.isAdmin(user.ID)
 	rem := user.RemainingSlots()
 
-	var sb strings.Builder
-	sb.WriteString("➕ <b>BUAT AKUN DNS-VLESS</b>\n")
-	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
-	sb.WriteString("Berikut batas akun yang berlaku saat ini:\n")
-	sb.WriteString(fmt.Sprintf("• 🌐 Limit IP / Perangkat : <b>%s</b>\n", formatLimitIPText(cfg.MaxIP)))
-	sb.WriteString(fmt.Sprintf("• 💾 Limit Kuota Bandwidth : <b>%s</b>\n", formatQuotaGBText(cfg.QuotaGB)))
-	sb.WriteString(fmt.Sprintf("• 📅 Masa Aktif : <b>%s</b>\n", formatDaysText(cfg.Days)))
-	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
-
 	if !isAdm && rem <= 0 {
+		var sb strings.Builder
+		sb.WriteString("➕ <b>BUAT AKUN DNS-VLESS</b>\n")
+		sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
 		sb.WriteString("🚫 <b>Kuota buat akun Anda sudah habis.</b>\n")
 		sb.WriteString(fmt.Sprintf("Setiap ID Telegram dibatasi <b>%d akun</b> <i>(terpakai %d/%d)</i>.\n\n",
 			user.SlotLimit, user.SlotUsed, user.SlotLimit))
@@ -143,6 +138,103 @@ func (b *Bot) showUserCreateScreen(chatID, msgID int64, user BotUser) {
 		return
 	}
 
+	allSrvs := b.store.ListServers()
+	if len(allSrvs) == 0 {
+		allSrvs = []ServerNode{b.serverByID(LocalServerID)}
+	}
+
+	// Tampilkan daftar server bila ada >=2 server ATAU server tunggal sedang OFF (tampil merah Server Full)
+	needPicker := strings.TrimSpace(serverID) == "" && (len(allSrvs) > 1 || !allSrvs[0].Enabled)
+	if needPicker {
+		var activeToProbe []ServerNode
+		for _, s := range allSrvs {
+			if s.Enabled {
+				activeToProbe = append(activeToProbe, s)
+			}
+		}
+		probeMap := make(map[string]nodeProbeResult, len(activeToProbe))
+		for _, p := range b.probeAllNodes(activeToProbe) {
+			probeMap[p.Node.ID] = p
+		}
+
+		var sb strings.Builder
+		sb.WriteString("🌐 <b>PILIH SERVER VPN</b>\n")
+		sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+		sb.WriteString(fmt.Sprintf("• 🌐 Limit IP : <b>%s</b> | 💾 Kuota : <b>%s</b> | 📅 Aktif : <b>%s</b>\n",
+			formatLimitIPText(cfg.MaxIP), formatQuotaGBText(cfg.QuotaGB), formatDaysText(cfg.Days)))
+		if isAdm {
+			sb.WriteString("• 🎟 Mode Admin : <b>Tanpa Batas Slot</b>\n")
+		} else {
+			sb.WriteString(fmt.Sprintf("• 🎟 Sisa Kuota Buat Akun : <b>%d</b> <i>(%d/%d)</i>\n", rem, user.SlotUsed, user.SlotLimit))
+		}
+		sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+		sb.WriteString("Pilih server VPS untuk akun baru Anda (🟢 Tersedia • 🔴 Server Full):\n")
+
+		var rows [][]tgButton
+		for i, srv := range allSrvs {
+			if !srv.Enabled {
+				sb.WriteString(fmt.Sprintf("%d. 🔴 <b>%s</b> — <i>Server Full</i>\n", i+1, html.EscapeString(srv.Name)))
+				rows = append(rows, []tgButton{
+					{
+						Text:         fmt.Sprintf("🔴 %s (Server Full)", trimRunes(srv.Name, 20)),
+						CallbackData: "u:create:full:" + srv.ID,
+					},
+				})
+				continue
+			}
+			p := probeMap[srv.ID]
+			icon := "🟢"
+			statStr := fmt.Sprintf("%d/%d sesi", p.OnlineSessions, p.MaxSessions)
+			if !p.Online {
+				icon = "⚪"
+				statStr = "Offline"
+			}
+			sb.WriteString(fmt.Sprintf("%d. %s <b>%s</b> — <i>%s</i>\n", i+1, icon, html.EscapeString(srv.Name), statStr))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("%s %s (%s)", icon, trimRunes(srv.Name, 20), statStr),
+					CallbackData: "u:create:srv:" + srv.ID,
+				},
+			})
+		}
+		rows = append(rows, []tgButton{
+			{Text: "🔄 Refresh Server", CallbackData: "u:create"},
+			{Text: "🔙 Menu Utama", CallbackData: "u:home"},
+		})
+		b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
+		return
+	}
+
+	var selected ServerNode
+	if strings.TrimSpace(serverID) != "" {
+		found := false
+		for _, s := range allSrvs {
+			if s.ID == serverID {
+				selected = s
+				found = true
+				break
+			}
+		}
+		if !found || !selected.Enabled {
+			b.showUserCreateScreen(chatID, msgID, user, "")
+			return
+		}
+	} else {
+		selected = allSrvs[0]
+	}
+
+	var sb strings.Builder
+	sb.WriteString("➕ <b>BUAT AKUN DNS-VLESS</b>\n")
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+	if len(b.store.ListServers()) > 1 {
+		sb.WriteString(fmt.Sprintf("• 🌐 Server Dipilih : <b>%s</b>\n", html.EscapeString(selected.Name)))
+	}
+	sb.WriteString("Berikut batas akun yang berlaku saat ini:\n")
+	sb.WriteString(fmt.Sprintf("• 🌐 Limit IP / Perangkat : <b>%s</b>\n", formatLimitIPText(cfg.MaxIP)))
+	sb.WriteString(fmt.Sprintf("• 💾 Limit Kuota Bandwidth : <b>%s</b>\n", formatQuotaGBText(cfg.QuotaGB)))
+	sb.WriteString(fmt.Sprintf("• 📅 Masa Aktif : <b>%s</b>\n", formatDaysText(cfg.Days)))
+	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
+
 	if isAdm {
 		sb.WriteString("🎟 Mode Admin : <b>Tanpa Batas Slot</b>\n\n")
 	} else {
@@ -151,47 +243,91 @@ func (b *Bot) showUserCreateScreen(chatID, msgID int64, user BotUser) {
 	}
 	sb.WriteString("Pilih cara pembuatan akun:")
 
-	kb := &tgInlineKeyboard{
-		InlineKeyboard: [][]tgButton{
-			{
-				{Text: "⚡ Buat Otomatis", CallbackData: "u:create:auto"},
-				{Text: "✏️ Tulis Nama Akun", CallbackData: "u:create:custom"},
-			},
-			{
-				{Text: "🔙 Kembali", CallbackData: "u:home"},
-			},
+	rows := [][]tgButton{
+		{
+			{Text: "⚡ Buat Otomatis", CallbackData: "u:create:auto:" + selected.ID},
+			{Text: "✏️ Tulis Nama Akun", CallbackData: "u:create:custom:" + selected.ID},
 		},
 	}
-	b.renderScreen(chatID, msgID, sb.String(), kb)
+	if len(allSrvs) > 1 {
+		rows = append(rows, []tgButton{
+			{Text: "🌐 Ganti Server", CallbackData: "u:create"},
+			{Text: "🔙 Menu Utama", CallbackData: "u:home"},
+		})
+	} else {
+		rows = append(rows, []tgButton{
+			{Text: "🔙 Kembali", CallbackData: "u:home"},
+		})
+	}
+	b.renderScreen(chatID, msgID, sb.String(), &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
-func (b *Bot) promptUserCustomName(chatID, msgID int64, user BotUser) {
+func (b *Bot) promptUserCustomName(chatID, msgID int64, user BotUser, serverID string) {
 	if !b.isAdmin(user.ID) && user.RemainingSlots() <= 0 {
-		b.showUserCreateScreen(chatID, msgID, user)
+		b.showUserCreateScreen(chatID, msgID, user, serverID)
 		return
 	}
-	b.setPending(user.ID, PendingAction{Kind: "user_create_name"})
+	if strings.TrimSpace(serverID) == "" {
+		allSrvs := b.store.ListServers()
+		if len(allSrvs) > 0 {
+			serverID = allSrvs[0].ID
+		}
+	}
+	srv := b.serverByID(serverID)
+	if !srv.Enabled {
+		b.showUserCreateScreen(chatID, msgID, user, "")
+		return
+	}
+	b.setPending(user.ID, PendingAction{Kind: "user_create_name", TargetServerID: srv.ID})
+	srvNote := ""
+	if len(b.store.ListServers()) > 1 {
+		srvNote = fmt.Sprintf("• 🌐 Server : <b>%s</b>\n\n", html.EscapeString(srv.Name))
+	}
 	text := "✏️ <b>NAMA AKUN BARU</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
+		srvNote +
 		"Ketik nama akun yang diinginkan lalu kirim pesan.\n" +
 		"<i>Hanya huruf, angka, tanda hubung (-), atau garis bawah (_) tanpa spasi. Contoh: <code>budi01</code></i>"
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
-			{{Text: "❌ Batal", CallbackData: "u:create"}},
+			{{Text: "❌ Batal", CallbackData: "u:create:srv:" + srv.ID}},
 		},
 	}
 	b.renderScreen(chatID, msgID, text, kb)
 }
 
-func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, requestedName string) {
+func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, serverID, requestedName string) {
 	isAdm := b.isAdmin(user.ID)
 	if !isAdm {
 		can, fresh := b.store.CanUserCreate(user.ID)
 		user = fresh
 		if !can {
-			b.showUserCreateScreen(chatID, msgID, user)
+			b.showUserCreateScreen(chatID, msgID, user, serverID)
 			return
 		}
+	}
+
+	srv, okSrv := b.store.GetServer(serverID)
+	if !okSrv {
+		allSrvs := b.store.ListServers()
+		if len(allSrvs) > 0 {
+			srv = allSrvs[0]
+		} else {
+			srv = b.serverByID(LocalServerID)
+		}
+	}
+	if !srv.Enabled {
+		text := "🔴 <b>SERVER FULL</b>\n" +
+			"━━━━━━━━━━━━━━━━━━━━\n" +
+			"Server <b>" + html.EscapeString(srv.Name) + "</b> saat ini penuh / ditutup sementara untuk pembuatan akun baru.\n\n" +
+			"Silakan pilih server lain yang berwarna hijau (🟢)."
+		b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{
+			InlineKeyboard: [][]tgButton{
+				{{Text: "🌐 Pilih Server Lain", CallbackData: "u:create"}},
+				{{Text: "🔙 Menu Utama", CallbackData: "u:home"}},
+			},
+		})
+		return
 	}
 
 	cfg := b.store.Settings()
@@ -215,7 +351,7 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 		HCPublicKey string      `json:"hcPublicKey"`
 		Account     AccountView `json:"account"`
 	}
-	err := b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+	err := b.callNodeAPI(srv, http.MethodPost, "/api/accounts", map[string]any{
 		"name":    name,
 		"days":    cfg.Days,
 		"maxIP":   cfg.MaxIP,
@@ -224,7 +360,7 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 	if err != nil {
 		if requestedName == "" && strings.Contains(strings.ToLower(err.Error()), "exists") {
 			name = fmt.Sprintf("%s-%d", name[:minInt(len(name), 12)], time.Now().UnixNano()%100000)
-			err = b.callAPI(http.MethodPost, "/api/accounts", map[string]any{
+			err = b.callNodeAPI(srv, http.MethodPost, "/api/accounts", map[string]any{
 				"name":    name,
 				"days":    cfg.Days,
 				"maxIP":   cfg.MaxIP,
@@ -234,7 +370,8 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 	}
 	if err != nil {
 		text := "❌ <b>Gagal Membuat Akun</b>\n━━━━━━━━━━━━━━━━━━━━\n" +
-			"Alasan: <code>" + html.EscapeString(err.Error()) + "</code>"
+			"• 🌐 Server : <b>" + html.EscapeString(srv.Name) + "</b>\n" +
+			"• Alasan : <code>" + html.EscapeString(err.Error()) + "</code>"
 		kb := &tgInlineKeyboard{
 			InlineKeyboard: [][]tgButton{
 				{{Text: "🔄 Coba Lagi", CallbackData: "u:create"}},
@@ -245,40 +382,94 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, reques
 		return
 	}
 
-	if err := b.store.RecordAccountCreated(resp.Account.UUID, resp.Account.Name, user, !isAdm); err != nil {
-		log.Printf("RecordAccountCreated error: %v", err)
+	if err := b.store.RecordAccountCreatedOnServer(resp.Account.UUID, resp.Account.Name, srv.ID, srv.Name, user, !isAdm); err != nil {
+		log.Printf("RecordAccountCreatedOnServer error: %v", err)
 	}
 	defaultMode := "MAXMULTI_80"
 	if resp.PublicKey == "" {
 		defaultMode = b.cfg.DefaultQType
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "✅ AKUN BERHASIL DIBUAT")
+	title := "✅ AKUN BERHASIL DIBUAT"
+	if len(b.store.ListServers()) > 1 {
+		title = "✅ AKUN DIBUAT — " + srv.Name
+	}
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, title)
+}
+
+type userAccountItem struct {
+	Server      ServerNode
+	Domain      string
+	Nameserver  string
+	PublicKey   string
+	HCDomain    string
+	HCPublicKey string
+	Account     AccountView
 }
 
 func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 	b.clearPending(user.ID)
-	var resp struct {
-		Domain      string        `json:"domain"`
-		Nameserver  string        `json:"nameserver"`
-		PublicKey   string        `json:"publicKey"`
-		HCDomain    string        `json:"hcDomain"`
-		HCPublicKey string        `json:"hcPublicKey"`
-		Accounts    []AccountView `json:"accounts"`
+	ownedSet := b.store.OwnerUUIDSet(user.ID)
+	allSrvs := b.store.ListServers()
+	if len(allSrvs) == 0 {
+		allSrvs = []ServerNode{b.serverByID(LocalServerID)}
 	}
-	if err := b.callAPI(http.MethodGet, "/api/accounts", nil, &resp); err != nil {
+
+	type srvFetch struct {
+		items []userAccountItem
+		err   error
+	}
+	fetches := make([]srvFetch, len(allSrvs))
+	var wg sync.WaitGroup
+	for i, srv := range allSrvs {
+		wg.Add(1)
+		go func(idx int, node ServerNode) {
+			defer wg.Done()
+			var resp struct {
+				Domain      string        `json:"domain"`
+				Nameserver  string        `json:"nameserver"`
+				PublicKey   string        `json:"publicKey"`
+				HCDomain    string        `json:"hcDomain"`
+				HCPublicKey string        `json:"hcPublicKey"`
+				Accounts    []AccountView `json:"accounts"`
+			}
+			if err := b.callNodeAPIWithTimeout(node, 5*time.Second, http.MethodGet, "/api/accounts", nil, &resp); err != nil {
+				fetches[idx].err = err
+				return
+			}
+			for _, a := range resp.Accounts {
+				if ownedSet[strings.ToLower(a.UUID)] {
+					fetches[idx].items = append(fetches[idx].items, userAccountItem{
+						Server:      node,
+						Domain:      resp.Domain,
+						Nameserver:  resp.Nameserver,
+						PublicKey:   resp.PublicKey,
+						HCDomain:    resp.HCDomain,
+						HCPublicKey: resp.HCPublicKey,
+						Account:     a,
+					})
+				}
+			}
+		}(i, srv)
+	}
+	wg.Wait()
+
+	var mine []userAccountItem
+	anyOK := false
+	var lastErr error
+	for _, f := range fetches {
+		if f.err == nil {
+			anyOK = true
+			mine = append(mine, f.items...)
+		} else {
+			lastErr = f.err
+		}
+	}
+	if !anyOK && lastErr != nil {
 		b.renderScreen(chatID, msgID,
-			"❌ Gagal terhubung ke server: <code>"+html.EscapeString(err.Error())+"</code>",
+			"❌ Gagal terhubung ke server: <code>"+html.EscapeString(lastErr.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali", CallbackData: "u:home"}}}},
 		)
 		return
-	}
-
-	ownedSet := b.store.OwnerUUIDSet(user.ID)
-	var mine []AccountView
-	for _, a := range resp.Accounts {
-		if ownedSet[strings.ToLower(a.UUID)] {
-			mine = append(mine, a)
-		}
 	}
 
 	if len(mine) == 0 {
@@ -296,12 +487,18 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 		return
 	}
 
-	defaultMode := "MAXMULTI_80"
-	if resp.PublicKey == "" {
-		defaultMode = b.cfg.DefaultQType
-	}
+	multi := len(allSrvs) > 1
 	if len(mine) == 1 {
-		b.renderUserAccountDetail(chatID, msgID, mine[0], resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "📋 DETAIL AKUN SAYA")
+		it := mine[0]
+		defaultMode := "MAXMULTI_80"
+		if it.PublicKey == "" {
+			defaultMode = b.cfg.DefaultQType
+		}
+		title := "📋 DETAIL AKUN SAYA"
+		if multi {
+			title = "📋 DETAIL AKUN — " + it.Server.Name
+		}
+		b.renderUserAccountDetail(chatID, msgID, it.Account, it.Domain, it.Nameserver, it.PublicKey, it.HCDomain, it.HCPublicKey, defaultMode, title)
 		return
 	}
 
@@ -315,18 +512,34 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 	sb.WriteString(fmt.Sprintf("📋 <b>DAFTAR AKUN SAYA (%d)</b>\n", len(mine)))
 	sb.WriteString("━━━━━━━━━━━━━━━━━━━━\n")
 	var rows [][]tgButton
-	for _, a := range show {
+	for _, it := range show {
+		a := it.Account
+		defMode := "MAXMULTI_80"
+		if it.PublicKey == "" {
+			defMode = b.cfg.DefaultQType
+		}
 		quotaStr := fmt.Sprintf("%.2f GB / Unlim", a.UsedGB)
 		if a.QuotaBytes > 0 {
 			quotaStr = fmt.Sprintf("%.2f / %.2f GB", a.UsedGB, a.QuotaGB)
 		}
-		sb.WriteString(fmt.Sprintf("%s <b>%s</b> — %s\n", formatShortStatusIcon(a.Status), html.EscapeString(a.Name), quotaStr))
-		rows = append(rows, []tgButton{
-			{
-				Text:         fmt.Sprintf("%s %s (%s)", formatShortStatusIcon(a.Status), a.Name, quotaStr),
-				CallbackData: "u:acc:" + a.UUID + ":" + defaultMode,
-			},
-		})
+		if multi {
+			sb.WriteString(fmt.Sprintf("%s <b>%s</b> <i>[%s]</i> — %s\n",
+				formatShortStatusIcon(a.Status), html.EscapeString(a.Name), html.EscapeString(it.Server.Name), quotaStr))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("%s %s [%s]", formatShortStatusIcon(a.Status), a.Name, trimRunes(it.Server.Name, 14)),
+					CallbackData: "u:acc:" + a.UUID + ":" + defMode,
+				},
+			})
+		} else {
+			sb.WriteString(fmt.Sprintf("%s <b>%s</b> — %s\n", formatShortStatusIcon(a.Status), html.EscapeString(a.Name), quotaStr))
+			rows = append(rows, []tgButton{
+				{
+					Text:         fmt.Sprintf("%s %s (%s)", formatShortStatusIcon(a.Status), a.Name, quotaStr),
+					CallbackData: "u:acc:" + a.UUID + ":" + defMode,
+				},
+			})
+		}
 	}
 	if len(mine) > maxShow {
 		sb.WriteString(fmt.Sprintf("<i>...dan %d akun lainnya.</i>\n", len(mine)-maxShow))
@@ -349,6 +562,11 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 		return
 	}
 
+	srv := b.serverByID(ow.ServerID)
+	if !ok && b.isAdmin(user.ID) {
+		srv = b.adminServer(user.ID)
+	}
+
 	var resp struct {
 		Domain      string      `json:"domain"`
 		Nameserver  string      `json:"nameserver"`
@@ -357,14 +575,18 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 		HCPublicKey string      `json:"hcPublicKey"`
 		Account     AccountView `json:"account"`
 	}
-	if err := b.callAPI(http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Akun sudah dihapus atau server tidak terjangkau.\n<code>"+html.EscapeString(err.Error())+"</code>",
 			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali", CallbackData: "u:detail"}}}},
 		)
 		return
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, modeOrQType, "📋 DETAIL AKUN SAYA")
+	title := "📋 DETAIL AKUN SAYA"
+	if len(b.store.ListServers()) > 1 {
+		title = "📋 DETAIL AKUN — " + srv.Name
+	}
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, modeOrQType, title)
 }
 
 func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, pubKey, hcDomain, hcPubKey, modeOrQType, title string) {

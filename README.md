@@ -1,181 +1,207 @@
-# SlowDNS Multi-Account (DNS-VLESS + Noise Public Key + Bot Telegram)
+# SlowDNS Multi-Account & Multi-Server (DNS-VLESS + HTTP Custom v4.7 + Bot Telegram)
 
-Server **SlowDNS / DNSTT Multi-Akun** berbasis Go dengan dukungan **Dual-Mode** dalam satu port (`UDP/TCP 53` & `5300`), dilengkapi manajemen akun otomatis (limit IP, kuota GB, masa aktif), **Bot Telegram**, optimasi kernel **`iptables NOTRACK`**, serta **Auto-SSL Let's Encrypt (ECDSA)** tanpa perlu memasang Xray maupun membuka port `443` ke publik.
+Server **SlowDNS / DNSTT Multi-Akun & Multi-Server** berbasis Go dengan dukungan **Dual-Mode + HTTP Custom Relay (`v4.7` murni)** dalam satu port (`UDP/TCP 53` & `5300`), dilengkapi manajemen akun otomatis (limit IP, kuota GB, masa aktif), **Bot Telegram Controller (1 Master + Banyak VPS Node)**, **HTTPS + SHA-256 Pinning + Firewall Whitelist IP Master**, monitor **`My VPS` (`htop` real-time + `vnStat`)**, **`Tuning Performa` + 3 Profil Kernel Sysctl**, serta **Statistik Server Permanen**.
+
+---
 
 ## Fitur Utama
 
-* **Dual-Mode Client:**
-  * **App MaxDNS (Noise Public Key):** Mendukung jalur `Port 80 (No-TLS)` dan `Port 443 (TLS + WebSocket)` otomatis di dalam tunnel DNS tanpa Xray.
-  * **App DeemXray & DnsVlessL (Mode 2):** Mendukung QTYPE `SPF`, `TXT`, `NULL`, `URI`, `CAA`, `DNSKEY`, serta kompatibel dengan resolver operator.
-* **Manajemen Multi-Akun:** Pembatasan jumlah perangkat/IP aktif (`maxIP`), kuota bandwidth (`GB`), dan masa aktif (`expired`) per akun.
-* **Bot Telegram Terintegrasi:** Panel Admin & User untuk buat akun otomatis/manual, cek kuota realtime, salin link 1-tap, pengaturan global, dan fitur Wajib Join Channel/Grup.
+* **Multi-Server Mode Per-Server (1 Master + N Node Bebas):**
+  * Kelola banyak VPS (misal SG Tencent, SG DigitalOcean, SG Leaseweb, ID, JP) cukup dari **1 Bot Telegram** di VPS Master.
+  * Koneksi Master ↔ Node dienkripsi **HTTPS (TLS 1.2+ ECDSA)** dengan verifikasi **SHA-256 Certificate Pinning** (anti-MITM) dan **Firewall Whitelist otomatis (`iptables` chain `DNS_VLESS_API` + `apiAllowedIps`)** sehingga port TCP `8089` hanya bisa diakses oleh IP VPS Master.
+  * **Kontrol ON/OFF Server Khusus Bot Telegram:** Admin dapat menonaktifkan/mengaktifkan server mana saja (termasuk Server Utama) langsung dari menu **`🌐 Kelola Server`**. Saat OFF, tombol server di sisi User berubah menjadi **merah (`🔴`)** dan memunculkan notifikasi popup **`🔴 Server Full`** saat ditekan — sementara layanan VPN & akun yang sudah aktif di server tersebut **tetap berjalan normal seperti biasa**.
+* **Multi-Client Lengkap & Jalur HTTP Custom `v4.7` Murni:**
+  * **App MaxDNS (Noise Public Key):** Port 80 (No-TLS) & Port 443 (TLS + WebSocket).
+  * **App 1FTunnel (`1FT2` / TXT / NULL / AAAA / A):** Path default `/vless?ed=2048`.
+  * **App HTTP Custom (`hc.<domain>`):** Relay loopback terisolasi penuh (`v4.7` polos tanpa `-mtu` secara default, dengan opsi Dual-Mode Custom `-mtu` di menu Bot).
+  * **App DeemXray & DnsVlessL (Mode 2):** Mendukung QTYPE `SPF`, `TXT`, `NULL`, `URI`, `CAA`, `DNSKEY`.
+* **Panel Monitoring & Tuning Terpusat (Bekerja di Master & Semua Node):**
+  * **🖥 My VPS:** Bar meter real-time ala **`htop`** (CPU per-core, RAM, Swap, Disk, Top 12 proses Sort CPU%/RAM%), kecepatan jaringan live, trafik **`vnStat`** otomatis (**Harian / Mingguan / Bulanan / All Trafik**), serta tombol **`🔌 Restart VPS`**.
+  * **🛠 Tuning Performa:** Preset live KCP (`Low Ping`, `Balanced`, `Max Speed`), **`📱 Mode & MTU HC`**, **`🧬 Kernel Sysctl`** (default **`Setelan Hard`** otomatis aktif saat instal/update, dan tetap bisa diganti kapan saja di Bot ke *Default Ubuntu* / *Setelan Ideal* / *Setelan Hard*), dan **`🔄 Restart Server & HC`** (`dns-vless-server` + `dns-vless-hc` tanpa reboot VPS).
+  * **💾 Backup & Restore + Backup Otomatis:** Backup & restore file JSON manual, ditambah **`⏰ Set Backup Otomatis`** (ON/OFF, atur jadwal per beberapa jam `1–720 jam` atau per hari `1–30 hari`, otomatis mengirim backup seluruh server ke chat Admin).
+  * **📊 Status Server Permanen:** Counter trafik, DNS, Noise, TLS/WS, Auth, dan HC Relay disimpan otomatis ke `server_stats.json` (tahan `update`, restart, maupun reboot) + tombol **`♻️ Reset Statistik`** manual.
 * **Stabil & Siap Produksi:**
-  * Bypass `conntrack` otomatis (`iptables -t raw ... CT --notrack`) untuk mencegah *packet drop* UDP 53 pada VPS cloud.
-  * Pengalihan aman DNS/DoT virtual VPN (`10.8.0.1:53` / `:853`) ke DNS publik.
-  * Pemasangan & perpanjangan otomatis **SSL Let's Encrypt (ECDSA)** saat instalasi.
+  * Bypass `conntrack` otomatis (`iptables -t raw ... CT --notrack`) pada port `53` & `5300`.
+  * Auto-install `vnStat` & **Auto-SSL Let's Encrypt (ECDSA)** tanpa perlu Xray atau membuka port `443` ke publik.
 
 ---
 
 ## Prasyarat Sebelum Instalasi
 
-Siapkan 4 hal berikut sebelum masuk ke VPS baru (**Ubuntu 22.04/24.04** atau **Debian 11/12**, arsitektur `amd64`/`arm64`):
+Siapkan 3 hal berikut sebelum masuk ke VPS (**Ubuntu 22.04/24.04** atau **Debian 11/12**, arsitektur `amd64`/`arm64`):
 
-1. **Bot Telegram:**
-   * Buat bot baru melalui `@BotFather` (`/newbot`) dan simpan **Token Bot**.
+1. **Bot Telegram (Khusus VPS Master):**
+   * Buat bot melalui `@BotFather` (`/newbot`) dan simpan **Token Bot**.
    * Cek **ID Telegram Admin** (angka, contoh: `123456789`) melalui `@userinfobot`.
-2. **Firewall Panel Provider VPS** (Tencent Cloud / Vultr / AWS / Alibaba / GCP / DigitalOcean):
-   Pastikan port berikut sudah dibuka:
-   * `UDP 53` dan `TCP 53` *(wajib — jalur utama SlowDNS)*
-   * `UDP 5300` dan `TCP 5300` *(port alternatif)*
-   * `TCP 80` *(wajib — verifikasi & auto-renew SSL Let's Encrypt)*
-   * *Port `443` dan `8089` **tidak perlu** dibuka ke publik.*
-3. **Pengaturan DNS Domain** (contoh di Cloudflare — ganti `domainkamu.com` dengan domain Anda):
+2. **Firewall Panel Provider VPS** (Tencent Cloud / DigitalOcean / Leaseweb / Vultr / AWS / GCP):
+   * **VPS Master:** buka `UDP 53`, `TCP 53`, `UDP 5300`, `TCP 5300`, dan `TCP 80` *(port `443` & `8089` tidak perlu dibuka ke publik)*.
+   * **VPS Node Tambahan:** buka `UDP 53`, `TCP 53`, `UDP 5300`, `TCP 5300`, `TCP 80`, dan **`TCP 8089`** *(di dalam OS Node, port `8089` otomatis di-whitelist hanya untuk IP VPS Master dan IP asing langsung di-DROP)*.
+3. **Pengaturan DNS Domain** (1 domain utama cukup untuk Master + puluhan VPS Node — cukup bedakan prefix subdomain):
 
-| Tipe | Name / Host | Target / Content | Proxy Status |
-| :--- | :--- | :--- | :--- |
-| **`A`** | `dns` (`dns.domainkamu.com`) | `<IP_PUBLIK_VPS_BARU>` | **DNS Only (awan abu-abu / matikan proxy)** |
-| **`NS`** | `dnstt` (`dnstt.domainkamu.com`) | `dns.domainkamu.com` | — |
+| Server | Tipe | Name / Host | Target / Content | Proxy Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **VPS Master** *(contoh: SG Tencent)* | **`A`** | `dns.domainkamu.com` | `<IP_VPS_MASTER>` | **DNS Only (awan abu-abu)** |
+| **VPS Master** | **`NS`** | `dnstt.domainkamu.com` | `dns.domainkamu.com` | — |
+| **VPS Master** *(HTTP Custom)* | **`NS`** | `hc.dnstt.domainkamu.com` | `dns.domainkamu.com` | — |
+| **VPS Node 1** *(contoh: SG DO)* | **`A`** | `dns-sgdo.domainkamu.com` | `<IP_VPS_SGDO>` | **DNS Only (awan abu-abu)** |
+| **VPS Node 1** | **`NS`** | `dnstt-sgdo.domainkamu.com` | `dns-sgdo.domainkamu.com` | — |
+| **VPS Node 1** *(HTTP Custom)* | **`NS`** | `hc.dnstt-sgdo.domainkamu.com` | `dns-sgdo.domainkamu.com` | — |
+| **VPS Node 2** *(contoh: SG Leaseweb)* | **`A`** | `dns-sglw.domainkamu.com` | `<IP_VPS_SGLW>` | **DNS Only (awan abu-abu)** |
+| **VPS Node 2** | **`NS`** | `dnstt-sglw.domainkamu.com` | `dns-sglw.domainkamu.com` | — |
+| **VPS Node 2** *(HTTP Custom)* | **`NS`** | `hc.dnstt-sglw.domainkamu.com` | `dns-sglw.domainkamu.com` | — |
 
-> **Penting:** Jangan buat record **`AAAA` (IPv6)** pada `dns.domainkamu.com`. Tunggu 1–2 menit hingga record `A` mengarah ke IP VPS baru sebelum memulai instalasi.
+> **Penting:** Jangan pasang record **`AAAA` (IPv6)** pada host `dns...` mana pun. Tunggu 1–2 menit hingga record `A` mengarah ke IP VPS sebelum menjalankan installer.
 
 ---
 
-## Tahap 1: Cek Kondisi Awal VPS Kosong
+## Panduan 1: Deploy / Update di VPS Master
 
-Login ke VPS baru via SSH sebagai `root` (atau user `sudo`), lalu jalankan pengecekan berikut:
+### A. Instalasi Baru di VPS Master Kosong
 
-1. **Pastikan port `53`, `5300`, dan `80` tidak dipakai layanan lain:**
+1. **Cek port `53`, `5300`, dan `80` serta verifikasi DNS:**
    ```bash
    sudo ss -luntp | grep -E ':(53|5300|80) '
-   ```
-   * Jika hanya muncul `127.0.0.53:53` milik `systemd-resolved`, **aman** (installer otomatis bind ke IP antarmuka utama VPS).
-   * Jika ada `nginx`, `apache2`, atau `caddy` di port `:80`, hentikan dulu sementara (`sudo systemctl stop nginx`) agar pembuatan SSL otomatis berjalan lancar.
-   * Jika ada `dnsmasq` atau `named` di `0.0.0.0:53`, hentikan dan nonaktifkan terlebih dahulu.
-
-2. **Pasang `curl` dan pastikan DNS domain sudah mengarah ke VPS:**
-   ```bash
    sudo apt-get update -qq && sudo apt-get install -y -qq curl
    getent ahostsv4 dns.domainkamu.com
    ```
-   Pastikan IP yang muncul sama persis dengan IP publik VPS baru Anda.
+   *(Jika hanya `127.0.0.53:53` dari `systemd-resolved` yang muncul, aman. Jika ada `nginx`/`apache2` di `:80`, hentikan dulu sementara.)*
 
----
+2. **Jalankan installer 1 perintah:**
+   ```bash
+   curl -fL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh -o install-dns-vless.sh && sudo bash install-dns-vless.sh
+   ```
+   Isi prompt yang muncul: **Domain utama**, **IPv4 publik** (Enter jika otomatis cocok), **Token Bot `@BotFather`**, dan **ID Telegram Admin**.
 
-## Tahap 2: Instalasi 1 Perintah (Server + Bot + NOTRACK + Auto-SSL)
+3. **Verifikasi seluruh layanan VPS Master:**
+   ```bash
+   /usr/local/bin/dns-vless-server -version
+   systemctl is-active dns-vless-server dns-vless-hc dns-vless-bot vnstat \
+     dns-vless-hc-reload.path dns-vless-vps-reboot.path \
+     dns-vless-kernel-apply.path dns-vless-service-restart.path
+   ```
+   Pastikan seluruh unit berstatus **`active`**.
 
-Jalankan perintah berikut di terminal VPS:
+### B. Update VPS Master yang Sudah Terpasang Sebelumnya
+
+Jika VPS Master sudah menjalankan versi lama (`v4.7` / `v5.x`), cukup jalankan:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh -o install-dns-vless.sh && sudo bash install-dns-vless.sh
+sudo dns-vlessctl update
 ```
 
-Script akan otomatis memasang dependensi (`python3`, `iproute2`, `tar`, `iptables`, `ca-certificates`), mengompilasi binary `dns-vless-server` & `dns-vless-bot`, serta memasang `dns-vlessctl`, `dns-vless-notrack`, dan `dns-vless-ssl`.
+* Seluruh data lama (`accounts.json`, `bot_state.json`, `server_stats.json`, `tuning.json`, kunci Noise & HC, serta SSL) **tetap aman**.
+* VPS Master otomatis terdaftar di Bot sebagai **`🏠 Server Utama`** (bisa diganti namanya lewat **Panel Admin → `🌐 Kelola Server` → pilih server → `✏️ Ganti Nama`**, misalnya menjadi `🇸🇬 SG Tencent`).
 
-Isi pertanyaan interaktif yang muncul secara berurutan:
+---
 
-1. **`Domain yang DNS-nya Anda kuasai (contoh: contoh.com):`**
-   Ketik domain utama Anda (misal `domainkamu.com`) lalu tekan **Enter** *(otomatis membentuk `dnstt.domainkamu.com` dan `dns.domainkamu.com`)*.
-2. **`IPv4 publik VPS untuk record A [...]:`**
-   Tekan **Enter** jika IP publik yang terdeteksi otomatis sudah benar.
-3. **`Token Bot Telegram dari @BotFather:`**
-   Tempel token bot Anda lalu tekan **Enter** *(atau langsung Enter jika ingin diisi belakangan)*.
-4. **`ID Telegram Admin:`**
-   Masukkan angka ID Telegram Anda (pisah koma jika lebih dari satu admin, contoh: `123456789,987654321`) lalu tekan **Enter**.
-5. **`UFW aktif. Tambahkan izin port 53, 5300 (UDP/TCP) dan 80/TCP untuk SSL...? [Y/n]:`** *(muncul jika UFW aktif)*
-   Ketik `Y` lalu tekan **Enter**.
-6. **Pemasangan SSL Otomatis:**
-   Script otomatis memasang `certbot`, menerbitkan sertifikat **Let's Encrypt ECDSA** untuk `dns.domainkamu.com`, memasang hook auto-renew, mengaktifkan SSL di `config.json`, lalu merestart server.
+## Panduan 2: Tambah VPS Node Baru (Multi-Server)
 
-Jika berhasil, ringkasan akhir akan menampilkan:
+Anda dapat menambahkan VPS baru tanpa batas (SG DigitalOcean, SG Leaseweb, ID, JP, dll.) tanpa memasang bot ganda:
+
+### Langkah 1 — Siapkan Record DNS di Cloudflare / Panel DNS
+Tambahkan 3 record (`A`, `NS`, dan `hc NS`) dengan prefix unik sesuai tabel di bagian Prasyarat (contoh prefix `sgdo` untuk DigitalOcean atau `sglw` untuk Leaseweb).
+
+### Langkah 2 — Catat IPv4 Publik VPS Master
+Jalankan di SSH **VPS Master** (VPS yang menjalankan Bot Telegram):
+```bash
+curl -4 ifconfig.me
+```
+Simpan alamat IPv4 publik tersebut untuk dimasukkan ke whitelist firewall VPS Node.
+
+### Langkah 3 — Buka Port di Firewall Panel Provider VPS Node Baru
+Di dashboard provider VPS Node baru, buka:
+* `UDP 53` & `TCP 53`
+* `UDP 5300` & `TCP 5300`
+* `TCP 80` *(untuk Auto-SSL Let's Encrypt)*
+* **`TCP 8089`** *(API HTTPS Master ↔ Node — di dalam OS VPS Node sudah otomatis di-whitelist hanya untuk IP VPS Master)*
+
+### Langkah 4 — Jalankan Installer Mode `--node` di SSH VPS Baru
+Login SSH ke **VPS Node baru** sebagai `root`, lalu jalankan:
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh) --node
+```
+Saat diminta installer, isi:
+1. **Domain utama** — contoh: `budistoremail.my.id`
+2. **Prefix subdomain unik** — contoh: `sgdo` *(otomatis membentuk `dnstt-sgdo.budistoremail.my.id`, `dns-sgdo.budistoremail.my.id`, dan `hc.dnstt-sgdo.budistoremail.my.id`)*
+3. **IPv4 publik VPS Master** — IP dari Langkah 2 *(pisah koma jika memiliki lebih dari 1 IP Master)*
+
+Installer otomatis memasang:
+* Server Utama + HTTP Custom `v4.7` polos (`hc.<domain>`) + `vnStat` + SSL Let's Encrypt
+* Sertifikat HTTPS API ECDSA P-256 (`/etc/dns-vless-server/api-tls.crt` & `api-tls.key`)
+* Firewall Whitelist otomatis (`dns-vless-node-fw.service`, chain `DNS_VLESS_API` khusus port `8089`)
+* **Tanpa** mengaktifkan Bot Telegram ganda
+
+Di akhir layar akan muncul **1 baris Join Code**:
 ```text
-============================================================
-SERVER DNS-VLESS MULTI-AKUN AKTIF!
-============================================================
-Public Key (Noise/MaxDNS):
-  <64-karakter-hex>
-
-SSL Port 443 : AKTIF (Let's Encrypt ECDSA - dns.domainkamu.com)
-Bot Telegram : AKTIF (kirim /start ke bot Anda)
+DNSVLESS-NODE:eyJ1IjoiaHR0cHM6Ly8...
 ```
+*(Bisa dicetak ulang kapan saja di VPS Node dengan: `sudo dns-vlessctl join-code`.)*
+
+### Langkah 5 — Tempel Join Code di Bot Telegram Master
+1. Buka **Bot Telegram Master** → masuk **Panel Admin**.
+2. Ketuk **`🌐 Kelola Server`** → **`➕ Tambah Server (Join Code)`**.
+3. Ketik **Nama / Label Server** yang akan tampil ke user (contoh: `🇸🇬 SG DigitalOcean`).
+4. Tempel **1 baris Join Code** (`DNSVLESS-NODE:...`) lalu kirim.
+5. Bot otomatis memverifikasi koneksi **HTTPS + SHA-256 Pin** & latensi API. Begitu sukses, server langsung tampil di menu User dan seluruh fitur Admin (`Status Server`, `Tuning Performa`, `Mode & MTU HC`, `Kernel Sysctl`, `Restart Server & HC`, `My VPS`, `List Akun`, `Backup & Restore`) langsung aktif untuk Node tersebut!
+
+### Langkah 6 — Mengubah VPS Lama Jadi Node / Update Whitelist IP Master
+* **Punya VPS lama yang sudah terpasang script ini dan ingin digabungkan sebagai Node?**
+  Jalankan di VPS tersebut:
+  ```bash
+  sudo dns-vlessctl update
+  sudo dns-vlessctl node-enable <IP_VPS_MASTER>
+  ```
+  Lalu salin **Join Code** yang muncul ke Bot Master.
+* **IP VPS Master berubah?** Tambahkan IP Master baru ke whitelist VPS Node dengan:
+  ```bash
+  sudo dns-vlessctl node-allow <IP_MASTER_BARU>
+  ```
 
 ---
 
-## Tahap 3: Verifikasi Hasil Instalasi di VPS
+## Kontrol ON/OFF Server di Bot Telegram (Mode Server Full)
 
-Jalankan perintah berikut untuk memastikan seluruh layanan berjalan normal:
+Di **Panel Admin → `🌐 Kelola Server`**, setiap server (termasuk **`🏠 Server Utama`**) memiliki tombol saklar **`🟢 Bot: ON` / `🔴 Bot: OFF (Full)`**:
 
-1. **Cek status server & Bot Telegram:**
-   ```bash
-   sudo dns-vlessctl status
-   sudo dns-vlessctl bot-status
-   ```
-   Pastikan keduanya berstatus **`active (running)`**.
-
-2. **Cek aturan `iptables NOTRACK` (anti-drop UDP 53):**
-   ```bash
-   sudo iptables -t raw -L -n -v
-   ```
-   Pastikan terlihat baris `CT notrack` (`dns-vless-notrack`) pada chain `PREROUTING` (`udp dpt:53`) dan `OUTPUT` (`udp spt:53`).
-
-3. **Cek statistik, Public Key, dan status SSL aktif:**
-   ```bash
-   sudo dns-vlessctl stats
-   ```
-   Pastikan pada output JSON muncul:
-   * `"publicKey"`: terisi 64 karakter hex
-   * `"tlsMode": "custom-cert"` (menandakan SSL resmi Let's Encrypt aktif)
-   * `"domain"` dan `"nameserver"` sesuai domain Anda
-
-> **Catatan jika SSL belum aktif saat instalasi:** Tidak perlu install ulang. Pastikan record `A` (`dns.domainkamu.com`) sudah mengarah ke VPS dan port `80/TCP` terbuka di firewall provider, lalu jalankan:
-> ```bash
-> sudo dns-vlessctl ssl
-> ```
+* **Hanya berlaku di Bot Telegram:** Layanan `dns-vless-server`, `dns-vless-hc`, dan seluruh koneksi akun user yang sudah aktif di server tersebut **tetap berjalan normal seperti biasa** (tidak dimatikan dan tidak di-kick).
+* **Tampilan di sisi User:** Saat server diset **OFF**, tombol server pada menu **`➕ Buat Akun`** otomatis berwarna merah (**`🔴 Nama Server (Server Full)`**), dan jika ditekan user akan muncul notifikasi popup **`🔴 Server Full`** agar user memilih server lain yang hijau (`🟢`).
+* **Akun Lama Tetap Bisa Dicek:** User yang sebelumnya sudah membuat akun di server tersebut tetap dapat melihat kuota & link config-nya di **`📋 Detail Akun`**.
 
 ---
 
-## Tahap 4: Pengaturan Bot Telegram & Tes Koneksi di HP
-
-1. **Buka Bot Telegram Anda** lalu kirim **`/start`** — panel **Admin** otomatis muncul karena ID Anda terdaftar di `adminIds`.
-2. **Atur konfigurasi panel di dalam Bot:**
-   * **⚙️ Setting Global:** atur batas default **Limit IP** (misal `2 Perangkat`), **Kuota GB** (misal `10 GB`), dan **Masa Aktif** (misal `30 Hari`).
-   * **🟢 Akses Bot:** ubah ke **ON** agar semua user bisa membuat akun sendiri (atau **OFF** khusus admin).
-   * **📣 Wajib Join:** opsional — tambahkan channel/grup wajib join *(pastikan bot dijadikan **Admin** di channel/grup tersebut)*.
-3. **Buat akun tes** melalui tombol **➕ Buat Akun** di Bot (atau lewat CLI: `sudo dns-vlessctl user-add tes01 30 2 10`).
-4. **Salin & import link sesuai aplikasi client:**
-   * **App MaxDNS:** tap **`✅ App MaxDNS`**, lalu pilih **`⚡ Port 80 (No-TLS)`** *(paling ringan & cepat)* atau **`🔒 Port 443 (TLS)`**, tap link `maxdns://...` untuk menyalin, import ke App MaxDNS, lalu tekan **Connect**.
-   * **App DeemXray & DnsVlessL (Mode 2):** tap **`🔗 App DeemXray&DnsVlessL`**, pilih QTYPE (`SPF` / `TXT` / `NULL` / `URI` / `CAA` / `DNSKEY`), tap link `dnstt://...`, lalu import ke aplikasi *(pastikan **Mode 2** aktif)*.
-5. **Uji browsing** (buka `google.com` atau YouTube) lalu cek di VPS dengan `sudo dns-vlessctl stats` — pastikan `authenticatedStreams` dan `rxBytes` bertambah, serta `jobsPending` bernilai `0`.
-
----
-
-## Daftar Perintah Pengelolaan (`dns-vlessctl`)
+## Daftar Perintah CLI (`dns-vlessctl`)
 
 | Perintah | Fungsi |
 | :--- | :--- |
 | `sudo dns-vlessctl status` | Cek status service server DNS-VLESS |
 | `sudo dns-vlessctl log` | Lihat 60 baris log terbaru server |
 | `sudo dns-vlessctl stats` | Cek trafik, sesi online, TLS/WS, dan diagnostik |
-| `sudo dns-vlessctl restart` | Validasi config lalu restart server |
-| `sudo dns-vlessctl ssl` | Pasang/sinkronkan SSL Let's Encrypt (tambah `--force` untuk terbit ulang) |
+| `sudo dns-vlessctl stats-reset` | Reset counter statistik permanen (`server_stats.json`) ke `0` |
+| `sudo dns-vlessctl vps` | Cek data JSON real-time `htop` (CPU/RAM/proses) & `vnStat` |
+| `sudo dns-vlessctl kernel [default\|ideal\|hard]` | Cek atau ubah profil Kernel Sysctl secara live |
+| `sudo dns-vlessctl tuning` / `tune <preset>` | Cek atau ubah preset live tuning (`lowping` / `balanced` / `maxspeed` / `reset`) |
+| `sudo dns-vlessctl restart` | Validasi config lalu restart `dns-vless-server` |
+| `sudo dns-vlessctl restart-all` | Validasi config lalu restart `dns-vless-server` & `dns-vless-hc` sekaligus |
+| `sudo dns-vlessctl ssl [--force]` | Pasang / perbarui SSL Let's Encrypt Port 443 |
 | `sudo dns-vlessctl pubkey` | Tampilkan Public Key server (Noise/MaxDNS) |
-| `sudo dns-vlessctl user-list` | Lihat semua akun, sesi aktif, pemakaian GB, dan masa aktif |
-| `sudo dns-vlessctl user-add <nama> <hari> <maxIP> <gb>` | Buat akun manual lewat CLI |
-| `sudo dns-vlessctl profile maxdns <nama>` | Cetak link `maxdns://` milik akun tertentu |
-| `sudo dns-vlessctl profile SPF <nama>` | Cetak link `dnstt://` (Mode 2) milik akun tertentu |
+| `sudo dns-vlessctl join-code` | Cetak 1 baris Join Code HTTPS Node (`DNSVLESS-NODE:...`) |
+| `sudo dns-vlessctl node-enable <ip_master>` | Aktifkan mode Node HTTPS + Firewall Whitelist IP Master pada VPS ini |
+| `sudo dns-vlessctl node-allow <ip_master>` | Tambahkan IP Master tambahan ke whitelist firewall API port `8089` |
+| `sudo dns-vlessctl user-list` / `user-add <nama> <hari> <maxIP> <gb>` | Lihat atau buat akun manual lewat CLI |
 | `sudo dns-vlessctl bot-status` / `bot-restart` / `bot-log` | Cek status, restart, atau lihat log Bot Telegram |
-| `sudo dns-vlessctl update` | Update otomatis dari GitHub tanpa menghapus akun, bot, maupun SSL |
+| `sudo dns-vlessctl update` | Update otomatis dari GitHub tanpa menghapus akun, bot, statistik, maupun SSL |
 
 ---
 
-## Mengisi Token Bot Telegram Belakangan
+## Mengisi Token Bot Telegram Belakangan (VPS Master)
 
-Jika saat instalasi awal Anda melewati pengisian Token Bot Telegram, edit file konfigurasi bot:
+Jika saat instalasi awal VPS Master Anda melewati pengisian Token Bot Telegram:
 
 ```bash
 sudo nano /etc/dns-vless-server/bot.json
 ```
 
-Isi bagian `botToken` dan `adminIds`, simpan file, lalu aktifkan service bot:
+Isi `botToken` dan `adminIds`, simpan, lalu aktifkan:
 
 ```bash
 sudo systemctl enable --now dns-vless-bot

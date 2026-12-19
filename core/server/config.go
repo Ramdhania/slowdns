@@ -21,8 +21,11 @@ type Config struct {
 	PubKeyFile   string `json:"pubKeyFile,omitempty"`
 	TLSCertFile  string `json:"tlsCertFile,omitempty"`
 	TLSKeyFile   string `json:"tlsKeyFile,omitempty"`
-	APIListen     string `json:"apiListen,omitempty"`
-	APIToken      string `json:"apiToken,omitempty"`
+	APIListen      string   `json:"apiListen,omitempty"`
+	APIToken       string   `json:"apiToken,omitempty"`
+	APITLSCertFile string   `json:"apiTlsCertFile,omitempty"`
+	APITLSKeyFile  string   `json:"apiTlsKeyFile,omitempty"`
+	APIAllowedIPs  []string `json:"apiAllowedIps,omitempty"`
 	HCSubdomain   string `json:"hcSubdomain,omitempty"`
 	HCRelayTarget string `json:"hcRelayTarget,omitempty"`
 	HCVlessListen string `json:"hcVlessListen,omitempty"`
@@ -68,6 +71,21 @@ func (c *Config) Defaults() {
 	c.TLSCertFile = strings.TrimSpace(c.TLSCertFile)
 	c.TLSKeyFile = strings.TrimSpace(c.TLSKeyFile)
 	c.APIListen = strings.TrimSpace(c.APIListen)
+	c.APITLSCertFile = strings.TrimSpace(c.APITLSCertFile)
+	c.APITLSKeyFile = strings.TrimSpace(c.APITLSKeyFile)
+	if len(c.APIAllowedIPs) > 0 {
+		cleaned := make([]string, 0, len(c.APIAllowedIPs))
+		seen := make(map[string]bool, len(c.APIAllowedIPs))
+		for _, raw := range c.APIAllowedIPs {
+			s := strings.TrimSpace(raw)
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			cleaned = append(cleaned, s)
+		}
+		c.APIAllowedIPs = cleaned
+	}
 	c.HCSubdomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.HCSubdomain), "."))
 	c.HCRelayTarget = strings.TrimSpace(c.HCRelayTarget)
 	c.HCVlessListen = strings.TrimSpace(c.HCVlessListen)
@@ -143,6 +161,14 @@ func (c Config) Validate() error {
 		}
 		if !apiIP.IsLoopback() && strings.TrimSpace(c.APIToken) == "" {
 			return errors.New("apiToken is required when apiListen is not loopback")
+		}
+	}
+	if (c.APITLSCertFile == "") != (c.APITLSKeyFile == "") {
+		return errors.New("apiTlsCertFile and apiTlsKeyFile must both be set together")
+	}
+	if len(c.APIAllowedIPs) > 0 {
+		if _, err := parseAllowedAPIAddrs(c.APIAllowedIPs); err != nil {
+			return err
 		}
 	}
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {

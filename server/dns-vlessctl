@@ -11,7 +11,7 @@ if [[ ${EUID} != 0 ]]; then echo 'Jalankan sebagai root atau sudo.' >&2; exit 1;
 
 api_call() {
  python3 - "$CONFIG" "$@" <<'PY'
-import json, sys, urllib.request, urllib.parse, urllib.error
+import json, ssl, sys, urllib.request, urllib.parse, urllib.error
 
 cfg_path = sys.argv[1]
 action = sys.argv[2]
@@ -20,13 +20,22 @@ args = sys.argv[3:]
 with open(cfg_path) as f:
     cfg = json.load(f)
 
-api_listen = cfg.get("apiListen")
+api_listen = str(cfg.get("apiListen") or "").strip()
 if not api_listen:
     print("Error: apiListen belum diset di config.json (contoh: 127.0.0.1:8089)", file=sys.stderr)
     sys.exit(1)
 
-base = f"http://{api_listen}"
+host, _, port = api_listen.rpartition(":")
+if host in ("", "0.0.0.0", "::", "[::]"):
+    dial_addr = f"127.0.0.1:{port}"
+else:
+    dial_addr = api_listen
+
+use_tls = bool(cfg.get("apiTlsCertFile")) and bool(cfg.get("apiTlsKeyFile"))
+scheme = "https" if use_tls else "http"
+base = f"{scheme}://{dial_addr}"
 token = cfg.get("apiToken", "")
+ssl_ctx = ssl._create_unverified_context() if use_tls else None
 
 def req(method, path, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
@@ -37,7 +46,7 @@ def req(method, path, payload=None):
         headers["X-API-Token"] = token
     r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(r, timeout=10) as resp:
+        with urllib.request.urlopen(r, timeout=10, context=ssl_ctx) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         body = e.read().decode()
@@ -205,6 +214,144 @@ case "${1:-status}" in
  stats|stats-reset|vps|kernel|tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
+ join-code)
+  python3 - "$CONFIG" "$BIN" <<'PY'
+import base64, hashlib, ipaddress, json, os, socket, subprocess, sys, urllib.request
+
+cfg_path, bin_path = sys.argv[1], sys.argv[2]
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+cert_path = str(cfg.get("apiTlsCertFile") or "").strip()
+key_path = str(cfg.get("apiTlsKeyFile") or "").strip()
+token = str(cfg.get("apiToken") or "").strip()
+api_listen = str(cfg.get("apiListen") or "").strip()
+if not cert_path or not key_path or not token or not api_listen:
+    print("Mode Node HTTPS belum aktif di VPS ini. Jalankan dulu:\n  sudo dns-vlessctl node-enable <IP_VPS_MASTER>", file=sys.stderr)
+    sys.exit(1)
+
+_, _, port = api_listen.rpartition(":")
+port = port or "8089"
+
+if not os.path.exists(cert_path) or not os.path.exists(key_path):
+    subprocess.run([bin_path, "-config", cfg_path, "-api-cert-init"], check=True)
+
+pem_lines = []
+in_cert = False
+for line in open(cert_path):
+    s = line.strip()
+    if s == "-----BEGIN CERTIFICATE-----":
+        in_cert = True
+        continue
+    if s == "-----END CERTIFICATE-----" and in_cert:
+        break
+    if in_cert and s:
+        pem_lines.append(s)
+if not pem_lines:
+    raise SystemExit(f"Sertifikat PEM tidak valid: {cert_path}")
+der = base64.b64decode("".join(pem_lines))
+fp = hashlib.sha256(der).hexdigest()
+
+pub_ip = ""
+for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://ipv4.icanhazip.com"):
+    try:
+        cand = urllib.request.urlopen(url, timeout=3).read().decode().strip()
+        a = ipaddress.IPv4Address(cand)
+        if a.is_global and not a.is_multicast and not a.is_reserved:
+            pub_ip = cand
+            break
+    except Exception:
+        pass
+if not pub_ip and cfg.get("nameserver"):
+    try:
+        cand = socket.gethostbyname(cfg["nameserver"])
+        a = ipaddress.IPv4Address(cand)
+        if a.is_global:
+            pub_ip = cand
+    except Exception:
+        pass
+if not pub_ip:
+    pub_ip = cfg.get("nameserver", "127.0.0.1")
+
+payload = {
+    "u": f"https://{pub_ip}:{port}",
+    "t": token,
+    "p": fp,
+    "d": cfg.get("domain", ""),
+    "n": cfg.get("nameserver", ""),
+}
+encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+print("DNSVLESS-NODE:" + encoded)
+PY
+  ;;
+ node-enable|node-allow)
+  CMD_MODE="$1"
+  shift || true
+  if [[ $# -lt 1 ]]; then
+    echo "Pakai: sudo dns-vlessctl $CMD_MODE <IP_VPS_MASTER> [IP_MASTER_2 ...]" >&2
+    exit 2
+  fi
+  python3 - "$CONFIG" "$CMD_MODE" "$@" <<'PY'
+import ipaddress, json, os, secrets, sys
+
+cfg_path, mode = sys.argv[1], sys.argv[2]
+raw_ips = sys.argv[3:]
+ips = []
+for raw in raw_ips:
+    for part in raw.replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "/" in part:
+            ipaddress.ip_network(part, strict=False)
+        else:
+            ipaddress.ip_address(part)
+        ips.append(part)
+if not ips:
+    raise SystemExit("Minimal 1 IPv4/CIDR valid wajib diisi.")
+
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+if mode == "node-enable":
+    cfg["apiListen"] = "0.0.0.0:8089"
+    cfg["apiTlsCertFile"] = "/etc/dns-vless-server/api-tls.crt"
+    cfg["apiTlsKeyFile"] = "/etc/dns-vless-server/api-tls.key"
+    if not cfg.get("apiToken"):
+        cfg["apiToken"] = secrets.token_hex(24)
+
+existing = list(cfg.get("apiAllowedIps") or [])
+for x in ips:
+    if x not in existing:
+        existing.append(x)
+cfg["apiAllowedIps"] = existing
+
+tmp = cfg_path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+os.replace(tmp, cfg_path)
+PY
+  chown root:dns-vless "$CONFIG" 2>/dev/null || true
+  chmod 640 "$CONFIG"
+  "$BIN" -config "$CONFIG" -api-cert-init >/dev/null
+  for tf in /etc/dns-vless-server/api-tls.crt /etc/dns-vless-server/api-tls.key; do
+    if [[ -f "$tf" ]]; then
+      chown root:dns-vless "$tf" 2>/dev/null || true
+      chmod 640 "$tf"
+    fi
+  done
+  if [[ -x /usr/local/bin/dns-vless-node-fw ]]; then
+    /usr/local/bin/dns-vless-node-fw "$CONFIG"
+    systemctl enable dns-vless-node-fw.service >/dev/null 2>&1 || true
+  fi
+  "$BIN" -config "$CONFIG" -check
+  systemctl restart "$SERVICE"
+  sleep 1
+  systemctl is-active "$SERVICE"
+  echo "=== JOIN CODE NODE (tempel di Bot Master -> Kelola Server -> Tambah Server) ==="
+  "$0" join-code
+  ;;
  bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
  bot-restart) systemctl restart "$BOT_SERVICE"; sleep 1; systemctl is-active "$BOT_SERVICE" ;;
  bot-log) journalctl -u "$BOT_SERVICE" -n 60 --no-pager ;;
@@ -222,6 +369,7 @@ Pakai: dns-vlessctl <perintah>
            user-enable <nama|uuid> | user-disable <nama|uuid>
            user-kick <nama|uuid> | user-del <nama|uuid>
   HC     : hc-install [path_slowdns] | hc-status | hc-pubkey | hc-uninstall
+  Node   : join-code | node-enable <ip_master> | node-allow <ip_master>
   Bot    : bot-status | bot-restart | bot-log
 EOF
   exit 2

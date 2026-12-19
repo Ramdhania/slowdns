@@ -16,6 +16,8 @@ func (s *Server) newAPIServer() *http.Server {
 	mux.HandleFunc("/api/status/reset", s.withAPIAuth(s.handleAPIStatusReset))
 	mux.HandleFunc("/api/tuning", s.withAPIAuth(s.handleAPITuning))
 	mux.HandleFunc("/api/system/vps", s.withAPIAuth(s.handleAPISystemVPS))
+	mux.HandleFunc("/api/system/kernel", s.withAPIAuth(s.handleAPISystemKernel))
+	mux.HandleFunc("/api/system/restart", s.withAPIAuth(s.handleAPISystemRestart))
 	mux.HandleFunc("/api/system/reboot", s.withAPIAuth(s.handleAPISystemReboot))
 	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
 	mux.HandleFunc("/api/restore", s.withAPIAuth(s.handleAPIRestore))
@@ -114,6 +116,7 @@ func (s *Server) handleAPITuning(w http.ResponseWriter, r *http.Request) {
 			"tuning":          s.CurrentTuning(),
 			"hcEnabled":       s.hcRelay != nil,
 			"liveKCPSessions": s.LiveKCPSessionCount(),
+			"kernel":          s.CurrentKernelStatus(),
 		})
 	case http.MethodPost:
 		if s.tuning == nil {
@@ -143,6 +146,44 @@ func (s *Server) handleAPITuning(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleAPISystemKernel(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kernel": s.CurrentKernelStatus(),
+		})
+	case http.MethodPost:
+		if s.tuning == nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "tuning manager unavailable"})
+			return
+		}
+		var req struct {
+			Profile string `json:"profile"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		norm, err := NormalizeKernelProfile(req.Profile)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		st, err := s.tuning.RequestKernelProfile(norm)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "updated",
+			"profile": norm,
+			"kernel":  st,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
 func (s *Server) handleAPISystemVPS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -150,6 +191,24 @@ func (s *Server) handleAPISystemVPS(w http.ResponseWriter, r *http.Request) {
 	}
 	stats := CollectVPSStats(r.Context())
 	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleAPISystemRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if s.accounts != nil {
+		_ = s.accounts.Save()
+	}
+	_ = s.SaveStats(false)
+	if _, err := s.tuning.RequestServiceRestart(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "restart_scheduled",
+	})
 }
 
 func (s *Server) handleAPISystemReboot(w http.ResponseWriter, r *http.Request) {

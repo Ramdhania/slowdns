@@ -128,6 +128,18 @@ type VPSStatsView struct {
 	SampledAt       string           `json:"sampledAt"`
 }
 
+type KernelStatusView struct {
+	Profile         string `json:"profile"`
+	DesiredProfile  string `json:"desiredProfile,omitempty"`
+	TCPCC           string `json:"tcpCC"`
+	Qdisc           string `json:"qdisc"`
+	RmemDefault     int64  `json:"rmemDefault"`
+	RmemMax         int64  `json:"rmemMax"`
+	WmemDefault     int64  `json:"wmemDefault"`
+	WmemMax         int64  `json:"wmemMax"`
+	SysctlFileFound bool   `json:"sysctlFileFound"`
+}
+
 type RuntimeTuningView struct {
 	Preset          string `json:"preset"`
 	UDPCap          int    `json:"udpCap"`
@@ -220,7 +232,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v5.5.1-hybrid (Persistent Server Stats + My VPS htop/vnStat + HC Dual-Mode + Live Tuning) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v5.5.3-hybrid (Restart Server & HC + Kernel 3-Mode + Persistent Stats + My VPS + HC Dual-Mode) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	bot.pollLoop(ctx)
 }
 
@@ -554,6 +566,23 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.clearPending(admin.ID)
 		b.answerCallback(cbID, "Menyimpan Custom MTU HC...")
 		b.applyAdminHCTuning(chatID, msgID, admin.ID, map[string]any{"hcMTUMode": "custom", "hcMTU": val})
+
+	case data == "a:tune:kernel":
+		b.answerCallback(cbID, "Membaca setelan kernel live...")
+		b.showAdminKernelTuning(chatID, msgID, admin.ID, "")
+
+	case strings.HasPrefix(data, "a:tune:kernel:set:"):
+		prof := strings.TrimPrefix(data, "a:tune:kernel:set:")
+		b.answerCallback(cbID, "Menerapkan profil kernel...")
+		b.applyAdminKernelTuning(chatID, msgID, admin.ID, prof)
+
+	case data == "a:tune:restart":
+		b.answerCallback(cbID, "")
+		b.confirmAdminRestartServices(chatID, msgID, admin.ID)
+
+	case data == "a:tune:restart:yes":
+		b.answerCallback(cbID, "Merestart server & HC...")
+		b.executeAdminRestartServices(chatID, msgID, admin.ID)
 
 	case data == "a:tune:guide":
 		b.answerCallback(cbID, "")
@@ -939,6 +968,47 @@ func (b *Bot) writeRebootTriggerFallback() error {
 	}
 	target := filepath.Join(dir, ".reboot-request")
 	tmp, err := os.CreateTemp(dir, ".reboot-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o640); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := fmt.Fprintf(tmp, "%d\n", time.Now().Unix()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// writeServiceRestartTriggerFallback writes the timestamped .restart-services-request
+// trigger file directly when the local dns-vless-server API is temporarily unreachable.
+func (b *Bot) writeServiceRestartTriggerFallback() error {
+	dir := "/etc/dns-vless-server"
+	if strings.TrimSpace(b.cfg.StateFile) != "" {
+		dir = filepath.Dir(strings.TrimSpace(b.cfg.StateFile))
+	}
+	target := filepath.Join(dir, ".restart-services-request")
+	tmp, err := os.CreateTemp(dir, ".restart-srv-*.tmp")
 	if err != nil {
 		return err
 	}

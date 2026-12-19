@@ -983,11 +983,15 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 		Tuning          RuntimeTuningView `json:"tuning"`
 		HCEnabled       bool              `json:"hcEnabled"`
 		LiveKCPSessions int               `json:"liveKCPSessions"`
+		Kernel          KernelStatusView  `json:"kernel"`
 	}
 	if err := b.callAPI(http.MethodGet, "/api/tuning", nil, &resp); err != nil {
 		b.renderScreen(chatID, msgID,
 			"❌ Gagal memuat setelan Tuning Performa:\n<code>"+html.EscapeString(err.Error())+"</code>",
-			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Panel Admin", CallbackData: "a:home"}}}},
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+				{{Text: "🔄 Restart Server & HC", CallbackData: "a:tune:restart"}},
+				{{Text: "🔙 Panel Admin", CallbackData: "a:home"}},
+			}},
 		)
 		return
 	}
@@ -1026,12 +1030,16 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 		maxBtn = "✅ Max Speed"
 	}
 
+	kernelLine := formatKernelBadge(resp.Kernel)
+	kernelBtnLabel := formatKernelButtonLabel(resp.Kernel)
+
 	text := fmt.Sprintf(
 		"%s🛠 <b>TUNING PERFORMA &amp; MTU</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 🎯 Preset Utama : <b>%s</b>\n"+
 			"• ⚡ Sesi KCP Live : <b>%d sesi</b>\n"+
 			"• 📱 HTTP Custom : %s\n"+
+			"• 🧬 Kernel Sysctl : %s\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"📡 <b>Server Utama (MaxDNS / 1FTunnel / DeemXray)</b>\n"+
 			"• Batas UDP (Cap) : <b>%d B</b>\n"+
@@ -1042,11 +1050,12 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			"• smux Frame : <b>%d B</b>\n"+
 			"<i>Perubahan Server Utama berlaku live tanpa restart &amp; tidak menyentuh HTTP Custom.</i>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"Pilih preset, ubah parameter Server Utama, atau atur <b>Mode &amp; MTU HC</b>:",
+			"Pilih preset, ubah parameter Server Utama, atur <b>Mode &amp; MTU HC</b>, atau pilih <b>Kernel Sysctl</b>:",
 		noticeBlock,
 		formatTuningPresetLabel(t.Preset),
 		resp.LiveKCPSessions,
 		hcLine,
+		kernelLine,
 		t.UDPCap,
 		t.KCPWindow,
 		t.PiggybackAckMs,
@@ -1066,6 +1075,9 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 				{Text: hcBtnLabel, CallbackData: "a:tune:hc"},
 			},
 			{
+				{Text: kernelBtnLabel, CallbackData: "a:tune:kernel"},
+			},
+			{
 				{Text: fmt.Sprintf("📡 UDP Cap (%d)", t.UDPCap), CallbackData: "a:tune:e:udpCap"},
 				{Text: fmt.Sprintf("🪟 Window (%d)", t.KCPWindow), CallbackData: "a:tune:e:kcpWindow"},
 			},
@@ -1078,6 +1090,9 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			},
 			{
 				{Text: ncBtnText, CallbackData: ncBtnCB},
+			},
+			{
+				{Text: "🔄 Restart Server & HC", CallbackData: "a:tune:restart"},
 			},
 			{
 				{Text: "📖 Panduan Parameter", CallbackData: "a:tune:guide"},
@@ -1194,6 +1209,175 @@ func (b *Bot) applyAdminHCTuning(chatID, msgID int64, adminID int64, payload map
 	b.showAdminHCTuning(chatID, msgID, adminID, notice)
 }
 
+func formatKernelBufferShort(b int64) string {
+	if b <= 0 {
+		return "-"
+	}
+	if b >= 1024*1024 {
+		mb := float64(b) / (1024.0 * 1024.0)
+		if mb == float64(int64(mb)) {
+			return fmt.Sprintf("%d MB", int64(mb))
+		}
+		return fmt.Sprintf("%.1f MB", mb)
+	}
+	return fmt.Sprintf("%d KB", b/1024)
+}
+
+func formatKernelBadge(k KernelStatusView) string {
+	switch k.Profile {
+	case "default":
+		return "🐧 <b>Default Ubuntu</b> <i>(cubic, fq_codel, 208 KB)</i>"
+	case "ideal":
+		return "⭐ <b>Setelan Ideal (Sweet Spot)</b> <i>(bbr, fq, 208 KB / 8 MB)</i>"
+	case "hard":
+		return "🔥 <b>Setelan Hard</b> <i>(bbr, fq, 4 MB / 16 MB)</i>"
+	default:
+		cc := k.TCPCC
+		if cc == "" {
+			cc = "-"
+		}
+		qd := k.Qdisc
+		if qd == "" {
+			qd = "-"
+		}
+		return fmt.Sprintf("🎛 <b>Custom</b> <i>(%s, %s, %s / %s)</i>",
+			html.EscapeString(cc), html.EscapeString(qd),
+			formatKernelBufferShort(k.RmemDefault), formatKernelBufferShort(k.RmemMax))
+	}
+}
+
+func formatKernelButtonLabel(k KernelStatusView) string {
+	switch k.Profile {
+	case "default":
+		return "🧬 Kernel Sysctl (Default Ubuntu)"
+	case "ideal":
+		return "🧬 Kernel Sysctl (Setelan Ideal ⭐)"
+	case "hard":
+		return "🧬 Kernel Sysctl (Setelan Hard)"
+	default:
+		return "🧬 Kernel Sysctl (Pilih Profil)"
+	}
+}
+
+func (b *Bot) showAdminKernelTuning(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	var resp struct {
+		Kernel KernelStatusView `json:"kernel"`
+	}
+	if err := b.callAPI(http.MethodGet, "/api/system/kernel", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan Kernel Sysctl:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"}}}},
+		)
+		return
+	}
+
+	k := resp.Kernel
+	cc := k.TCPCC
+	if cc == "" {
+		cc = "-"
+	}
+	qd := k.Qdisc
+	if qd == "" {
+		qd = "-"
+	}
+	fileLine := "🟢 Tidak ada file sysctl <i>(Bersih)</i>"
+	if k.SysctlFileFound {
+		fileLine = "📄 Aktif di <code>/etc/sysctl.d/99-slowdns-kernel.conf</code> <i>(tahan reboot)</i>"
+	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	defBtn := "🐧 Default Ubuntu"
+	idealBtn := "⭐ Setelan Ideal (Sweet Spot)"
+	hardBtn := "🔥 Setelan Hard"
+	switch k.Profile {
+	case "default":
+		defBtn = "✅ Default Ubuntu"
+	case "ideal":
+		idealBtn = "✅ Setelan Ideal (Sweet Spot) ⭐"
+	case "hard":
+		hardBtn = "✅ Setelan Hard"
+	}
+
+	text := fmt.Sprintf(
+		"%s🧬 <b>TUNING KERNEL SYSCTL VPS</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📌 Profil Aktif : %s\n"+
+			"• 🔀 TCP / Qdisc : <code>%s</code> / <code>%s</code>\n"+
+			"• 📦 Buffer Default : <code>%s</code> (rmem) | <code>%s</code> (wmem)\n"+
+			"• 📦 Buffer Max : <code>%s</code> (rmem) | <code>%s</code> (wmem)\n"+
+			"• 💾 File Sysctl : %s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📋 <b>Pilihan Profil Kernel:</b>\n\n"+
+			"1️⃣ <b>Default Ubuntu (Tanpa File sysctl)</b>\n"+
+			"   <code>cubic, fq_codel, buffer 208 KB</code>\n"+
+			"   <i>Standar murni bawaan Ubuntu tanpa file sysctl tambahan, paling hemat RAM.</i>\n\n"+
+			"2️⃣ <b>Setelan Ideal (Sweet Spot) ⭐</b>\n"+
+			"   <code>bbr, fq, default 208 KB / max 8 MB</code>\n"+
+			"   <i>Rekomendasi terbaik: TCP BBR cepat, max 8 MB cegah drop UDP 53, default 208 KB bebas bufferbloat.</i>\n\n"+
+			"3️⃣ <b>Setelan Hard</b>\n"+
+			"   <code>bbr, fq, default 4 MB / max 16 MB</code>\n"+
+			"   <i>Profil agresif: buffer awal 4 MB &amp; max 16 MB untuk puncak speed tinggi.</i>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<i>Berlaku live langsung di RAM &amp; permanen saat reboot tanpa restart VPN maupun mengganggu HTTP Custom.</i>",
+		noticeBlock,
+		formatKernelBadge(k),
+		html.EscapeString(cc), html.EscapeString(qd),
+		formatKernelBufferShort(k.RmemDefault), formatKernelBufferShort(k.WmemDefault),
+		formatKernelBufferShort(k.RmemMax), formatKernelBufferShort(k.WmemMax),
+		fileLine,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: defBtn, CallbackData: "a:tune:kernel:set:default"},
+			},
+			{
+				{Text: idealBtn, CallbackData: "a:tune:kernel:set:ideal"},
+			},
+			{
+				{Text: hardBtn, CallbackData: "a:tune:kernel:set:hard"},
+			},
+			{
+				{Text: "🔄 Restart Server & HC", CallbackData: "a:tune:restart"},
+			},
+			{
+				{Text: "🔄 Refresh Live", CallbackData: "a:tune:kernel"},
+				{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdminKernelTuning(chatID, msgID int64, adminID int64, profile string) {
+	var res struct {
+		Status  string           `json:"status"`
+		Profile string           `json:"profile"`
+		Kernel  KernelStatusView `json:"kernel"`
+	}
+	if err := b.callAPI(http.MethodPost, "/api/system/kernel", map[string]any{"profile": profile}, &res); err != nil {
+		b.showAdminKernelTuning(chatID, msgID, adminID, "❌ Gagal mengubah profil kernel: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	var label string
+	switch res.Profile {
+	case "default":
+		label = "🐧 Default Ubuntu (cubic, fq_codel, buffer 208 KB • tanpa file sysctl)"
+	case "ideal":
+		label = "⭐ Setelan Ideal / Sweet Spot (bbr, fq, default 208 KB / max 8 MB)"
+	case "hard":
+		label = "🔥 Setelan Hard (bbr, fq, default 4 MB / max 16 MB)"
+	default:
+		label = res.Profile
+	}
+	b.showAdminKernelTuning(chatID, msgID, adminID, "✅ <b>Profil Kernel diterapkan live:</b> "+label)
+}
+
 func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
 	text := "📖 <b>PANDUAN PARAMETER TUNING &amp; MTU</b>\n" +
@@ -1226,7 +1410,12 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 		"  – <b>950–1000 ⭐:</b> Saran terbaik untuk seluler anti-drop.\n" +
 		"  – <b>850–900:</b> Resolver ketat / sinyal lemah.\n" +
 		"  – <b>1100–1232:</b> Resolver longgar / Wi-Fi (speed max).\n" +
-		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel)."
+		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel).\n\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"🧬 <b>3. KERNEL SYSCTL VPS (LIVE TANPA RESTART)</b>\n" +
+		"• 🐧 <b>Default Ubuntu (Tanpa File sysctl):</b> <code>cubic, fq_codel, buffer 208 KB</code> — bawaan murni Ubuntu.\n" +
+		"• ⭐ <b>Setelan Ideal (Sweet Spot):</b> <code>bbr, fq, default 208 KB / max 8 MB</code> — paling stabil untuk ping &amp; speed.\n" +
+		"• 🔥 <b>Setelan Hard:</b> <code>bbr, fq, default 4 MB / max 16 MB</code> — profil agresif (tuning lama v5.2)."
 
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
@@ -1284,6 +1473,57 @@ func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[s
 		notice = fmt.Sprintf("✅ <b>Tuning Server Utama diterapkan live!</b> (%d sesi KCP diperbarui • HC tidak terganggu)", res.LiveKCPSessions)
 	}
 	b.showAdminTuning(chatID, msgID, adminID, notice)
+}
+
+func (b *Bot) confirmAdminRestartServices(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "🔄 <b>KONFIRMASI RESTART SERVER &amp; HC</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Perintah ini menjalankan hal yang sama persis dengan:\n" +
+		"<code>sudo dns-vlessctl restart &amp;&amp; sudo systemctl restart dns-vless-hc</code>\n\n" +
+		"• ⚡ Merestart layanan <code>dns-vless-server</code> (Server Utama) dan <code>dns-vless-hc</code> (HTTP Custom) secara cepat (<b>±2–3 detik</b>).\n" +
+		"• 🧬 Cocok dijalankan setelah mengganti profil <b>Kernel Sysctl</b> agar buffer UDP port <code>53/5300/5353</code> langsung mengikuti ukuran baru.\n" +
+		"• 🖥 <b>VPS tidak di-reboot</b> dan Bot Telegram tetap online.\n" +
+		"• 💾 Seluruh akun, kuota, statistik permanen, dan setelan tuning/HC tetap aman.\n\n" +
+		"Lanjutkan restart server &amp; HC sekarang?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Restart Server & HC", CallbackData: "a:tune:restart:yes"},
+				{Text: "❌ Batal", CallbackData: "a:tune"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) executeAdminRestartServices(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	if err := b.callAPI(http.MethodPost, "/api/system/restart", nil, nil); err != nil {
+		// Fallback: jika API server utama sedang macet/offline, tulis file trigger langsung.
+		if fbErr := b.writeServiceRestartTriggerFallback(); fbErr != nil {
+			b.renderScreen(chatID, msgID,
+				"❌ <b>Gagal mengirim perintah Restart Server &amp; HC</b>\n━━━━━━━━━━━━━━━━━━━━\n"+
+					"• API Error: <code>"+html.EscapeString(err.Error())+"</code>\n"+
+					"• Fallback Error: <code>"+html.EscapeString(fbErr.Error())+"</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"}}}},
+			)
+			return
+		}
+	}
+	text := "🔄 <b>RESTART SERVER &amp; HC DIJALANKAN!</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Layanan <code>dns-vless-server</code> dan <code>dns-vless-hc</code> sedang direstart (setara <code>dns-vlessctl restart &amp;&amp; systemctl restart dns-vless-hc</code>).\n\n" +
+		"<i>Tunggu sekitar 2–3 detik hingga layanan kembali aktif, lalu tekan tombol di bawah untuk memastikan statusnya normal.</i>"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "🛠 Kembali ke Tuning", CallbackData: "a:tune"},
+				{Text: "📊 Cek Status Server", CallbackData: "a:status"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
 }
 
 func (b *Bot) confirmAdminRebootVPS(chatID, msgID int64, adminID int64) {

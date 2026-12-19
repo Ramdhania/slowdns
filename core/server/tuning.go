@@ -180,16 +180,22 @@ func (t RuntimeTuning) Validate() error {
 // TuningManager manages lock-free reads and atomic persistence of RuntimeTuning
 // (tuning.json) and isolated HTTP Custom environment file (hc.env).
 type TuningManager struct {
-	mu        sync.Mutex
-	filePath  string
-	hcEnvPath string
-	val       atomic.Value // stores RuntimeTuning
+	mu            sync.Mutex
+	filePath      string
+	hcEnvPath     string
+	kernelEnvPath string
+	val           atomic.Value // stores RuntimeTuning
 }
 
 func NewTuningManager(filePath, hcEnvPath string) *TuningManager {
+	kernelEnvPath := ""
+	if strings.TrimSpace(filePath) != "" {
+		kernelEnvPath = filepath.Join(filepath.Dir(strings.TrimSpace(filePath)), "kernel.env")
+	}
 	m := &TuningManager{
-		filePath:  strings.TrimSpace(filePath),
-		hcEnvPath: strings.TrimSpace(hcEnvPath),
+		filePath:      strings.TrimSpace(filePath),
+		hcEnvPath:     strings.TrimSpace(hcEnvPath),
+		kernelEnvPath: kernelEnvPath,
 	}
 	cur := DefaultRuntimeTuning()
 
@@ -266,6 +272,22 @@ func (m *TuningManager) Update(patch TuningPatch) (updated RuntimeTuning, hcRelo
 
 	m.val.Store(next)
 	return next, hcReloadTriggered, nil
+}
+
+// RequestServiceRestart writes a timestamped trigger file watched by
+// dns-vless-service-restart.path to restart dns-vless-server and dns-vless-hc
+// (exact equivalent of `sudo dns-vlessctl restart && sudo systemctl restart dns-vless-hc`).
+func (m *TuningManager) RequestServiceRestart() (string, error) {
+	baseDir := "/etc/dns-vless-server"
+	if m != nil && m.filePath != "" {
+		baseDir = filepath.Dir(m.filePath)
+	}
+	triggerPath := filepath.Join(baseDir, ".restart-services-request")
+	payload := fmt.Sprintf("%d\n", time.Now().Unix())
+	if err := writeFileAtomic(triggerPath, []byte(payload), 0o640); err != nil {
+		return "", fmt.Errorf("write service restart trigger: %w", err)
+	}
+	return triggerPath, nil
 }
 
 // RequestVPSReboot writes a timestamped trigger file watched by dns-vless-vps-reboot.path.

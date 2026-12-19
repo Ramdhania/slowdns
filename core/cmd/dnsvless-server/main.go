@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.5.5.1-hybrid-v4.7hc-persiststats"
+const version = "0.5.5.3-hybrid-v4.7hc-restartbtn"
 
 func main() { os.Exit(run()) }
 

@@ -24,6 +24,8 @@ BOT_BIN=/usr/local/bin/dns-vless-bot
 CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
 REBOOT_BIN=/usr/local/bin/dns-vless-reboot
+KERNEL_APPLY_BIN=/usr/local/bin/dns-vless-kernel-apply
+SERVICE_RESTART_BIN=/usr/local/bin/dns-vless-restart-services
 SSL_BIN=/usr/local/bin/dns-vless-ssl
 HC_BIN=/usr/local/bin/dns-vless-hc
 
@@ -415,7 +417,7 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/kernel.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -465,6 +467,57 @@ WantedBy=multi-user.target
 EOF
   chmod 644 /etc/systemd/system/dns-vless-vps-reboot.path
 fi
+if [[ -f "$TMP/src/server/kernel-apply.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/kernel-apply.sh" "$KERNEL_APPLY_BIN"
+  cat >/etc/systemd/system/dns-vless-kernel-apply.service <<EOF
+[Unit]
+Description=Apply Admin-Selected Kernel Sysctl Profile ($CONFIG_DIR/kernel.env)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=$KERNEL_APPLY_BIN
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-kernel-apply.service
+  cat >/etc/systemd/system/dns-vless-kernel-apply.path <<EOF
+[Unit]
+Description=Watch Admin Kernel Sysctl Profile ($CONFIG_DIR/kernel.env)
+
+[Path]
+PathModified=$CONFIG_DIR/kernel.env
+Unit=dns-vless-kernel-apply.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-kernel-apply.path
+fi
+if [[ -f "$TMP/src/server/service-restart.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/service-restart.sh" "$SERVICE_RESTART_BIN"
+  rm -f "$CONFIG_DIR/.restart-services-request"
+  cat >/etc/systemd/system/dns-vless-service-restart.service <<EOF
+[Unit]
+Description=Safe Restart of dns-vless-server and dns-vless-hc from Admin Panel
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=$SERVICE_RESTART_BIN
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-service-restart.service
+  cat >/etc/systemd/system/dns-vless-service-restart.path <<EOF
+[Unit]
+Description=Watch Admin Service Restart Request ($CONFIG_DIR/.restart-services-request)
+
+[Path]
+PathExists=$CONFIG_DIR/.restart-services-request
+Unit=dns-vless-service-restart.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-service-restart.path
+fi
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-server.service" "$UNIT"
 install -o root -g root -m 644 "$TMP/src/server/dns-vless-bot.service" "$BOT_UNIT"
 
@@ -481,6 +534,12 @@ systemctl daemon-reload
 systemctl enable dns-vless-server.service >/dev/null 2>&1 || true
 if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
   systemctl enable --now dns-vless-vps-reboot.path >/dev/null 2>&1 || true
+fi
+if [[ -f /etc/systemd/system/dns-vless-kernel-apply.path ]]; then
+  systemctl enable --now dns-vless-kernel-apply.path >/dev/null 2>&1 || true
+fi
+if [[ -f /etc/systemd/system/dns-vless-service-restart.path ]]; then
+  systemctl enable --now dns-vless-service-restart.path >/dev/null 2>&1 || true
 fi
 
 rollback() {

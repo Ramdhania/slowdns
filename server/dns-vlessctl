@@ -56,6 +56,15 @@ try:
         print(json.dumps(req("GET", "/api/tuning"), indent=2))
     elif action == "vps":
         print(json.dumps(req("GET", "/api/system/vps"), indent=2))
+    elif action == "kernel":
+        if len(args) < 1:
+            print(json.dumps(req("GET", "/api/system/kernel"), indent=2))
+        else:
+            prof = args[0].strip().lower()
+            if prof not in ("default", "ideal", "hard"):
+                print("Profil kernel tidak dikenal. Pakai: default | ideal | hard", file=sys.stderr)
+                sys.exit(2)
+            print(json.dumps(req("POST", "/api/system/kernel", {"profile": prof}), indent=2))
     elif action == "tune":
         if len(args) < 1:
             print("Pakai: dns-vlessctl tune lowping|balanced|maxspeed|reset", file=sys.stderr)
@@ -140,6 +149,14 @@ case "${1:-status}" in
  status) systemctl --no-pager --full status "$SERVICE" ;;
  log) journalctl -u "$SERVICE" -n 60 --no-pager ;;
  restart) "$BIN" -config "$CONFIG" -check; systemctl restart "$SERVICE"; sleep 1; systemctl is-active "$SERVICE" ;;
+ restart-all)
+  "$BIN" -config "$CONFIG" -check
+  systemctl restart "$SERVICE"
+  if [[ -f /etc/systemd/system/dns-vless-hc.service && ! -f /etc/dns-vless-server/hc/.disabled ]] || systemctl is-active --quiet dns-vless-hc.service 2>/dev/null; then
+   systemctl restart dns-vless-hc.service
+  fi
+  sleep 1; systemctl is-active "$SERVICE"
+  ;;
  pubkey) "$BIN" -config "$CONFIG" -pubkey ;;
  ssl)
   shift || true
@@ -185,7 +202,7 @@ case "${1:-status}" in
     ;;
   esac
   ;;
- stats|stats-reset|vps|tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+ stats|stats-reset|vps|kernel|tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
  bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
@@ -194,7 +211,7 @@ case "${1:-status}" in
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | update | ssl [--force] | stats | stats-reset | vps | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
+  Server : status | log | restart | restart-all | update | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

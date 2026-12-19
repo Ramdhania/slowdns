@@ -199,4 +199,35 @@ func TestAPITuningAndRebootEndpoints(t *testing.T) {
 	if ts, err := strconv.ParseInt(strings.TrimSpace(string(rawTrig)), 10, 64); err != nil || ts <= 0 {
 		t.Fatalf("invalid reboot timestamp: %q", string(rawTrig))
 	}
+
+	// Test POST /api/system/restart (dns-vless-server + dns-vless-hc)
+	reqRestartNoAuth := httptest.NewRequest(http.MethodPost, "/api/system/restart", nil)
+	rrRestartNoAuth := httptest.NewRecorder()
+	s.withAPIAuth(s.handleAPISystemRestart)(rrRestartNoAuth, reqRestartNoAuth)
+	if rrRestartNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token on /api/system/restart, got %d", rrRestartNoAuth.Code)
+	}
+
+	reqRestartGet := httptest.NewRequest(http.MethodGet, "/api/system/restart", nil)
+	reqRestartGet.Header.Set("X-API-Token", "secret-token")
+	rrRestartGet := httptest.NewRecorder()
+	s.withAPIAuth(s.handleAPISystemRestart)(rrRestartGet, reqRestartGet)
+	if rrRestartGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /api/system/restart, got %d", rrRestartGet.Code)
+	}
+
+	reqRestart := httptest.NewRequest(http.MethodPost, "/api/system/restart", nil)
+	reqRestart.Header.Set("X-API-Token", "secret-token")
+	rrRestart := httptest.NewRecorder()
+	s.withAPIAuth(s.handleAPISystemRestart)(rrRestart, reqRestart)
+	if rrRestart.Code != http.StatusOK {
+		t.Fatalf("POST /api/system/restart status=%d body=%s", rrRestart.Code, rrRestart.Body.String())
+	}
+	rawSrvTrig, err := os.ReadFile(filepath.Join(dir, ".restart-services-request"))
+	if err != nil {
+		t.Fatalf("missing .restart-services-request trigger file: %v", err)
+	}
+	if ts, err := strconv.ParseInt(strings.TrimSpace(string(rawSrvTrig)), 10, 64); err != nil || ts <= 0 {
+		t.Fatalf("invalid service restart timestamp: %q", string(rawSrvTrig))
+	}
 }

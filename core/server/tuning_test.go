@@ -21,8 +21,8 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 
 	m := NewTuningManager(tuningPath, hcEnvPath)
 	def := m.Current()
-	if def.Preset != "balanced" || def.UDPCap != 1024 || def.KCPWindow != 128 ||
-		def.PiggybackAckMs != 10 || def.KCPIntervalMs != 20 || !def.KCPNoCongestion ||
+	if def.Preset != "balanced" || def.UDPCap != 1232 || def.KCPWindow != 4096 ||
+		def.PiggybackAckMs != 0 || def.KCPIntervalMs != 10 || !def.KCPNoCongestion ||
 		def.SmuxFrameSize != 2048 || def.HCMTUMode != HCMTUModePlain || def.HCMTU != 1232 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
@@ -67,7 +67,7 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 	if hcReload {
 		t.Fatal("primary server Reset must NOT trigger HC reload")
 	}
-	if r1.Preset != "balanced" || r1.UDPCap != 1024 || r1.HCMTUMode != HCMTUModeCustom || r1.HCMTU != 1000 {
+	if r1.Preset != "balanced" || r1.UDPCap != 1232 || r1.KCPWindow != 4096 || r1.PiggybackAckMs != 0 || r1.KCPIntervalMs != 10 || r1.HCMTUMode != HCMTUModeCustom || r1.HCMTU != 1000 {
 		t.Fatalf("primary reset unexpectedly altered HC: %+v", r1)
 	}
 
@@ -118,24 +118,30 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 	}
 }
 
-func TestOptimalNoiseKCPMTUWithCapRange(t *testing.T) {
-	caps := []int{512, 700, 850, 950, 1024, 1100, 1232}
-	for _, capVal := range caps {
-		for _, qt := range []uint16{10, 16, 28, 48, 64, 65, 99, 256, 257} {
-			mtu := optimalNoiseKCPMTUWithCap(1232, qt, false, 1232, capVal)
-			if mtu < 50 || mtu > 1200 {
-				t.Fatalf("cap=%d qt=%d out of range mtu=%d", capVal, qt, mtu)
-			}
-		}
+func TestSafeV42KCPMTUAndLegacyMigration(t *testing.T) {
+	if got := safeV42KCPMTU(1232, 1232, 1232, 480); got != 480 {
+		t.Fatalf("expected 480B at 1232B budget, got %d", got)
 	}
-	if got := optimalNoiseKCPMTUWithCap(512, 65, false, 1232, 1024); got != 160 {
-		t.Fatalf("expected 160B at 512B budget, got %d", got)
+	if got := safeV42KCPMTU(512, 1232, 1232, 480); got != 192 {
+		t.Fatalf("expected 192B at 512B budget, got %d", got)
 	}
-	if got := optimalNoiseKCPMTUWithCap(1232, 65, false, 1232, 1024); got != 450 {
-		t.Fatalf("expected 450B at cap=1024, got %d", got)
+	if got := safeV42KCPMTU(1232, 1232, 700, 480); got != 380 {
+		t.Fatalf("expected 380B at cap=700, got %d", got)
 	}
-	if got := optimalNoiseKCPMTUWithCap(1232, 65, false, 1232, 1232); got != 540 {
-		t.Fatalf("expected 540B at cap=1232, got %d", got)
+
+	// Verify legacy v5/v6.1 slow tuning.json (without schemaVersion=2) auto-migrates to v4.2-strict
+	// while preserving HC mode/MTU untouched!
+	dir := t.TempDir()
+	tuningPath := filepath.Join(dir, "tuning.json")
+	hcEnvPath := filepath.Join(dir, "hc.env")
+	legacy := `{"preset":"balanced","udpCap":1024,"kcpWindow":128,"piggybackAckMs":10,"kcpIntervalMs":20,"kcpNoCongestion":true,"smuxFrameSize":2048,"hcMTUMode":"plain","hcMTU":1232}`
+	if err := os.WriteFile(tuningPath, []byte(legacy), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	m := NewTuningManager(tuningPath, hcEnvPath)
+	got := m.Current()
+	if got.SchemaVersion != TuningSchemaVersion || got.UDPCap != 1232 || got.KCPWindow != 4096 || got.PiggybackAckMs != 0 || got.KCPIntervalMs != 10 || got.HCMTUMode != HCMTUModePlain {
+		t.Fatalf("legacy tuning.json did not migrate to v4.2-strict: %+v", got)
 	}
 }
 

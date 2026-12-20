@@ -243,7 +243,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.1-hybrid (Multi-Server Per-Server HTTPS + Firewall Whitelist + Restart/Kernel/Stats/MyVPS + HC v4.7) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.2-hybrid (Multi-Server Per-Server HTTPS + Firewall Whitelist + Restart/Kernel/Stats/MyVPS + HC v4.7) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
@@ -526,7 +526,7 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 	case strings.HasPrefix(data, "u:acc:"):
 		parts := strings.SplitN(strings.TrimPrefix(data, "u:acc:"), ":", 2)
 		uuid := parts[0]
-		qt := "MAXMULTI_80"
+		qt := "MAX80"
 		if len(parts) == 2 && parts[1] != "" {
 			qt = parts[1]
 		}

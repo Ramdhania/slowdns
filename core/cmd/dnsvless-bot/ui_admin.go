@@ -977,7 +977,7 @@ func formatTuningPresetLabel(p string) string {
 	case "lowping":
 		return "⚡ Ultra Low Ping"
 	case "balanced":
-		return "⚖️ Balanced (Default)"
+		return "⚖️ Balanced (Default v4.2)"
 	case "maxspeed":
 		return "🚀 Max Speed"
 	default:
@@ -1057,7 +1057,7 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			"• 📱 HTTP Custom : %s\n"+
 			"• 🧬 Kernel Sysctl : %s\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"📡 <b>Server Utama (MaxDNS / 1FTunnel / DeemXray)</b>\n"+
+			"📡 <b>Server Utama (MaxDNS / DeemXray / DnsVlessL • Engine v4.2)</b>\n"+
 			"• Batas UDP (Cap) : <b>%d B</b>\n"+
 			"• KCP Window : <b>%d</b>\n"+
 			"• Piggyback ACK : <b>%d ms</b>\n"+
@@ -1167,7 +1167,7 @@ func (b *Bot) showAdminHCTuning(chatID, msgID int64, adminID int64, notice strin
 			"• 🚀 <b><code>1100 – 1232</code></b> — Speed maksimal bila resolver mendukung penuh / Wi-Fi.\n"+
 			"• ⚠️ <b><code>&lt;800</code> atau <code>&gt;1232</code></b> — Jarang disarankan (terlalu pelan / rawan drop).\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"<i>Catatan: Mengubah Mode/MTU HC me-restart <code>dns-vless-hc</code> ±1 detik saja (MaxDNS/1FTunnel/DeemXray tidak putus).</i>",
+			"<i>Catatan: Mengubah Mode/MTU HC me-restart <code>dns-vless-hc</code> ±1 detik saja (MaxDNS/DeemXray/DnsVlessL tidak putus).</i>",
 		noticeBlock,
 		modeDetail,
 	)
@@ -1402,20 +1402,19 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 	text := "📖 <b>PANDUAN PARAMETER TUNING &amp; MTU</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"<i>Panduan mengatur <b>Ping Kecil (Browsing/Game)</b> vs <b>Speed Kencang (Download/Streaming)</b>.</i>\n\n" +
-		"📡 <b>1. SERVER UTAMA (MaxDNS / 1FTunnel / DeemXray)</b>\n\n" +
-		"📡 <b>Batas UDP (<code>UDP Cap</code>)</b> — Default <code>1024 B</code> | Rentang <code>512–1232</code>\n" +
-		"• ⬇️ <b>850–950:</b> Lebih aman dari drop resolver ketat.\n" +
-		"• ⭐ <b>1024 (Saran Utama):</b> 2×450B = 900B aman &lt;1050B.\n" +
-		"• ⬆️ <b>1232:</b> Speed maksimal (2×540B = 1080B/poll).\n\n" +
-		"🪟 <b>KCP Window (<code>window</code>)</b> — Default <code>128</code> | Rentang <code>32–256</code>\n" +
-		"• ⬇️ <b>32–64:</b> Ping datar ala ZiVPN, bebas <i>bufferbloat</i>.\n" +
-		"• ⬆️ <b>128–256:</b> Puncak speed lebih tinggi, ping lebih mudah naik saat padat.\n\n" +
-		"⏱ <b>Piggyback ACK Wait</b> — Default <code>10 ms</code> | Rentang <code>0–20 ms</code>\n" +
-		"• ⬇️ <b>0–5 ms:</b> Worker paling ringan, ping handshake lebih besar.\n" +
-		"• ⬆️ <b>10–15 ms:</b> ACK ikut di putaran DNS pertama → <b>ping turun</b>.\n\n" +
-		"🔁 <b>KCP Interval</b> — Default <code>20 ms</code> | Rentang <code>10–40 ms</code>\n" +
-		"• ⬇️ <b>10–15 ms:</b> Kirim ulang cepat, rawan dobel jika RTT &gt;150 ms.\n" +
-		"• ⬆️ <b>25–40 ms:</b> Hemat trafik di sinyal lemah.\n\n" +
+		"📡 <b>1. SERVER UTAMA (MaxDNS / DeemXray / DnsVlessL • Engine v4.2)</b>\n\n" +
+		"📡 <b>Batas UDP (<code>UDP Cap</code>)</b> — Default <code>1232 B (v4.2)</code> | Rentang <code>512–1232</code>\n" +
+		"• ⭐ <b>1232 (Default v4.2):</b> Budget penuh tanpa potong paket (2×480B muat utuh).\n" +
+		"• ⬇️ <b>950–1024:</b> Hanya jika resolver operator ketat membuang paket &gt;1050 B.\n\n" +
+		"🪟 <b>KCP Window (<code>window</code>)</b> — Default <code>4096 (v4.2)</code> | Rentang <code>32–8192</code>\n" +
+		"• ⭐ <b>4096 (Default v4.2):</b> Pipa penuh cepat &amp; ping responsif (Noise maks 4096, Plain hingga 8192).\n" +
+		"• ⬇️ <b>512–1024:</b> Lebih hemat memori saat ratusan sesi aktif bersamaan.\n\n" +
+		"⏱ <b>Piggyback ACK Wait</b> — Default <code>0 ms (200µs v4.2)</code> | Rentang <code>0–20 ms</code>\n" +
+		"• ⭐ <b>0 ms (Default v4.2):</b> Worker langsung membalas (tunggu 0,2 ms saja) → <b>ping kecil &amp; bebas antre</b>.\n" +
+		"• ⚠️ <b>&gt;0 ms:</b> Menahan worker lebih lama — hanya untuk uji coba khusus.\n\n" +
+		"🔁 <b>KCP Interval</b> — Default <code>10 ms (v4.2)</code> | Rentang <code>10–40 ms</code>\n" +
+		"• ⭐ <b>10 ms (Default v4.2):</b> Respons &amp; deteksi ACK paling cepat (ping rendah).\n" +
+		"• ⬆️ <b>20–40 ms:</b> Lebih lambat, sedikit hemat CPU di VPS sangat padat.\n\n" +
 		"🚦 <b>Congestion Ctrl (<code>nc</code>)</b> — Default <code>1 (Mati)</code>\n" +
 		"• 🛡️ <b><code>nc=0</code> (Aktif):</b> Mengerem otomatis saat macet → ping terjaga.\n" +
 		"• 🚀 <b><code>nc=1</code> (Mati):</b> Memompa penuh → speed lebih ngebut.\n\n" +
@@ -1454,11 +1453,11 @@ func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
 	text := "♻️ <b>KONFIRMASI RESET SERVER UTAMA KE DEFAULT</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default Balanced</b>:\n\n" +
-		"• 📡 Batas UDP Utama : <b>1024 B</b>\n" +
-		"• 🪟 KCP Window : <b>128</b>\n" +
-		"• ⏱ Piggyback ACK : <b>10 ms</b>\n" +
-		"• 🔁 KCP Interval : <b>20 ms</b>\n" +
+		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default v4.2-strict</b>:\n\n" +
+		"• 📡 Batas UDP Utama : <b>1232 B</b>\n" +
+		"• 🪟 KCP Window : <b>4096</b>\n" +
+		"• ⏱ Piggyback ACK : <b>0 ms (200µs v4.2)</b>\n" +
+		"• 🔁 KCP Interval : <b>10 ms</b>\n" +
 		"• 🚦 Congestion Ctrl : <b>Mati (nc=1)</b>\n" +
 		"• 📦 smux Frame : <b>2048 B (2 KB)</b>\n\n" +
 		"<i>Mode &amp; MTU HTTP Custom tidak akan diubah atau di-restart.</i>\n" +
@@ -1645,73 +1644,67 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "udpCap":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_udpCap"})
 		title = "📡 UBAH BATAS UDP SERVER UTAMA"
-		desc = "Mengatur batas maksimal jawaban DNS UDP &amp; KCP MTU untuk <b>MaxDNS, 1FTunnel, &amp; DeemXray</b> (rentang <b>512–1232</b>).\n\n" +
-			"• <code>950</code> : Ultra Low Ping.\n" +
-			"• <code>1024</code> ⭐ : Default Balanced (2×450B = 900B aman &lt; 1050B).\n" +
-			"• <code>1232</code> : Max Speed (2×540B = 1080B per poll).\n\n" +
+		desc = "Mengatur batas maksimal jawaban DNS UDP untuk <b>MaxDNS, DeemXray &amp; DnsVlessL</b> (rentang <b>512–1232</b>).\n\n" +
+			"• <code>1232</code> ⭐ : Default v4.2 (budget penuh tanpa potong paket).\n" +
+			"• <code>1024</code> : Alternatif jika resolver operator memotong &gt;1050 B.\n" +
+			"• <code>950</code> : Resolver sangat ketat.\n\n" +
 			"Pilih tombol cepat atau ketik angka 512–1232:"
 		rows = [][]tgButton{
 			{
-				{Text: "850", CallbackData: "a:tune:set:udpCap:850"},
 				{Text: "950", CallbackData: "a:tune:set:udpCap:950"},
-				{Text: "1024 (Default)", CallbackData: "a:tune:set:udpCap:1024"},
-			},
-			{
-				{Text: "1100", CallbackData: "a:tune:set:udpCap:1100"},
-				{Text: "1232 (Max)", CallbackData: "a:tune:set:udpCap:1232"},
+				{Text: "1024", CallbackData: "a:tune:set:udpCap:1024"},
+				{Text: "1232 (Default v4.2)", CallbackData: "a:tune:set:udpCap:1232"},
 			},
 		}
 	case "kcpWindow":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpWindow"})
 		title = "🪟 UBAH KCP WINDOW SERVER UTAMA"
-		desc = "Mengatur ukuran jendela pengiriman KCP (rentang <b>32–256</b>).\n\n" +
-			"• <code>32–64</code> : Ping paling datar saat buka web (anti bufferbloat).\n" +
-			"• <code>128</code> : Default Balanced (seimbang ping &amp; speed).\n" +
-			"• <code>256</code> : Download lebih cepat di jalur bersih.\n\n" +
-			"Pilih tombol cepat atau ketik angka 32–256:"
+		desc = "Mengatur ukuran jendela pengiriman KCP (rentang <b>32–8192</b>).\n\n" +
+			"• <code>1024</code> : Mode hemat memori / Low Ping.\n" +
+			"• <code>4096</code> ⭐ : Default v4.2 (cepat &amp; ping stabil).\n" +
+			"• <code>8192</code> : Max Speed (Plain Mode 2 penuh 8192).\n\n" +
+			"Pilih tombol cepat atau ketik angka 32–8192:"
 		rows = [][]tgButton{
 			{
-				{Text: "32", CallbackData: "a:tune:set:kcpWindow:32"},
-				{Text: "64 (LowPing)", CallbackData: "a:tune:set:kcpWindow:64"},
+				{Text: "512", CallbackData: "a:tune:set:kcpWindow:512"},
+				{Text: "1024 (LowPing)", CallbackData: "a:tune:set:kcpWindow:1024"},
 			},
 			{
-				{Text: "128 (Default)", CallbackData: "a:tune:set:kcpWindow:128"},
-				{Text: "256 (Max)", CallbackData: "a:tune:set:kcpWindow:256"},
+				{Text: "4096 (Default v4.2)", CallbackData: "a:tune:set:kcpWindow:4096"},
+				{Text: "8192 (Max)", CallbackData: "a:tune:set:kcpWindow:8192"},
 			},
 		}
 	case "piggybackAckMs":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_piggybackAckMs"})
 		title = "⏱ UBAH PIGGYBACK ACK WAIT (MS)"
-		desc = "Waktu tunggu singkat di luar lock agar KCP ACK langsung menumpang pada jawaban DNS pertama (rentang <b>0–20 ms</b>).\n\n" +
-			"• <code>0 ms</code> : Tanpa tunggu (beban worker paling ringan).\n" +
-			"• <code>10 ms</code> : Default Balanced (memangkas RTT handshake &amp; ping).\n" +
-			"• <code>12–15 ms</code> : Maksimalkan ACK ikut di putaran pertama.\n\n" +
+		desc = "Waktu tunggu paket keluar pada worker DNS (rentang <b>0–20 ms</b>).\n\n" +
+			"• <code>0 ms</code> ⭐ : Default v4.2 (tunggu 200µs saja — ping paling kecil &amp; worker tidak macet).\n" +
+			"• <code>2–10 ms</code> : Menahan worker lebih lama (hanya untuk tes khusus).\n\n" +
 			"Pilih tombol cepat atau ketik angka 0–20:"
 		rows = [][]tgButton{
 			{
-				{Text: "0 ms", CallbackData: "a:tune:set:piggybackAckMs:0"},
+				{Text: "0 ms (Default v4.2)", CallbackData: "a:tune:set:piggybackAckMs:0"},
+				{Text: "2 ms", CallbackData: "a:tune:set:piggybackAckMs:2"},
 				{Text: "5 ms", CallbackData: "a:tune:set:piggybackAckMs:5"},
-				{Text: "10 ms (Default)", CallbackData: "a:tune:set:piggybackAckMs:10"},
 			},
 			{
-				{Text: "12 ms", CallbackData: "a:tune:set:piggybackAckMs:12"},
+				{Text: "10 ms", CallbackData: "a:tune:set:piggybackAckMs:10"},
 				{Text: "15 ms", CallbackData: "a:tune:set:piggybackAckMs:15"},
-				{Text: "20 ms", CallbackData: "a:tune:set:piggybackAckMs:20"},
 			},
 		}
 	case "kcpIntervalMs":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpIntervalMs"})
 		title = "🔁 UBAH KCP INTERVAL (MS)"
 		desc = "Interval tick internal KCP (rentang <b>10–40 ms</b>).\n\n" +
-			"• <code>10–15 ms</code> : Agresif (cocok untuk RTT sangat kecil).\n" +
-			"• <code>20 ms</code> : Default Balanced (anti retransmisi palsu).\n" +
-			"• <code>30–40 ms</code> : Hemat trafik di sinyal lemah.\n\n" +
+			"• <code>10 ms</code> ⭐ : Default v4.2 (respons cepat &amp; ping rendah).\n" +
+			"• <code>15–20 ms</code> : Moderat.\n" +
+			"• <code>30–40 ms</code> : Hemat CPU di sinyal lemah.\n\n" +
 			"Pilih tombol cepat atau ketik angka 10–40:"
 		rows = [][]tgButton{
 			{
-				{Text: "10 ms", CallbackData: "a:tune:set:kcpIntervalMs:10"},
+				{Text: "10 ms (Default v4.2)", CallbackData: "a:tune:set:kcpIntervalMs:10"},
 				{Text: "15 ms", CallbackData: "a:tune:set:kcpIntervalMs:15"},
-				{Text: "20 ms (Default)", CallbackData: "a:tune:set:kcpIntervalMs:20"},
+				{Text: "20 ms", CallbackData: "a:tune:set:kcpIntervalMs:20"},
 			},
 			{
 				{Text: "30 ms", CallbackData: "a:tune:set:kcpIntervalMs:30"},
@@ -2131,21 +2124,18 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		html.EscapeString(b.cfg.DefaultQType), html.EscapeString(dnsttURI))
 	if resp.PublicKey != "" {
 		noTLS := false
-		maxURI := b.buildMaxDNSURIWithOptions(a, resp.Domain, resp.Nameserver, resp.PublicKey, "max", 80, &noTLS)
-		oneFTURI := b.build1FTunnelURI(a, resp.Domain, resp.Nameserver, resp.PublicKey, 80)
+		maxURI := b.buildMaxDNSURIWithOptions(a, resp.Domain, resp.Nameserver, resp.PublicKey, "SPF", 80, &noTLS)
 		hcExtra := ""
 		if resp.HCDomain != "" {
-			hcExtra = fmt.Sprintf("\n📱 <b>HTTP Custom (WS :80):</b>\n<code>%s</code>\n• NS HC: <code>%s</code>", html.EscapeString(hcURI), html.EscapeString(resp.HCDomain))
+			hcExtra = fmt.Sprintf("\n\n📱 <b>HTTP Custom (WS :80):</b>\n<code>%s</code>\n• NS HC: <code>%s</code>", html.EscapeString(hcURI), html.EscapeString(resp.HCDomain))
 			if resp.HCPublicKey != "" {
 				hcExtra += fmt.Sprintf("\n• PubKey HC: <code>%s</code>", html.EscapeString(resp.HCPublicKey))
 			}
 		}
 		linkSection = fmt.Sprintf(
-			"⚡ <b>App MaxDNS (MAX :80):</b>\n<code>%s</code>\n\n"+
-				"🚀 <b>1FTunnel (WS :80):</b>\n<code>%s</code>%s\n\n"+
-				"🔗 <b>DeemXray (%s):</b>\n<code>%s</code>",
+			"⚡ <b>App MaxDNS (SPF :80):</b>\n<code>%s</code>%s\n\n"+
+				"🔗 <b>DeemXray &amp; DnsVlessL (%s):</b>\n<code>%s</code>",
 			html.EscapeString(maxURI),
-			html.EscapeString(oneFTURI),
 			hcExtra,
 			html.EscapeString(b.cfg.DefaultQType),
 			html.EscapeString(dnsttURI),
@@ -2185,7 +2175,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 
 	rows := [][]tgButton{
 		{
-			{Text: "📱 Semua Mode Config (MaxDNS/1FT/HC/Deem)", CallbackData: "u:acc:" + a.UUID + ":MAXMULTI_80"},
+			{Text: "📱 Semua Mode Config (MaxDNS / HC / Deem)", CallbackData: "u:acc:" + a.UUID + ":MAX80"},
 		},
 		{
 			{Text: "➕ Tambah Kuota GB", CallbackData: "a:accgb:" + a.UUID},
@@ -2515,7 +2505,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 	if err := b.store.RecordAccountCreatedOnServer(resp.Account.UUID, resp.Account.Name, srv.ID, srv.Name, admin, false); err != nil {
 		log.Printf("RecordAccountCreated(admin) error: %v", err)
 	}
-	defaultMode := "MAXMULTI_80"
+	defaultMode := "MAX80"
 	if resp.PublicKey == "" {
 		defaultMode = b.cfg.DefaultQType
 	}
@@ -3124,7 +3114,7 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		case "udpCap":
 			minV, maxV = 512, 1232
 		case "kcpWindow":
-			minV, maxV = 32, 256
+			minV, maxV = 32, 8192
 		case "piggybackAckMs":
 			minV, maxV = 0, 20
 		case "kcpIntervalMs":

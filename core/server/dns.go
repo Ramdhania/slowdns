@@ -117,36 +117,44 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool
 		}
 	}
 	switch q {
-	case 28: // AAAA (1FTunnel/dnstt format): 2-byte big-endian length prefix + multi-record (1B seq + 15B data)
-		buf := make([]byte, 2+len(p))
-		binary.BigEndian.PutUint16(buf[:2], uint16(len(p)))
-		copy(buf[2:], p)
+	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
+		if len(p) == 0 {
+			return []dns.RR{{Name: qname, Type: 28, Class: 1, TTL: 0, Data: make([]byte, 16)}}
+		}
 		var out []dns.RR
-		for seq, off := 0, 0; off < len(buf) && seq < 256; seq, off = seq+1, off+15 {
-			rec := make([]byte, 16)
+		seq := 0
+		for off := 0; off < len(p) && seq < 256; off += 15 {
+			var rec [16]byte
 			rec[0] = byte(seq)
-			copy(rec[1:], buf[off:])
-			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 60, Data: rec})
+			copy(rec[1:], p[off:])
+			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 0, Data: rec[:]})
+			seq++
 		}
 		return out
 
-	case 1: // A (1FTunnel/dnstt format): 2-byte big-endian length prefix + multi-record (1B seq + 3B data)
-		buf := make([]byte, 2+len(p))
-		binary.BigEndian.PutUint16(buf[:2], uint16(len(p)))
-		copy(buf[2:], p)
+	case 1: // A: multi-record (1B seq + 3B data per 4-byte record)
+		if len(p) == 0 {
+			return []dns.RR{{Name: qname, Type: 1, Class: 1, TTL: 0, Data: make([]byte, 4)}}
+		}
 		var out []dns.RR
-		for seq, off := 0, 0; off < len(buf) && seq < 256; seq, off = seq+1, off+3 {
-			rec := make([]byte, 4)
+		seq := 0
+		for off := 0; off < len(p) && seq < 256; off += 3 {
+			var rec [4]byte
 			rec[0] = byte(seq)
-			copy(rec[1:], buf[off:])
-			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 60, Data: rec})
+			copy(rec[1:], p[off:])
+			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 0, Data: rec[:]})
+			seq++
 		}
 		return out
 
 	case 5: // CNAME: base32 labels + zone
 		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, s.zone)}}
 
-	case 64, 65: // SVCB & HTTPS (1FT2 mode): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
+	case 64: // SVCB: priority(0) + target base32 labels + zone
+		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
+		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 60, Data: data}}
+
+	case 65: // HTTPS (1FT2 mode, zivpn/esqueen format): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
 		data := make([]byte, 7+len(p))
 		data[0] = 0x00
 		data[1] = 0x01
@@ -155,7 +163,7 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool
 		data[4] = 0x00
 		binary.BigEndian.PutUint16(data[5:7], uint16(len(p)))
 		copy(data[7:], p)
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
+		return []dns.RR{{Name: qname, Type: 65, Class: 1, TTL: 60, Data: data}}
 
 	default:
 		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRData(q, p)}}
@@ -338,14 +346,10 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		p.budget.Store(int32(budget))
 	}
 	rt := s.CurrentTuning()
-	// Cap UDP DNS answers at live rt.UDPCap (default 1024B on 1232B configs)
-	// to avoid silent >1050B UDP drops on mobile operator resolvers while still
-	// packing 2x450B KCP segments cleanly into short poll answers.
-	if !tcp && s.cfg.MaxUDP <= 1232 && rt.UDPCap >= MinUDPCap && budget > rt.UDPCap {
+	// At default v4.2-strict (udpCap == 1232), keep full EDNS0 budget untouched.
+	if !tcp && s.cfg.MaxUDP <= 1232 && rt.UDPCap >= MinUDPCap && rt.UDPCap < 1232 && budget > rt.UDPCap {
 		budget = rt.UDPCap
 	}
-	p.qtype.Store(uint32(effType))
-	p.deemMode.Store(deemMode)
 	// Never hold the state-map lock while waiting for KCP output.
 	p.send.Lock()
 	defer p.send.Unlock()
@@ -353,28 +357,9 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		budget = 512
 	}
 	payload := make([]byte, 0, budget)
-	waited := false
-	popStash := func() []byte {
-		if len(p.stash) == 0 {
-			return nil
-		}
-		pkt := p.stash[0]
-		p.stash[0] = nil
-		p.stash = p.stash[1:]
-		if len(p.stash) == 0 {
-			p.stash = nil
-		}
-		return pkt
-	}
-	pushFrontStash := func(pkt []byte) {
-		if len(p.stash) >= maxPeerStash {
-			s.hub.drops.Add(1)
-			return
-		}
-		p.stash = append([][]byte{pkt}, p.stash...)
-	}
 	for {
-		packet := popStash()
+		packet := p.stash
+		p.stash = nil
 		if packet == nil {
 			select {
 			case packet = <-p.outgoing:
@@ -383,30 +368,18 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
 					return finish()
 				}
-				// Piggyback ACK (default 10 ms, live-tunable 0..20 ms): when this query
-				// carried an upstream KCP packet, wait briefly OUTSIDE p.send.Lock() so
-				// KCP ACK / fast replies ride the same DNS round-trip without blocking polls.
-				if !waited && len(packets) > 0 && rt.PiggybackAckMs > 0 && len(s.jobs) < 12 {
-					waited = true
-					p.send.Unlock()
-					timer := time.NewTimer(time.Duration(rt.PiggybackAckMs) * time.Millisecond)
+				if len(s.jobs) < 4 {
+					waitDur := 200 * time.Microsecond
+					if rt.PiggybackAckMs > 0 && len(packets) > 0 {
+						waitDur = time.Duration(rt.PiggybackAckMs) * time.Millisecond
+					}
+					timer := time.NewTimer(waitDur)
 					select {
 					case packet = <-p.outgoing:
 					case <-timer.C:
 					case <-s.ctx.Done():
 					}
 					timer.Stop()
-					p.send.Lock()
-					if packet != nil && len(p.stash) > 0 {
-						if len(p.stash) < maxPeerStash {
-							p.stash = append(p.stash, packet)
-						} else {
-							s.hub.drops.Add(1)
-						}
-						packet = popStash()
-					} else if packet == nil && len(p.stash) > 0 {
-						packet = popStash()
-					}
 				}
 			}
 		}
@@ -418,21 +391,12 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		r.Answer = s.encodeAnswers(q.Name, effType, candidate, deemMode)
 		wire := send()
 		if len(wire) > budget {
+			p.stash = packet
 			if len(payload) == 0 {
-				p.stashFails++
-				if p.stashFails >= 3 {
-					p.stashFails = 0
-					s.hub.drops.Add(1)
-				} else {
-					pushFrontStash(packet)
-					r.Flags |= 0x0200
-				}
-			} else {
-				pushFrontStash(packet)
+				r.Flags |= 0x0200
 			}
 			break
 		}
-		p.stashFails = 0
 		payload = candidate
 	}
 	r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)

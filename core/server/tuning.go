@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	DefaultUDPCap          = 1024
-	DefaultKCPWindow       = 128
-	DefaultPiggybackAckMs  = 10
-	DefaultKCPIntervalMs   = 20
+	TuningSchemaVersion = 2 // v4.2-strict primary engine baseline
+
+	DefaultUDPCap          = 1232
+	DefaultKCPWindow       = 4096
+	DefaultPiggybackAckMs  = 0 // 0 = exact v4.2-strict 200us fast check (zero 10ms worker stall)
+	DefaultKCPIntervalMs   = 10
 	DefaultKCPNoCongestion = true
 	DefaultSmuxFrameSize   = 2048
 
@@ -28,7 +30,7 @@ const (
 	MinUDPCap         = 512
 	MaxUDPCap         = 1232
 	MinKCPWindow      = 32
-	MaxKCPWindow      = 256
+	MaxKCPWindow      = 8192
 	MinPiggybackAckMs = 0
 	MaxPiggybackAckMs = 20
 	MinKCPIntervalMs  = 10
@@ -44,6 +46,7 @@ const (
 // By default HC runs in "plain" mode (no -mtu flag, 100% identical to v4.7),
 // and primary-server changes never touch hc.env or restart dns-vless-hc.
 type RuntimeTuning struct {
+	SchemaVersion   int    `json:"schemaVersion,omitempty"`
 	Preset          string `json:"preset"`
 	UDPCap          int    `json:"udpCap"`
 	KCPWindow       int    `json:"kcpWindow"`
@@ -59,6 +62,7 @@ type RuntimeTuning struct {
 // Reset resets primary-server parameters only and leaves HC untouched so HC is
 // never restarted unexpectedly; HC has its own explicit plain/custom controls.
 type TuningPatch struct {
+	SchemaVersion   int    `json:"schemaVersion,omitempty"`
 	Reset           bool   `json:"reset,omitempty"`
 	Preset          string `json:"preset,omitempty"`
 	UDPCap          *int   `json:"udpCap,omitempty"`
@@ -71,9 +75,10 @@ type TuningPatch struct {
 	HCMTU           *int   `json:"hcMTU,omitempty"`
 }
 
-// DefaultRuntimeTuning returns the Balanced primary baseline + Plain v4.7 HC mode.
+// DefaultRuntimeTuning returns the exact v4.2-strict primary baseline + Plain v4.7 HC mode.
 func DefaultRuntimeTuning() RuntimeTuning {
 	return RuntimeTuning{
+		SchemaVersion:   TuningSchemaVersion,
 		Preset:          "balanced",
 		UDPCap:          DefaultUDPCap,
 		KCPWindow:       DefaultKCPWindow,
@@ -95,28 +100,30 @@ func PresetRuntimeTuning(name string, currentHCMTUMode string, currentHCMTU int)
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "lowping", "ultra-low-ping":
 		return RuntimeTuning{
+			SchemaVersion:   TuningSchemaVersion,
 			Preset:          "lowping",
-			UDPCap:          950,
-			KCPWindow:       64,
-			PiggybackAckMs:  12,
-			KCPIntervalMs:   20,
+			UDPCap:          1024,
+			KCPWindow:       1024,
+			PiggybackAckMs:  0,
+			KCPIntervalMs:   10,
 			KCPNoCongestion: true,
 			SmuxFrameSize:   2048,
 			HCMTUMode:       mode,
 			HCMTU:           currentHCMTU,
 		}, nil
-	case "balanced", "default", "v5.0":
+	case "balanced", "default", "v4.2", "v5.0":
 		t := DefaultRuntimeTuning()
 		t.HCMTUMode = mode
 		t.HCMTU = currentHCMTU
 		return t, nil
 	case "maxspeed", "max-speed", "fast":
 		return RuntimeTuning{
+			SchemaVersion:   TuningSchemaVersion,
 			Preset:          "maxspeed",
 			UDPCap:          1232,
-			KCPWindow:       256,
-			PiggybackAckMs:  5,
-			KCPIntervalMs:   20,
+			KCPWindow:       8192,
+			PiggybackAckMs:  0,
+			KCPIntervalMs:   10,
 			KCPNoCongestion: true,
 			SmuxFrameSize:   4096,
 			HCMTUMode:       mode,
@@ -200,12 +207,27 @@ func NewTuningManager(filePath, hcEnvPath string) *TuningManager {
 	cur := DefaultRuntimeTuning()
 
 	// Overlay persisted tuning.json first (primary server parameters).
+	// Legacy tuning.json files from v5.x/v6.1 (schemaVersion < 2, which used 10ms piggyback &
+	// 128 KCP window) are automatically upgraded to the fast v4.2-strict primary baseline while
+	// preserving hcMTUMode/hcMTU completely untouched.
+	migratedLegacy := false
 	if m.filePath != "" {
 		if raw, err := os.ReadFile(m.filePath); err == nil {
 			var p TuningPatch
 			if err := json.Unmarshal(raw, &p); err == nil {
-				if merged, err := applyTuningPatch(cur, p, true); err == nil {
-					cur = merged
+				if p.SchemaVersion >= TuningSchemaVersion {
+					if merged, err := applyTuningPatch(cur, p, true); err == nil {
+						cur = merged
+					}
+				} else {
+					// Preserve only HC settings from legacy file, upgrade primary to v4.2-strict
+					if strings.TrimSpace(p.HCMTUMode) != "" {
+						cur.HCMTUMode = normalizeHCMTUMode(p.HCMTUMode)
+					}
+					if p.HCMTU != nil && *p.HCMTU >= MinHCMTU && *p.HCMTU <= MaxHCMTU {
+						cur.HCMTU = *p.HCMTU
+					}
+					migratedLegacy = true
 				}
 			}
 		}
@@ -220,9 +242,15 @@ func NewTuningManager(filePath, hcEnvPath string) *TuningManager {
 		}
 	}
 
+	cur.SchemaVersion = TuningSchemaVersion
 	cur.HCMTUMode = normalizeHCMTUMode(cur.HCMTUMode)
 	cur.Preset = detectTuningPreset(cur)
 	m.val.Store(cur)
+	if migratedLegacy && m.filePath != "" {
+		if data, err := json.MarshalIndent(cur, "", "  "); err == nil {
+			_ = writeFileAtomic(m.filePath, append(data, '\n'), 0o640)
+		}
+	}
 	return m
 }
 
@@ -371,6 +399,7 @@ func applyTuningPatch(base RuntimeTuning, patch TuningPatch, loadingFromDisk boo
 	if err := next.Validate(); err != nil {
 		return base, err
 	}
+	next.SchemaVersion = TuningSchemaVersion
 	next.Preset = detectTuningPreset(next)
 	return next, nil
 }

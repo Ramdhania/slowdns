@@ -265,7 +265,7 @@ func TestHTTPS1FT2Encoding(t *testing.T) {
 	}
 
 	// Empty payload must produce exact 7-byte 1FT2 HTTPS ServiceMode RDATA: 000100ff000000
-	emptyRRs := s.encodeAnswers(qname, 65, nil)
+	emptyRRs := s.encodeAnswers(qname, 65, nil, false)
 	if len(emptyRRs) != 1 || emptyRRs[0].Type != 65 || emptyRRs[0].TTL != 60 {
 		t.Fatalf("unexpected empty 1FT2 RR metadata: %+v", emptyRRs)
 	}
@@ -276,7 +276,7 @@ func TestHTTPS1FT2Encoding(t *testing.T) {
 
 	// Non-empty payload must carry raw binary bytes under SvcParamKey 0xff00
 	payload := []byte{0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
-	rrs := s.encodeAnswers(qname, 65, payload)
+	rrs := s.encodeAnswers(qname, 65, payload, false)
 	want := append([]byte{0x00, 0x01, 0x00, 0xff, 0x00, 0x00, 0x06}, payload...)
 	if len(rrs) != 1 || !bytes.Equal(rrs[0].Data, want) {
 		t.Fatalf("1FT2 payload RDATA mismatch: got %x want %x", rrs[0].Data, want)

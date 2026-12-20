@@ -210,8 +210,10 @@ if c.get("maxStreams", 256) < 2048:
     c["maxStreams"] = 2048
 if c.get("maxQPS", 20000) < 50000:
     c["maxQPS"] = 50000
-if c.get("window", 512) < 1024:
-    c["window"] = 1024
+if c.get("window", 512) < 4096:
+    c["window"] = 4096
+if c.get("workers", 4) < 16:
+    c["workers"] = 16
 with open(path, "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
@@ -659,7 +661,7 @@ if [[ "$INSTALL_NODE" == "1" ]]; then
   done
   if [[ -x "$NODE_FW_BIN" ]]; then
     "$NODE_FW_BIN" "$CONFIG" || true
-    systemctl enable dns-vless-node-fw.service >/dev/null 2>&1 || true
+    systemctl enable --now dns-vless-node-fw.service >/dev/null 2>&1 || true
   fi
 fi
 
@@ -811,7 +813,7 @@ if [[ "$INSTALL_NODE" == "1" ]]; then
   else
     printf 'Jalankan: sudo dns-vlessctl join-code\n'
   fi
-  printf '------------------------------------------------------------\n'
+  printf '%s\n' '------------------------------------------------------------'
   printf 'Buka Panel Admin Bot Master -> 🌐 Kelola Server -> ➕ Tambah Server\n'
   printf 'Pastikan port TCP 8089 terbuka di firewall provider VPS Node ini\n'
   printf '(di dalam OS sudah otomatis di-whitelist khusus IP VPS Master).\n'

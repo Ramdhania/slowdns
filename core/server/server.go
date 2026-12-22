@@ -365,28 +365,23 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 	if rt.KCPNoCongestion {
 		nc = 1
 	}
+	win := s.cfg.Window
+	if win <= 0 || win > rt.KCPWindow {
+		win = rt.KCPWindow
+	}
 	for _, item := range list {
-		win := s.cfg.Window
-		if win <= 0 || win > rt.KCPWindow {
-			win = rt.KCPWindow
-		}
-		interval := rt.KCPIntervalMs
-		if item.peer != nil && item.peer.isNoise.Load() {
-			if win > 4096 {
-				win = 4096
-			}
-		} else if interval < 20 {
-			// Keep Plain Mode 2 (DeemXray / DnsVlessLite) synced with 20ms client tick.
-			interval = 20
-		}
-		item.conn.SetNoDelay(1, interval, 2, nc)
+		item.conn.SetNoDelay(1, rt.KCPIntervalMs, 2, nc)
 		item.conn.SetACKNoDelay(true)
+		item.conn.SetWriteDelay(false)
 		item.conn.SetWindowSize(win, win)
 		if item.peer != nil && item.peer.authenticated.Load() {
 			pb := int(item.peer.budget.Load())
-			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
+			qt := uint16(item.peer.qtype.Load())
+			targetMTU := optimalNoiseKCPMTUWithCap(pb, qt, item.peer.deemMode.Load(), s.cfg.MaxUDP, rt.UDPCap)
 			curMTU := int(item.peer.kcpMTU.Load())
-			// Only grow MTU live on active KCP sessions; reduced MTU applies cleanly on new sessions.
+			// Only grow MTU live on active KCP sessions; shrinking SetMtu while
+			// larger segments remain in snd_buf can exceed kcp.buffer ((mtu+24)*3)
+			// and panic. Reduced MTU applies cleanly on new sessions.
 			if targetMTU > curMTU && item.conn.SetMtu(targetMTU) {
 				item.peer.kcpMTU.Store(int32(targetMTU))
 			}
@@ -829,10 +824,8 @@ func (s *Server) acceptKCP() {
 		conn.SetNoDelay(1, rtInit.KCPIntervalMs, 2, initNC)
 		conn.SetWindowSize(initWin, initWin)
 		conn.SetACKNoDelay(true)
+		conn.SetWriteDelay(false)
 		initMTU := s.cfg.MTU()
-		if s.cfg.MaxUDP <= 1232 && initMTU > 450 {
-			initMTU = 450
-		}
 		if !conn.SetMtu(initMTU) {
 			conn.Close()
 			<-s.sessionSlots
@@ -882,42 +875,27 @@ func (s *Server) acceptKCP() {
 				s.lastPeerBudget.Store(int64(pb))
 			}
 			rt := s.CurrentTuning()
+			win := s.cfg.Window
+			if win > rt.KCPWindow {
+				win = rt.KCPWindow
+			}
 			nc := 0
 			if rt.KCPNoCongestion {
 				nc = 1
 			}
+			qt := uint16(p.qtype.Load())
+			targetMTU := optimalNoiseKCPMTUWithCap(pb, qt, p.deemMode.Load(), s.cfg.MaxUDP, rt.UDPCap)
+			p.authenticated.Store(true)
 			if isNoise {
 				s.stats.noiseOK.Add(1)
-				p.authenticated.Store(true)
 				p.isNoise.Store(true)
-				noiseWin := s.cfg.Window
-				if noiseWin > rt.KCPWindow {
-					noiseWin = rt.KCPWindow
-				}
-				if noiseWin > 4096 {
-					noiseWin = 4096
-				}
-				conn.SetNoDelay(1, rt.KCPIntervalMs, 2, nc)
-				conn.SetACKNoDelay(true)
-				conn.SetWindowSize(noiseWin, noiseWin)
-			} else {
-				plainWin := s.cfg.Window
-				if plainWin > rt.KCPWindow {
-					plainWin = rt.KCPWindow
-				}
-				plainInterval := rt.KCPIntervalMs
-				if plainInterval < 20 {
-					// Sync with DnsVlessLite/DeemXray 20ms KCP interval to avoid premature retransmit storms.
-					plainInterval = 20
-				}
-				conn.SetNoDelay(1, plainInterval, 2, nc)
-				conn.SetACKNoDelay(true)
-				conn.SetWindowSize(plainWin, plainWin)
 			}
-			// Optimal 450B SPF MTU on 1232B resolvers: packs 2 segments cleanly on both
-			// short polls (1007B < 1050B mobile limit) and max dx. QNAMEs (1197B <= 1232B).
-			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
-			if targetMTU < initMTU && conn.SetMtu(targetMTU) {
+			// Live-tunable low-latency KCP parameters (defaults match v5.0 Balanced).
+			conn.SetNoDelay(1, rt.KCPIntervalMs, 2, nc)
+			conn.SetACKNoDelay(true)
+			conn.SetWriteDelay(false)
+			conn.SetWindowSize(win, win)
+			if conn.SetMtu(targetMTU) {
 				p.kcpMTU.Store(int32(targetMTU))
 			}
 
@@ -925,18 +903,10 @@ func (s *Server) acceptKCP() {
 			cfg.Version = smuxVer
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
-			if isNoise {
-				// Noise (MaxDNS): 2 KB smux frames interleave ping/ACK smoothly during download.
-				cfg.MaxFrameSize = rt.SmuxFrameSize
-				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
-				cfg.MaxStreamBuffer = 256 * 1024
-			} else {
-				// Plain Mode 2 (DeemXray / DnsVlessLite): 4 KB frames eliminate 32 KB HoL blocking
-				// so download throughput stays high while preserving low ping.
-				cfg.MaxFrameSize = 4096
-				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
-				cfg.MaxStreamBuffer = 512 * 1024
-			}
+			// Live-tunable smux frame size (default 2 KB) interleaves ping & TLS fast.
+			cfg.MaxFrameSize = rt.SmuxFrameSize
+			cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+			cfg.MaxStreamBuffer = 512 * 1024
 			session, e := smux.Server(sessionConn, cfg)
 			if e != nil {
 				return
@@ -1025,27 +995,100 @@ func (s *Server) acceptKCP() {
 	}
 }
 
-// safeV42KCPMTU reproduces exact v4.2-strict MTU selection: keeps cfg.MTU() (480B on
-// 1232B configs) unless the peer's EDNS0 budget or an explicit admin udpCap (<1232)
-// leaves less than cfg.MTU() + 320 bytes.
-func safeV42KCPMTU(peerBudget, maxUDP, udpCap, cfgMTU int) int {
-	baseMTU := cfgMTU
-	if maxUDP <= 1232 && baseMTU > 450 {
-		baseMTU = 450
+// optimalNoiseKCPMTU picks the largest KCP segment MTU that fits cleanly into a
+// single DNS answer for the negotiated EDNS0 budget and QTYPE without triggering
+// truncation/stash overhead, even with a maximum 254-byte upstream QNAME.
+func optimalNoiseKCPMTU(peerBudget int, qtype uint16, deemMode bool, maxUDP int) int {
+	return optimalNoiseKCPMTUWithCap(peerBudget, qtype, deemMode, maxUDP, DefaultUDPCap)
+}
+
+func optimalNoiseKCPMTUWithCap(peerBudget int, qtype uint16, deemMode bool, maxUDP int, udpCap int) int {
+	budget := peerBudget
+	if budget <= 0 || budget > maxUDP {
+		budget = maxUDP
 	}
-	eff := peerBudget
-	if eff <= 0 {
-		eff = maxUDP
+	if budget < 512 {
+		budget = 512
 	}
-	if maxUDP <= 1232 && udpCap >= MinUDPCap && udpCap < 1232 && eff > udpCap {
-		eff = udpCap
+	if udpCap < MinUDPCap || udpCap > MaxUDPCap {
+		udpCap = DefaultUDPCap
 	}
-	safeMTU := eff - 320
-	if safeMTU < 160 {
-		safeMTU = 160
+	effBudget := budget
+	if maxUDP <= 1232 && effBudget > udpCap {
+		effBudget = udpCap
 	}
-	if safeMTU < baseMTU {
-		return safeMTU
+
+	// Base32-encoded DeemXray RDATA (URI/CAA) expands 1.6x.
+	if deemMode && (qtype == 256 || qtype == 257) {
+		mtu := ((effBudget - 310) * 5 / 8) - 16
+		if mtu < 100 {
+			mtu = 100
+		}
+		if effBudget <= 1024 && mtu > 390 {
+			mtu = 390
+		}
+		if mtu > 480 {
+			mtu = 480
+		}
+		return mtu
 	}
-	return baseMTU
+
+	switch qtype {
+	case 28: // AAAA: 28B wire per 15B data + 2B length prefix + 2B framing
+		recs := (effBudget - 310) / 28
+		mtu := recs*15 - 4
+		if mtu < 80 {
+			mtu = 80
+		}
+		if effBudget <= 1024 && mtu > 340 {
+			mtu = 340
+		} else if effBudget <= 1232 && mtu > 440 {
+			mtu = 440
+		}
+		if mtu > 1100 {
+			mtu = 1100
+		}
+		return mtu
+	case 1: // A: 16B wire per 3B data + 2B length prefix + 2B framing
+		recs := (effBudget - 310) / 16
+		mtu := recs*3 - 4
+		if mtu < 50 {
+			mtu = 50
+		}
+		if effBudget <= 1024 && mtu > 120 {
+			mtu = 120
+		} else if effBudget <= 1232 && mtu > 150 {
+			mtu = 150
+		}
+		if mtu > 480 {
+			mtu = 480
+		}
+		return mtu
+	case 5: // CNAME: base32 domain name capped at 255B wire
+		if effBudget < 600 {
+			return 90
+		}
+		return 120
+	default: // Raw binary records: HTTPS(1FT2), SVCB, TXT, SPF, NULL, DNSKEY, URI, CAA
+		// Pack 2 segments cleanly into short poll answers (e.g. 2x450B=900B at 1024B cap,
+		// 2x540B=1080B at 1232B cap) while staying safe for 254B QNAMEs.
+		mtu := effBudget - 360
+		twoPkt := (effBudget - 124) / 2
+		if effBudget >= 800 && twoPkt < mtu {
+			mtu = twoPkt
+		}
+		if mtu < 160 {
+			mtu = 160
+		}
+		if effBudget <= 1024 && mtu > 450 {
+			mtu = 450
+		}
+		if effBudget <= 1232 && mtu > 540 {
+			mtu = 540
+		}
+		if mtu > 1200 {
+			mtu = 1200
+		}
+		return mtu
+	}
 }

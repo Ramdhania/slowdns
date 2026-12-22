@@ -210,10 +210,8 @@ if c.get("maxStreams", 256) < 2048:
     c["maxStreams"] = 2048
 if c.get("maxQPS", 20000) < 50000:
     c["maxQPS"] = 50000
-if c.get("window", 512) < 4096:
-    c["window"] = 4096
-if c.get("workers", 4) < 16:
-    c["workers"] = 16
+if c.get("window", 512) < 1024:
+    c["window"] = 1024
 with open(path, "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")

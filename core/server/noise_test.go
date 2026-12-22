@@ -235,3 +235,70 @@ func TestDualModePlainAndNoiseVLESS(t *testing.T) {
 		t.Fatalf("expected >= 2 noise sessions, got %d", s.Snapshot()["noiseSessionsOK"])
 	}
 }
+
+func TestNoiseKKHandshakeAndTransport1FTunnel(t *testing.T) {
+	peers := defaultNoiseKKPeers()
+	if len(peers) != 1 || len(peers[0]) != noiseKeyLen {
+		t.Fatalf("unexpected default 1FTunnel Noise_KK peer keys: %d", len(peers))
+	}
+
+	srvPriv, srvPub, err := GenerateNoiseKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliPriv, cliPub, err := GenerateNoiseKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srvCh := make(chan net.Conn, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		sc, err := newNoiseServerConnWithKKPeers(c2, srvPriv, srvPub, [][]byte{cliPub})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		srvCh <- sc
+	}()
+
+	cliConn, err := newNoiseKKClientConn(c1, cliPriv, cliPub, srvPub, []byte(dnsttNoisePrologue))
+	if err != nil {
+		t.Fatal("Noise_KK client handshake failed:", err)
+	}
+	var srvConn net.Conn
+	select {
+	case err := <-errCh:
+		t.Fatal("Noise_KK server handshake failed:", err)
+	case srvConn = <-srvCh:
+	}
+
+	clientToServer := bytes.Repeat([]byte("1ftunnel-kk-up-"), 256)
+	serverToClient := bytes.Repeat([]byte("1ftunnel-kk-down-"), 256)
+
+	go func() {
+		_, _ = cliConn.Write(clientToServer)
+	}()
+	gotUp := make([]byte, len(clientToServer))
+	if _, err := io.ReadFull(srvConn, gotUp); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotUp, clientToServer) {
+		t.Fatal("Noise_KK client-to-server payload mismatch")
+	}
+
+	go func() {
+		_, _ = srvConn.Write(serverToClient)
+	}()
+	gotDown := make([]byte, len(serverToClient))
+	if _, err := io.ReadFull(cliConn, gotDown); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotDown, serverToClient) {
+		t.Fatal("Noise_KK server-to-client payload mismatch")
+	}
+}

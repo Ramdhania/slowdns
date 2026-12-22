@@ -295,3 +295,112 @@ func TestStopCancelsIdleOutbound(t *testing.T) {
 		t.Fatal("idle outbound prevented shutdown")
 	}
 }
+
+func TestEncodeAnswers1FTunnelRecords(t *testing.T) {
+	s, err := New(fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	qname, _ := dns.ParseName("abcd." + s.cfg.Domain)
+	payload := []byte("0123456789abcdef-1ftunnel")
+
+	// AAAA (28): 2-byte big-endian length prefix + 15B chunks per record
+	aaaaEmpty := s.encodeAnswers(qname, 28, nil, false)
+	if len(aaaaEmpty) != 1 || len(aaaaEmpty[0].Data) != 16 || aaaaEmpty[0].Data[0] != 0 || aaaaEmpty[0].Data[1] != 0 || aaaaEmpty[0].Data[2] != 0 {
+		t.Fatalf("unexpected empty AAAA encoding: %+v", aaaaEmpty)
+	}
+	aaaaRRs := s.encodeAnswers(qname, 28, payload, false)
+	if len(aaaaRRs) != 2 {
+		t.Fatalf("expected 2 AAAA records for %d bytes, got %d", len(payload), len(aaaaRRs))
+	}
+	var aaaaJoined []byte
+	for i, rr := range aaaaRRs {
+		if rr.Type != 28 || len(rr.Data) != 16 || int(rr.Data[0]) != i {
+			t.Fatalf("bad AAAA record %d: %+v", i, rr)
+		}
+		aaaaJoined = append(aaaaJoined, rr.Data[1:]...)
+	}
+	nAAAA := int(binary.BigEndian.Uint16(aaaaJoined[:2]))
+	if nAAAA != len(payload) || !bytes.Equal(aaaaJoined[2:2+nAAAA], payload) {
+		t.Fatalf("AAAA decode mismatch: len=%d got=%q", nAAAA, aaaaJoined[2:2+nAAAA])
+	}
+
+	// A (1): 2-byte big-endian length prefix + 3B chunks per record
+	aRRs := s.encodeAnswers(qname, 1, payload[:5], false)
+	var aJoined []byte
+	for i, rr := range aRRs {
+		if rr.Type != 1 || len(rr.Data) != 4 || int(rr.Data[0]) != i {
+			t.Fatalf("bad A record %d: %+v", i, rr)
+		}
+		aJoined = append(aJoined, rr.Data[1:]...)
+	}
+	nA := int(binary.BigEndian.Uint16(aJoined[:2]))
+	if nA != 5 || !bytes.Equal(aJoined[2:2+nA], payload[:5]) {
+		t.Fatalf("A decode mismatch: len=%d got=%q", nA, aJoined[2:2+nA])
+	}
+
+	// SVCB (64) & HTTPS (65): RFC 9460 ServiceMode prio=1, target=".", key=0xff00, uint16 len, payload
+	for _, qt := range []uint16{64, 65} {
+		rrs := s.encodeAnswers(qname, qt, payload, false)
+		if len(rrs) != 1 || rrs[0].Type != qt {
+			t.Fatalf("unexpected RR count/type for %d: %+v", qt, rrs)
+		}
+		d := rrs[0].Data
+		if len(d) != 7+len(payload) || !bytes.Equal(d[:5], []byte{0x00, 0x01, 0x00, 0xff, 0x00}) || int(binary.BigEndian.Uint16(d[5:7])) != len(payload) || !bytes.Equal(d[7:], payload) {
+			t.Fatalf("SVCB/HTTPS (%d) mismatch: %x", qt, d)
+		}
+	}
+}
+
+func TestOptimalNoiseKCPMTUFitsWireBudget(t *testing.T) {
+	s, err := New(fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct a near-maximum-length upstream QNAME (~240 bytes wire)
+	// to ensure the chosen MTU never overflows the EDNS0 budget.
+	label := strings.Repeat("a", 58)
+	qname, err := dns.ParseName(label + "." + label + "." + label + "." + s.cfg.Domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, qt := range []uint16{1, 5, 10, 16, 28, 48, 64, 65, 99, 256, 257} {
+		mtu := optimalNoiseKCPMTU(1232, qt, false, 1232)
+		if (qt == 16 || qt == 65 || qt == 99 || qt == 10) && mtu != 450 {
+			t.Fatalf("qtype %d expected 450B MTU on 1232B budget (1024B safe cap), got %d", qt, mtu)
+		}
+		payload := make([]byte, 2+mtu)
+		binary.BigEndian.PutUint16(payload[:2], uint16(mtu))
+		m := dns.Message{
+			ID:         0x1234,
+			Flags:      0x8400,
+			Question:   []dns.Question{{Name: qname, Type: qt, Class: 1}},
+			Answer:     s.encodeAnswers(qname, qt, payload, false),
+			Additional: []dns.RR{{Type: 41, Class: 1232}},
+		}
+		wire, err := m.WireFormat()
+		if err != nil {
+			t.Fatalf("qtype %d wire encode failed: %v", qt, err)
+		}
+		if len(wire) > 1024 {
+			t.Fatalf("qtype %d with MTU=%d produced %dB wire (>1024B)", qt, mtu, len(wire))
+		}
+	}
+	if got := optimalNoiseKCPMTU(512, 65, false, 1232); got != 160 {
+		t.Fatalf("512B budget expected 160B MTU, got %d", got)
+	}
+	if got := optimalNoiseKCPMTU(1232, 257, true, 1232); got > 480 || got < 160 {
+		t.Fatalf("deemMode CAA expected 160..480B MTU, got %d", got)
+	}
+}
+
+func TestDeemXrayMTU(t *testing.T) {
+	// DeemXray SPF/TXT/NULL should get 450B MTU on 1232B budget (1024B safe cap),
+	// while Base32 URI/CAA stays safely <= 480B.
+	if got := optimalNoiseKCPMTU(1232, 99, true, 1232); got != 450 {
+		t.Fatalf("deemMode SPF expected 450B MTU, got %d", got)
+	}
+	if got := optimalNoiseKCPMTU(1232, 256, true, 1232); got > 480 || got < 160 {
+		t.Fatalf("deemMode URI expected 160..480B MTU, got %d", got)
+	}
+}

@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	maxPeerOutgoingQueue  = 512
+	maxPeerOutgoingQueue  = 1024
 	noiseMaxOutgoingQueue = maxPeerOutgoingQueue
+	maxPeerStash          = 64
 )
 
 type peer struct {
@@ -19,11 +20,14 @@ type peer struct {
 	last          atomic.Int64
 	authenticated atomic.Bool
 	isNoise       atomic.Bool
+	deemMode      atomic.Bool
 	budget        atomic.Int32
 	kcpMTU        atomic.Int32
+	qtype         atomic.Uint32
 	outgoing      chan []byte
 	send          sync.Mutex
-	stash         []byte
+	stash         [][]byte
+	stashFails    int
 }
 type tagged struct {
 	data []byte
@@ -65,7 +69,7 @@ func (h *packetHub) get(id turbotunnel.ClientID, create bool) *peer {
 		if len(h.peers) >= h.maxPeers {
 			return nil
 		}
-		p = &peer{id: id, outgoing: make(chan []byte, 1024)}
+		p = &peer{id: id, outgoing: make(chan []byte, maxPeerOutgoingQueue)}
 		h.peers[id] = p
 	}
 	if p != nil {

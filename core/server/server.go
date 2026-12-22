@@ -22,7 +22,7 @@ import (
 )
 
 type counters struct {
-	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, dnsRedirected, tcp, udp, udpTX, udpRX, tx, rx, connectFail, hcLocalOK atomic.Int64
+	queries, answers, limited, authOK, authFail, limitReject, quotaExceeded, noiseOK, noiseFail, tlsOK, tlsFail, wsOK, wsFail, mux, dropped, dnsRedirected, tcp, udp, udpTX, udpRX, tx, rx, connectFail, hcLocalOK, ftLocalOK atomic.Int64
 }
 
 type dnsJob struct {
@@ -49,6 +49,8 @@ type Server struct {
 	tcpAlt                              net.Listener
 	hcRelay                             *hcRelay
 	hcVlessLn                           net.Listener
+	ftRelay                             *ftRelay
+	ftVlessLn                           net.Listener
 	self                                net.IP
 	hub                                 *packetHub
 	listener                            *kcp.Listener
@@ -59,7 +61,7 @@ type Server struct {
 	jobs                                chan dnsJob
 	rate                                atomic.Int64
 	stats                               counters
-	sessionSlots, streamSlots, tcpSlots, hcStreamSlots chan struct{}
+	sessionSlots, streamSlots, tcpSlots, hcStreamSlots, ftStreamSlots chan struct{}
 	sessionsMu                          sync.Mutex
 	sessions                            map[*smux.Session]bool
 	connectionsMu                       sync.Mutex
@@ -67,8 +69,14 @@ type Server struct {
 	kcpSessionsMu                       sync.Mutex
 	kcpSessions                         map[*kcp.UDPSession]*peer
 	tuning                              *TuningManager
+	ftTuning                            *OneFTTuningManager
 	statsStore                          *StatsStore
 	hcStatsOffset                       struct {
+		queries atomic.Int64
+		answers atomic.Int64
+		drops   atomic.Int64
+	}
+	ftStatsOffset                       struct {
 		queries atomic.Int64
 		answers atomic.Int64
 		drops   atomic.Int64
@@ -253,6 +261,72 @@ func New(c Config) (*Server, error) {
 			return nil, e
 		}
 	}
+	var ftRel *ftRelay
+	if c.FTRelayTarget != "" {
+		ftZone, ze := dns.ParseName(c.FTSubdomain + "." + c.Domain)
+		if ze != nil {
+			if hcVlessLn != nil {
+				hcVlessLn.Close()
+			}
+			if relay != nil {
+				relay.Close()
+			}
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, ze
+		}
+		ftRel, e = newFTRelay(ftZone, c.FTRelayTarget, c.MaxQPS)
+		if e != nil {
+			if hcVlessLn != nil {
+				hcVlessLn.Close()
+			}
+			if relay != nil {
+				relay.Close()
+			}
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, e
+		}
+	}
+	var ftVlessLn net.Listener
+	if c.FTVlessListen != "" {
+		ftVlessLn, e = net.Listen("tcp", c.FTVlessListen)
+		if e != nil {
+			if ftRel != nil {
+				ftRel.Close()
+			}
+			if hcVlessLn != nil {
+				hcVlessLn.Close()
+			}
+			if relay != nil {
+				relay.Close()
+			}
+			listener.Close()
+			hub.Close()
+			if apiLn != nil {
+				apiLn.Close()
+			}
+			tcpAlt.Close()
+			udpAlt.Close()
+			tcp.Close()
+			udp.Close()
+			return nil, e
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          c,
@@ -273,6 +347,8 @@ func New(c Config) (*Server, error) {
 		tcpAlt:       tcpAlt,
 		hcRelay:      relay,
 		hcVlessLn:    hcVlessLn,
+		ftRelay:      ftRel,
+		ftVlessLn:    ftVlessLn,
 		self:         addr.IP,
 		hub:          hub,
 		listener:     listener,
@@ -283,18 +359,21 @@ func New(c Config) (*Server, error) {
 		streamSlots:   make(chan struct{}, c.MaxStreams),
 		tcpSlots:      make(chan struct{}, 8),
 		hcStreamSlots: make(chan struct{}, c.MaxStreams),
+		ftStreamSlots: make(chan struct{}, c.MaxStreams),
 		sessions:     make(map[*smux.Session]bool),
 		connections:  make(map[net.Conn]bool),
 		kcpSessions:  make(map[*kcp.UDPSession]*peer),
 	}
-	var tuningPath, hcEnvPath, statsPath string
+	var tuningPath, hcEnvPath, ftEnvPath, statsPath string
 	if strings.TrimSpace(c.AccountsFile) != "" {
 		baseDir := filepath.Dir(strings.TrimSpace(c.AccountsFile))
 		tuningPath = filepath.Join(baseDir, "tuning.json")
 		hcEnvPath = filepath.Join(baseDir, "hc.env")
+		ftEnvPath = filepath.Join(baseDir, "1ft.env")
 		statsPath = filepath.Join(baseDir, "server_stats.json")
 	}
 	s.tuning = NewTuningManager(tuningPath, hcEnvPath)
+	s.ftTuning = NewOneFTTuningManager(ftEnvPath)
 	s.statsStore = NewStatsStore(statsPath)
 	s.loadPersistedStats()
 	s.dial = s.dialPublic
@@ -333,6 +412,20 @@ func (s *Server) HCVlessAddr() string {
 		return s.hcVlessLn.Addr().String()
 	}
 	return ""
+}
+
+func (s *Server) FTVlessAddr() string {
+	if s.ftVlessLn != nil {
+		return s.ftVlessLn.Addr().String()
+	}
+	return ""
+}
+
+func (s *Server) CurrentOneFTTuning() OneFTTuning {
+	if s == nil || s.ftTuning == nil {
+		return DefaultOneFTTuning()
+	}
+	return s.ftTuning.Current()
 }
 
 
@@ -408,6 +501,28 @@ func (s *Server) HCPublicKeyHex() string {
 		baseDir = filepath.Dir(s.cfg.PrivKeyFile)
 	}
 	raw, err := os.ReadFile(filepath.Join(baseDir, "hc", "server.pub"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func (s *Server) FTDomain() string {
+	if s.cfg.FTRelayTarget == "" || s.cfg.FTSubdomain == "" || s.cfg.Domain == "" {
+		return ""
+	}
+	return s.cfg.FTSubdomain + "." + s.cfg.Domain
+}
+
+func (s *Server) FTPublicKeyHex() string {
+	if s.cfg.FTRelayTarget == "" {
+		return ""
+	}
+	baseDir := "/etc/dns-vless-server"
+	if s.cfg.PrivKeyFile != "" {
+		baseDir = filepath.Dir(s.cfg.PrivKeyFile)
+	}
+	raw, err := os.ReadFile(filepath.Join(baseDir, "1ft", "server.pub"))
 	if err != nil {
 		return ""
 	}
@@ -530,6 +645,10 @@ func (s *Server) Snapshot() map[string]int64 {
 		"hcRelayAnswers":       s.hcRelayAnswers(),
 		"hcRelayDrops":         s.hcRelayDrops(),
 		"hcLocalStreams":       s.stats.hcLocalOK.Load(),
+		"ftRelayQueries":       s.ftRelayQueries(),
+		"ftRelayAnswers":       s.ftRelayAnswers(),
+		"ftRelayDrops":         s.ftRelayDrops(),
+		"ftLocalStreams":       s.stats.ftLocalOK.Load(),
 	}
 }
 
@@ -554,6 +673,27 @@ func (s *Server) hcRelayDrops() int64 {
 	return clampNonNeg(s.hcStatsOffset.drops.Load() + s.hcRelay.drops.Load())
 }
 
+func (s *Server) ftRelayQueries() int64 {
+	if s.ftRelay == nil {
+		return 0
+	}
+	return clampNonNeg(s.ftStatsOffset.queries.Load() + s.ftRelay.queries.Load())
+}
+
+func (s *Server) ftRelayAnswers() int64 {
+	if s.ftRelay == nil {
+		return 0
+	}
+	return clampNonNeg(s.ftStatsOffset.answers.Load() + s.ftRelay.answers.Load())
+}
+
+func (s *Server) ftRelayDrops() int64 {
+	if s.ftRelay == nil {
+		return 0
+	}
+	return clampNonNeg(s.ftStatsOffset.drops.Load() + s.ftRelay.drops.Load())
+}
+
 func (s *Server) Close() {
 	s.shutdown.Do(func() {
 		s.cancel()
@@ -571,6 +711,12 @@ func (s *Server) Close() {
 		}
 		if s.hcVlessLn != nil {
 			_ = s.hcVlessLn.Close()
+		}
+		if s.ftRelay != nil {
+			s.ftRelay.Close()
+		}
+		if s.ftVlessLn != nil {
+			_ = s.ftVlessLn.Close()
 		}
 		s.listener.Close()
 		s.hub.Close()
@@ -618,6 +764,9 @@ func (s *Server) Run(ctx context.Context) error {
 				if s.hcRelay != nil {
 					s.hcRelay.ResetRate()
 				}
+				if s.ftRelay != nil {
+					s.ftRelay.ResetRate()
+				}
 			}
 		}
 	}()
@@ -656,6 +805,16 @@ func (s *Server) Run(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.acceptLocalVLESS(s.hcVlessLn)
+		}()
+	}
+	if s.ftRelay != nil {
+		s.ftRelay.Start(s.ctx, &s.wg)
+	}
+	if s.ftVlessLn != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.acceptLocalVLESS1FT(s.ftVlessLn)
 		}()
 	}
 	for i := 0; i < s.cfg.Workers; i++ {
@@ -702,6 +861,10 @@ func (s *Server) readUDP(sock *net.UDPConn) {
 		}
 		if s.hcRelay != nil && s.hcRelay.MatchesQuery(b[:n]) {
 			s.hcRelay.Enqueue(append([]byte(nil), b[:n]...), addr, sock)
+			continue
+		}
+		if s.ftRelay != nil && s.ftRelay.MatchesQuery(b[:n]) {
+			s.ftRelay.Enqueue(append([]byte(nil), b[:n]...), addr, sock)
 			continue
 		}
 		if !s.allowQuery() {
@@ -764,8 +927,13 @@ func (s *Server) acceptTCP(l net.Listener) {
 					return
 				}
 				var answer []byte
+				relayed := false
 				if s.hcRelay != nil && s.hcRelay.MatchesQuery(b) {
 					answer = s.hcRelay.ExchangeTCP(s.ctx, b)
+					relayed = true
+				} else if s.ftRelay != nil && s.ftRelay.MatchesQuery(b) {
+					answer = s.ftRelay.ExchangeTCP(s.ctx, b)
+					relayed = true
 				} else {
 					if !s.allowQuery() {
 						return
@@ -779,7 +947,7 @@ func (s *Server) acceptTCP(l net.Listener) {
 				if _, e := conn.Write(frame); e != nil {
 					return
 				}
-				if s.hcRelay == nil || !s.hcRelay.MatchesQuery(b) {
+				if !relayed {
 					s.stats.answers.Add(1)
 				}
 			}

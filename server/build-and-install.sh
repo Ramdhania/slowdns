@@ -40,6 +40,9 @@ install -o root -g root -m 755 "$SCRIPT_DIR/dns-vlessctl" /usr/local/bin/dns-vle
 install -o root -g root -m 755 "$SCRIPT_DIR/notrack.sh" /usr/local/bin/dns-vless-notrack
 install -o root -g root -m 755 "$SCRIPT_DIR/setup-ssl.sh" /usr/local/bin/dns-vless-ssl
 install -o root -g root -m 755 "$SCRIPT_DIR/setup-hc.sh" /usr/local/bin/dns-vless-hc
+if [[ -f "$SCRIPT_DIR/setup-1ft.sh" ]]; then
+  install -o root -g root -m 755 "$SCRIPT_DIR/setup-1ft.sh" /usr/local/bin/dns-vless-1ft
+fi
 if [[ -f "$SCRIPT_DIR/vps-reboot.sh" ]]; then
   install -o root -g root -m 755 "$SCRIPT_DIR/vps-reboot.sh" /usr/local/bin/dns-vless-reboot
   rm -f /etc/dns-vless-server/.reboot-request
@@ -255,7 +258,7 @@ PY
   chmod 640 "$BOT_CONFIG"
 fi
 
-for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/tuning.json /etc/dns-vless-server/server_stats.json /etc/dns-vless-server/hc.env /etc/dns-vless-server/kernel.env /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
+for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/tuning.json /etc/dns-vless-server/server_stats.json /etc/dns-vless-server/hc.env /etc/dns-vless-server/1ft.env /etc/dns-vless-server/kernel.env /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -289,6 +292,15 @@ fi
 if [[ "$(uname -m)" == "x86_64" && -f "$SCRIPT_DIR/bin/hc-slowdns-amd64" && ! -f /etc/dns-vless-server/hc/.disabled && -f "$CONFIG" ]]; then
   echo "==> Memasang binary HTTP Custom SlowDNS Relay..."
   /usr/local/bin/dns-vless-hc install "$SCRIPT_DIR/bin/hc-slowdns-amd64" || echo "HC Relay dilewati (server utama tetap aman)."
+fi
+FT_ARCH=""
+case "$(uname -m)" in
+  x86_64) FT_ARCH="amd64" ;;
+  aarch64|arm64) FT_ARCH="arm64" ;;
+esac
+if [[ -n "$FT_ARCH" && -f "$SCRIPT_DIR/bin/1ft-slowdns-${FT_ARCH}" && -x /usr/local/bin/dns-vless-1ft && ! -f /etc/dns-vless-server/1ft/.disabled && -f "$CONFIG" ]]; then
+  echo "==> Memasang binary 1FTunnel SlowDNS Relay (sc-fast22)..."
+  /usr/local/bin/dns-vless-1ft install "$SCRIPT_DIR/bin/1ft-slowdns-${FT_ARCH}" || echo "1FTunnel Relay dilewati (server utama & HC tetap aman)."
 fi
 echo ""
 echo "Selesai! Langkah selanjutnya:"

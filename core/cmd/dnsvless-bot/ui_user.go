@@ -353,6 +353,8 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, server
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
 		HCPublicKey string      `json:"hcPublicKey"`
+		FTDomain    string      `json:"ftDomain"`
+		FTPublicKey string      `json:"ftPublicKey"`
 		Account     AccountView `json:"account"`
 	}
 	err := b.callNodeAPI(srv, http.MethodPost, "/api/accounts", map[string]any{
@@ -397,7 +399,7 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, server
 	if len(b.store.ListServers()) > 1 {
 		title = "✅ AKUN DIBUAT — " + srv.Name
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, title)
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, title)
 }
 
 type userAccountItem struct {
@@ -407,6 +409,8 @@ type userAccountItem struct {
 	PublicKey   string
 	HCDomain    string
 	HCPublicKey string
+	FTDomain    string
+	FTPublicKey string
 	Account     AccountView
 }
 
@@ -434,6 +438,8 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 				PublicKey   string        `json:"publicKey"`
 				HCDomain    string        `json:"hcDomain"`
 				HCPublicKey string        `json:"hcPublicKey"`
+				FTDomain    string        `json:"ftDomain"`
+				FTPublicKey string        `json:"ftPublicKey"`
 				Accounts    []AccountView `json:"accounts"`
 			}
 			if err := b.callNodeAPIWithTimeout(node, 5*time.Second, http.MethodGet, "/api/accounts", nil, &resp); err != nil {
@@ -449,6 +455,8 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 						PublicKey:   resp.PublicKey,
 						HCDomain:    resp.HCDomain,
 						HCPublicKey: resp.HCPublicKey,
+						FTDomain:    resp.FTDomain,
+						FTPublicKey: resp.FTPublicKey,
 						Account:     a,
 					})
 				}
@@ -502,7 +510,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 		if multi {
 			title = "📋 DETAIL AKUN — " + it.Server.Name
 		}
-		b.renderUserAccountDetail(chatID, msgID, it.Account, it.Domain, it.Nameserver, it.PublicKey, it.HCDomain, it.HCPublicKey, defaultMode, title)
+		b.renderUserAccountDetail(chatID, msgID, it.Account, it.Domain, it.Nameserver, it.PublicKey, it.HCDomain, it.HCPublicKey, it.FTDomain, it.FTPublicKey, defaultMode, title)
 		return
 	}
 
@@ -577,6 +585,8 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
 		HCPublicKey string      `json:"hcPublicKey"`
+		FTDomain    string      `json:"ftDomain"`
+		FTPublicKey string      `json:"ftPublicKey"`
 		Account     AccountView `json:"account"`
 	}
 	if err := b.callNodeAPI(srv, http.MethodGet, "/api/accounts/"+url.PathEscape(uuid), nil, &resp); err != nil {
@@ -590,10 +600,10 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 	if len(b.store.ListServers()) > 1 {
 		title = "📋 DETAIL AKUN — " + srv.Name
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, modeOrQType, title)
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, modeOrQType, title)
 }
 
-func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, pubKey, hcDomain, hcPubKey, modeOrQType, title string) {
+func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, pubKey, hcDomain, hcPubKey, ftDomain, ftPubKey, modeOrQType, title string) {
 	mode := strings.ToUpper(strings.TrimSpace(modeOrQType))
 	if mode == "" {
 		if pubKey != "" {
@@ -603,11 +613,9 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		}
 	}
 
-	if mode == "1FT_WS80" || mode == "1FT_WS443" || mode == "1FT_RAW80" || mode == "1FT_RAW443" {
-		mode = "MAX80"
-	}
 	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80" || mode == "MAXMULTI" || mode == "MAXMULTI_80"
 	isHCMode := mode == "HC_WS80" || mode == "HC_WS443" || mode == "HC_RAW80" || mode == "HC_RAW443"
+	is1FTMode := mode == "1FT_WS80" || mode == "1FT_WS443" || mode == "1FT_RAW80" || mode == "1FT_RAW443"
 	if isMaxMode && pubKey == "" {
 		mode = b.cfg.DefaultQType
 		isMaxMode = false
@@ -708,6 +716,36 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			uri = b.buildHCVlessURI(a, ns, 80)
 		}
 
+	case is1FTMode:
+		if ftDomain != "" {
+			displayDomain = ftDomain
+		} else if domain != "" {
+			displayDomain = "1ft." + domain
+		}
+		useKey := ftPubKey
+		ftKeyLine := "• 🔐 Public Key 1FT : <i>(1FTunnel Relay belum aktif di server)</i>\n"
+		if useKey != "" {
+			ftKeyLine = fmt.Sprintf("• 🔐 Public Key 1FT : <code>%s</code>\n", html.EscapeString(useKey))
+		} else if pubKey != "" {
+			useKey = pubKey
+			displayDomain = domain
+		}
+		extraInfo = ftKeyLine +
+			fmt.Sprintf("• 📡 DNS Resolver : <code>%s</code>\n", html.EscapeString(resHost)) +
+			"• ⚙️ Mode 1FTunnel : <b>Otomatis (sc-fast22 • 1FTunnel 0.7.22+)</b>\n"
+		if mode == "1FT_RAW443" {
+			mode = "1FT_WS443"
+		} else if mode != "1FT_WS443" {
+			mode = "1FT_WS80"
+		}
+		if mode == "1FT_WS443" {
+			linkTitle = "Link VLESS 1FTunnel WS / Port 443 (tap untuk salin &amp; impor):"
+			uri = b.build1FTunnelURI(a, displayDomain, ns, useKey, 443)
+		} else {
+			linkTitle = "Link VLESS 1FTunnel WS / Port 80 (tap untuk salin &amp; impor):"
+			uri = b.build1FTunnelURI(a, displayDomain, ns, useKey, 80)
+		}
+
 	default: // DeemXray & DnsVlessL
 		deemDomain := domain
 		if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
@@ -755,12 +793,15 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 	if pubKey != "" {
 		maxLabel := "⚡ App MaxDNS"
 		hcLabel := "📱 HTTP Custom"
+		ftLabel := "🚀 1FTunnel"
 		dnsttLabel := "🔗 DeemXray & DnsVlessL"
 		switch {
 		case isMaxMode:
 			maxLabel = "✅ App MaxDNS"
 		case isHCMode:
 			hcLabel = "✅ HTTP Custom"
+		case is1FTMode:
+			ftLabel = "✅ 1FTunnel"
 		default:
 			dnsttLabel = "✅ DeemXray & DnsVlessL"
 		}
@@ -770,21 +811,31 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				{Text: hcLabel, CallbackData: "u:acc:" + a.UUID + ":HC_WS80"},
 			},
 			[]tgButton{
+				{Text: ftLabel, CallbackData: "u:acc:" + a.UUID + ":1FT_WS80"},
 				{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
 			},
 		)
 	} else {
 		hcLabel := "📱 HTTP Custom"
+		ftLabel := "🚀 1FTunnel"
 		dnsttLabel := "🔗 DeemXray"
-		if isHCMode {
+		switch {
+		case isHCMode:
 			hcLabel = "✅ HTTP Custom"
-		} else {
+		case is1FTMode:
+			ftLabel = "✅ 1FTunnel"
+		default:
 			dnsttLabel = "✅ DeemXray"
 		}
-		rows = append(rows, []tgButton{
-			{Text: hcLabel, CallbackData: "u:acc:" + a.UUID + ":HC_WS80"},
-			{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
-		})
+		rows = append(rows,
+			[]tgButton{
+				{Text: hcLabel, CallbackData: "u:acc:" + a.UUID + ":HC_WS80"},
+				{Text: ftLabel, CallbackData: "u:acc:" + a.UUID + ":1FT_WS80"},
+			},
+			[]tgButton{
+				{Text: dnsttLabel, CallbackData: "u:acc:" + a.UUID + ":" + b.cfg.DefaultQType},
+			},
+		)
 	}
 
 	switch {
@@ -847,6 +898,19 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":HC_WS443"},
 		})
 
+	case is1FTMode:
+		ws80 := "🚀 WS :80"
+		ws443 := "⚡ WS :443"
+		if mode == "1FT_WS443" {
+			ws443 = "✅ WS :443"
+		} else {
+			ws80 = "✅ WS :80"
+		}
+		rows = append(rows, []tgButton{
+			{Text: ws80, CallbackData: "u:acc:" + a.UUID + ":1FT_WS80"},
+			{Text: ws443, CallbackData: "u:acc:" + a.UUID + ":1FT_WS443"},
+		})
+
 	default:
 		rows = append(rows,
 			[]tgButton{
@@ -890,6 +954,7 @@ func (b *Bot) showUserTutorial(chatID, msgID int64) {
 		"• Buka menu <b>➕ Buat Akun</b> atau <b>📋 Detail Akun</b>.\n" +
 		"• <b>⚡ App MaxDNS:</b> Default <b>SPF :80</b> (<code>maxdns://...</code>), tinggal salin &amp; impor (tersedia juga SPF :443, MAX, 1FT2, CAA).\n" +
 		"• <b>📱 HTTP Custom:</b> Impor link <code>vless://</code> (WS :80 atau :443), lalu aktifkan metode <b>SlowDNS</b> dengan NS <code>hc....</code>, Kunci Publik HC, dan Type <b>RX / VX</b>.\n" +
+		"• <b>🚀 1FTunnel:</b> Impor link <code>vless://</code> khusus 1FTunnel (WS :80 / :443, sudah berisi NS <code>1ft....</code> &amp; Public Key 1FT otomatis, butuh 1FTunnel 0.7.22+).\n" +
 		"• <b>🔗 DeemXray:</b> Impor link <code>dnstt://...</code> (tersedia SPF / TXT / NULL / URI / CAA / DNSKEY).\n\n" +
 		"<b>2. Optimasi Koneksi</b>\n" +
 		"• Port <b>80 (No-TLS)</b> umumnya lebih cepat &amp; ringan; gunakan Port <b>443 (TLS)</b> jika operator membatasi port 80.\n" +

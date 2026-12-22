@@ -17,6 +17,7 @@ func (s *Server) newAPIServer() *http.Server {
 	mux.HandleFunc("/api/tuning", s.withAPIAuth(s.handleAPITuning))
 	mux.HandleFunc("/api/system/vps", s.withAPIAuth(s.handleAPISystemVPS))
 	mux.HandleFunc("/api/system/kernel", s.withAPIAuth(s.handleAPISystemKernel))
+	mux.HandleFunc("/api/system/1ft", s.withAPIAuth(s.handleAPISystem1FT))
 	mux.HandleFunc("/api/system/restart", s.withAPIAuth(s.handleAPISystemRestart))
 	mux.HandleFunc("/api/system/reboot", s.withAPIAuth(s.handleAPISystemReboot))
 	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
@@ -81,6 +82,8 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		"publicKey":      s.PublicKeyHex(),
 		"hcDomain":       s.HCDomain(),
 		"hcPublicKey":    s.HCPublicKeyHex(),
+		"ftDomain":       s.FTDomain(),
+		"ftPublicKey":    s.FTPublicKeyHex(),
 		"listen":         s.Addr(),
 		"altListen":      s.AltAddr(),
 		"maxSessions":    s.cfg.MaxSessions,
@@ -121,6 +124,8 @@ func (s *Server) handleAPITuning(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"tuning":          s.CurrentTuning(),
 			"hcEnabled":       s.hcRelay != nil,
+			"ftEnabled":       s.ftRelay != nil,
+			"ftTuning":        s.CurrentOneFTTuning(),
 			"liveKCPSessions": s.LiveKCPSessionCount(),
 			"kernel":          s.CurrentKernelStatus(),
 		})
@@ -184,6 +189,41 @@ func (s *Server) handleAPISystemKernel(w http.ResponseWriter, r *http.Request) {
 			"status":  "updated",
 			"profile": norm,
 			"kernel":  st,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleAPISystem1FT(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ftEnabled":   s.ftRelay != nil,
+			"ftDomain":    s.FTDomain(),
+			"ftPublicKey": s.FTPublicKeyHex(),
+			"tuning":      s.CurrentOneFTTuning(),
+		})
+	case http.MethodPost:
+		if s.ftTuning == nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "1ft tuning manager unavailable"})
+			return
+		}
+		var patch OneFTTuningPatch
+		if err := decodeJSONBody(w, r, &patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		updated, reloadTriggered, err := s.ftTuning.Update(patch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":          "updated",
+			"tuning":          updated,
+			"reloadTriggered": reloadTriggered,
+			"ftEnabled":       s.ftRelay != nil,
 		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -292,6 +332,8 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 			"publicKey":   s.PublicKeyHex(),
 			"hcDomain":    s.HCDomain(),
 			"hcPublicKey": s.HCPublicKeyHex(),
+			"ftDomain":    s.FTDomain(),
+			"ftPublicKey": s.FTPublicKeyHex(),
 			"allPaused":   s.accounts.IsAllPaused(),
 			"accounts":    s.accounts.ListAccounts(),
 		})
@@ -322,6 +364,8 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 			"publicKey":   s.PublicKeyHex(),
 			"hcDomain":    s.HCDomain(),
 			"hcPublicKey": s.HCPublicKeyHex(),
+			"ftDomain":    s.FTDomain(),
+			"ftPublicKey": s.FTPublicKeyHex(),
 			"account":     view,
 		})
 	case http.MethodDelete:
@@ -364,6 +408,8 @@ func (s *Server) handleAPIAccountItem(w http.ResponseWriter, r *http.Request) {
 				"publicKey":   s.PublicKeyHex(),
 				"hcDomain":    s.HCDomain(),
 				"hcPublicKey": s.HCPublicKeyHex(),
+				"ftDomain":    s.FTDomain(),
+				"ftPublicKey": s.FTPublicKeyHex(),
 				"account":     view,
 			})
 		case http.MethodDelete:

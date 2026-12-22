@@ -29,6 +29,9 @@ type Config struct {
 	HCSubdomain   string `json:"hcSubdomain,omitempty"`
 	HCRelayTarget string `json:"hcRelayTarget,omitempty"`
 	HCVlessListen string `json:"hcVlessListen,omitempty"`
+	FTSubdomain   string `json:"ftSubdomain,omitempty"`
+	FTRelayTarget string `json:"ftRelayTarget,omitempty"`
+	FTVlessListen string `json:"ftVlessListen,omitempty"`
 	MaxUDP       int    `json:"maxUDP"`
 	Window       int    `json:"window"`
 	MaxSessions  int    `json:"maxSessions"`
@@ -91,6 +94,12 @@ func (c *Config) Defaults() {
 	c.HCVlessListen = strings.TrimSpace(c.HCVlessListen)
 	if c.HCRelayTarget != "" && c.HCSubdomain == "" {
 		c.HCSubdomain = "hc"
+	}
+	c.FTSubdomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.FTSubdomain), "."))
+	c.FTRelayTarget = strings.TrimSpace(c.FTRelayTarget)
+	c.FTVlessListen = strings.TrimSpace(c.FTVlessListen)
+	if c.FTRelayTarget != "" && c.FTSubdomain == "" {
+		c.FTSubdomain = "1ft"
 	}
 }
 
@@ -210,6 +219,48 @@ func (c Config) Validate() error {
 			return errors.New("invalid hcVlessListen port")
 		}
 	}
+	if c.FTSubdomain != "" {
+		if strings.Contains(c.FTSubdomain, ".") || len(c.FTSubdomain) > 63 || c.FTSubdomain[0] == '-' || c.FTSubdomain[len(c.FTSubdomain)-1] == '-' {
+			return errors.New("ftSubdomain must be a single valid DNS label")
+		}
+		for _, ch := range c.FTSubdomain {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return errors.New("ftSubdomain must use ASCII letters, digits, or hyphen")
+			}
+		}
+		if c.FTSubdomain == "dx" {
+			return errors.New("ftSubdomain cannot be dx (reserved for DeemXray)")
+		}
+		if c.HCSubdomain != "" && c.FTSubdomain == c.HCSubdomain {
+			return errors.New("ftSubdomain must differ from hcSubdomain")
+		}
+	}
+	if c.FTRelayTarget != "" {
+		ftHost, ftPort, e := net.SplitHostPort(c.FTRelayTarget)
+		ftIP := net.ParseIP(ftHost)
+		if e != nil || ftIP == nil || ftIP.To4() == nil {
+			return errors.New("ftRelayTarget must be an IPv4 address and port")
+		}
+		if pNum, e := net.LookupPort("udp", ftPort); e != nil || pNum < 1 || pNum > 65535 {
+			return errors.New("invalid ftRelayTarget port")
+		}
+		if c.FTRelayTarget == c.Listen || c.FTRelayTarget == c.AltListen || (c.HCRelayTarget != "" && c.FTRelayTarget == c.HCRelayTarget) {
+			return errors.New("ftRelayTarget must differ from listen, altListen, and hcRelayTarget")
+		}
+	}
+	if c.FTVlessListen != "" {
+		vlHost, vlPort, e := net.SplitHostPort(c.FTVlessListen)
+		vlIP := net.ParseIP(vlHost)
+		if e != nil || vlIP == nil || !vlIP.IsLoopback() {
+			return errors.New("ftVlessListen must be a loopback IP address and port")
+		}
+		if _, e = net.LookupPort("tcp", vlPort); e != nil {
+			return errors.New("invalid ftVlessListen port")
+		}
+		if c.HCVlessListen != "" && c.FTVlessListen == c.HCVlessListen && vlPort != "0" {
+			return errors.New("ftVlessListen must differ from hcVlessListen")
+		}
+	}
 	if c.MaxUDP < 1232 || c.MaxUDP > 4096 {
 		return errors.New("maxUDP must be 1232..4096")
 	}
@@ -265,6 +316,10 @@ func (c Config) Summary() string {
 	if c.HCRelayTarget != "" {
 		hc = fmt.Sprintf("%s.%s->%s", c.HCSubdomain, c.Domain, c.HCRelayTarget)
 	}
-	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, hc=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
-		mode, pk, c.Listen, c.AltListen, api, hc, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
+	ft := "off"
+	if c.FTRelayTarget != "" {
+		ft = fmt.Sprintf("%s.%s->%s", c.FTSubdomain, c.Domain, c.FTRelayTarget)
+	}
+	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, hc=%s, 1ft=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
+		mode, pk, c.Listen, c.AltListen, api, hc, ft, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
 }

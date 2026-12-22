@@ -100,6 +100,10 @@ func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID 
 }
 
 func (s *Server) handleVLESSConn(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
+	s.handleVLESSConnWithCounter(stream, sess, clientID, p, authenticate, &s.stats.hcLocalOK)
+}
+
+func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func(), localCounter *atomic.Int64) {
 	defer stream.Close()
 	if sess == nil {
 		defer s.accounts.ReleaseLocalConn(stream)
@@ -169,8 +173,8 @@ func (s *Server) handleVLESSConn(stream net.Conn, sess *smux.Session, clientID t
 			authenticate()
 		}
 		s.stats.authOK.Add(1)
-		if sess == nil {
-			s.stats.hcLocalOK.Add(1)
+		if sess == nil && localCounter != nil {
+			localCounter.Add(1)
 		}
 		s.stats.mux.Add(1)
 		if _, e := rw.Write([]byte{0, 0}); e != nil {
@@ -243,8 +247,8 @@ func (s *Server) handleVLESSConn(stream net.Conn, sess *smux.Session, clientID t
 		authenticate()
 	}
 	s.stats.authOK.Add(1)
-	if sess == nil {
-		s.stats.hcLocalOK.Add(1)
+	if sess == nil && localCounter != nil {
+		localCounter.Add(1)
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 	defer cancel()

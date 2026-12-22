@@ -153,6 +153,17 @@ type RuntimeTuningView struct {
 	HCMTU           int    `json:"hcMTU"`
 }
 
+type OneFTTuningView struct {
+	Preset        string `json:"preset"`
+	MTU           int    `json:"mtu"`
+	RecordQueue   int    `json:"recordQueue"`
+	KCPWindow     int    `json:"kcpWindow"`
+	KCPInterval   int    `json:"kcpInterval"`
+	KCPAckNoDelay bool   `json:"kcpAckNoDelay"`
+	UDPRcvBuf     int    `json:"udpRcvBuf"`
+	AppLock       bool   `json:"appLock"`
+}
+
 type PendingAction struct {
 	Kind         string
 	TargetID     int64
@@ -243,7 +254,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.3-hybrid (v4.1 Stable Core + HC v4.7 + Kernel Ideal Default + Multi-Server HTTPS + Firewall Whitelist + Restart/Stats/MyVPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.4-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel Standalone sc-fast22 + Kernel Ideal Default + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
@@ -776,6 +787,44 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.clearPending(admin.ID)
 		b.answerCallback(cbID, "Menyimpan Custom MTU HC...")
 		b.applyAdminHCTuning(chatID, msgID, admin.ID, map[string]any{"hcMTUMode": "custom", "hcMTU": val})
+
+	case data == "a:tune:1ft":
+		b.answerCallback(cbID, "")
+		b.showAdmin1FTTuning(chatID, msgID, admin.ID, "")
+
+	case data == "a:tune:1ft:reset":
+		b.answerCallback(cbID, "Mereset 1FTunnel ke default sc-fast22...")
+		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{"reset": true})
+
+	case strings.HasPrefix(data, "a:tune:1ft:p:"):
+		preset := strings.TrimPrefix(data, "a:tune:1ft:p:")
+		b.answerCallback(cbID, "Menerapkan preset 1FTunnel...")
+		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{"preset": preset})
+
+	case strings.HasPrefix(data, "a:tune:1ft:applock:"):
+		en := strings.TrimPrefix(data, "a:tune:1ft:applock:") == "1"
+		b.answerCallback(cbID, "Mengubah App Lock 1FTunnel...")
+		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{"appLock": en})
+
+	case strings.HasPrefix(data, "a:tune:1ft:e:"):
+		field := strings.TrimPrefix(data, "a:tune:1ft:e:")
+		b.answerCallback(cbID, "")
+		b.promptAdmin1FTTuningField(chatID, msgID, admin.ID, field)
+
+	case strings.HasPrefix(data, "a:tune:1ft:set:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "a:tune:1ft:set:"), ":", 2)
+		if len(parts) != 2 {
+			b.answerCallback(cbID, "Parameter 1FTunnel tidak valid")
+			return
+		}
+		val, err := strconv.Atoi(parts[1])
+		if err != nil {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Menyimpan setelan 1FTunnel...")
+		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{parts[0]: val})
 
 	case data == "a:tune:kernel":
 		b.answerCallback(cbID, "Membaca setelan kernel live...")

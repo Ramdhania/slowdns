@@ -296,6 +296,7 @@ type nodeProbeResult struct {
 	Domain         string
 	Nameserver     string
 	HCDomain       string
+	FTDomain       string
 	MaxSessions    int
 	TotalAccounts  int64
 	ActiveAccounts int64
@@ -312,6 +313,7 @@ func (b *Bot) probeNode(node ServerNode) nodeProbeResult {
 		Domain         string `json:"domain"`
 		Nameserver     string `json:"nameserver"`
 		HCDomain       string `json:"hcDomain"`
+		FTDomain       string `json:"ftDomain"`
 		MaxSessions    int    `json:"maxSessions"`
 		TotalAccounts  int64  `json:"totalAccounts"`
 		ActiveAccounts int64  `json:"activeAccounts"`
@@ -328,6 +330,7 @@ func (b *Bot) probeNode(node ServerNode) nodeProbeResult {
 	res.Domain = st.Domain
 	res.Nameserver = st.Nameserver
 	res.HCDomain = st.HCDomain
+	res.FTDomain = st.FTDomain
 	res.MaxSessions = st.MaxSessions
 	res.TotalAccounts = st.TotalAccounts
 	res.ActiveAccounts = st.ActiveAccounts
@@ -535,6 +538,10 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 	if p.HCDomain != "" {
 		hcLine = "<code>" + html.EscapeString(p.HCDomain) + "</code>"
 	}
+	ftLine := "⚪ Nonaktif"
+	if p.FTDomain != "" {
+		ftLine = "<code>" + html.EscapeString(p.FTDomain) + "</code>"
+	}
 	domLine := p.Domain
 	if domLine == "" {
 		domLine = "-"
@@ -560,6 +567,7 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 			"• 🌍 Domain : <code>%s</code>\n"+
 			"• 🧭 Nameserver : <code>%s</code>\n"+
 			"• 📱 HC Relay : %s\n"+
+			"• 🚀 1FT Relay : %s\n"+
 			"• 🔑 Akun VPN : <b>%d aktif</b> / %d total\n"+
 			"• ⚡ Sesi Online : <b>%d</b> / %d",
 		noticeBlock,
@@ -571,6 +579,7 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 		html.EscapeString(domLine),
 		html.EscapeString(nsLine),
 		hcLine,
+		ftLine,
 		p.ActiveAccounts, p.TotalAccounts,
 		p.OnlineSessions, p.MaxSessions,
 	)

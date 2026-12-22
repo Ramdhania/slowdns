@@ -40,6 +40,10 @@ type PersistedStats struct {
 	HCRelayAnswers       int64  `json:"hcRelayAnswers"`
 	HCRelayDrops         int64  `json:"hcRelayDrops"`
 	HCLocalStreams       int64  `json:"hcLocalStreams"`
+	FTRelayQueries       int64  `json:"ftRelayQueries"`
+	FTRelayAnswers       int64  `json:"ftRelayAnswers"`
+	FTRelayDrops         int64  `json:"ftRelayDrops"`
+	FTLocalStreams       int64  `json:"ftLocalStreams"`
 	ResetAt              string `json:"resetAt,omitempty"`
 	UpdatedAt            string `json:"updatedAt,omitempty"`
 }
@@ -108,6 +112,30 @@ func (s *Server) hcRelayTotalDrops() int64 {
 	return clampNonNeg(v)
 }
 
+func (s *Server) ftRelayTotalQueries() int64 {
+	v := s.ftStatsOffset.queries.Load()
+	if s.ftRelay != nil {
+		v += s.ftRelay.queries.Load()
+	}
+	return clampNonNeg(v)
+}
+
+func (s *Server) ftRelayTotalAnswers() int64 {
+	v := s.ftStatsOffset.answers.Load()
+	if s.ftRelay != nil {
+		v += s.ftRelay.answers.Load()
+	}
+	return clampNonNeg(v)
+}
+
+func (s *Server) ftRelayTotalDrops() int64 {
+	v := s.ftStatsOffset.drops.Load()
+	if s.ftRelay != nil {
+		v += s.ftRelay.drops.Load()
+	}
+	return clampNonNeg(v)
+}
+
 func (s *Server) collectPersistedStatsLocked() PersistedStats {
 	var qDrops int64
 	if s.hub != nil {
@@ -146,6 +174,10 @@ func (s *Server) collectPersistedStatsLocked() PersistedStats {
 		HCRelayAnswers:       s.hcRelayTotalAnswers(),
 		HCRelayDrops:         s.hcRelayTotalDrops(),
 		HCLocalStreams:       clampNonNeg(s.stats.hcLocalOK.Load()),
+		FTRelayQueries:       s.ftRelayTotalQueries(),
+		FTRelayAnswers:       s.ftRelayTotalAnswers(),
+		FTRelayDrops:         s.ftRelayTotalDrops(),
+		FTLocalStreams:       clampNonNeg(s.stats.ftLocalOK.Load()),
 		ResetAt:              resetAt,
 	}
 }
@@ -198,6 +230,10 @@ func (s *Server) loadPersistedStats() {
 	s.hcStatsOffset.queries.Store(clampNonNeg(ps.HCRelayQueries))
 	s.hcStatsOffset.answers.Store(clampNonNeg(ps.HCRelayAnswers))
 	s.hcStatsOffset.drops.Store(clampNonNeg(ps.HCRelayDrops))
+	s.stats.ftLocalOK.Store(clampNonNeg(ps.FTLocalStreams))
+	s.ftStatsOffset.queries.Store(clampNonNeg(ps.FTRelayQueries))
+	s.ftStatsOffset.answers.Store(clampNonNeg(ps.FTRelayAnswers))
+	s.ftStatsOffset.drops.Store(clampNonNeg(ps.FTRelayDrops))
 
 	s.statsStore.resetAt = strings.TrimSpace(ps.ResetAt)
 	s.statsStore.lastSaved = s.collectPersistedStatsLocked().withoutTimestamps()
@@ -285,6 +321,16 @@ func (s *Server) ResetStats() error {
 		s.hcStatsOffset.queries.Store(0)
 		s.hcStatsOffset.answers.Store(0)
 		s.hcStatsOffset.drops.Store(0)
+	}
+	s.stats.ftLocalOK.Store(0)
+	if s.ftRelay != nil {
+		s.ftStatsOffset.queries.Store(-s.ftRelay.queries.Load())
+		s.ftStatsOffset.answers.Store(-s.ftRelay.answers.Load())
+		s.ftStatsOffset.drops.Store(-s.ftRelay.drops.Load())
+	} else {
+		s.ftStatsOffset.queries.Store(0)
+		s.ftStatsOffset.answers.Store(0)
+		s.ftStatsOffset.drops.Store(0)
 	}
 
 	if s.statsStore == nil {

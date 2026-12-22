@@ -63,6 +63,8 @@ try:
         print(json.dumps(req("POST", "/api/status/reset"), indent=2))
     elif action == "tuning":
         print(json.dumps(req("GET", "/api/tuning"), indent=2))
+    elif action == "1ft-tuning":
+        print(json.dumps(req("GET", "/api/system/1ft"), indent=2))
     elif action == "vps":
         print(json.dumps(req("GET", "/api/system/vps"), indent=2))
     elif action == "kernel":
@@ -164,6 +166,9 @@ case "${1:-status}" in
   if [[ -f /etc/systemd/system/dns-vless-hc.service && ! -f /etc/dns-vless-server/hc/.disabled ]] || systemctl is-active --quiet dns-vless-hc.service 2>/dev/null; then
    systemctl restart dns-vless-hc.service
   fi
+  if [[ -f /etc/systemd/system/dns-vless-1ft.service && ! -f /etc/dns-vless-server/1ft/.disabled ]] || systemctl is-active --quiet dns-vless-1ft.service 2>/dev/null; then
+   systemctl restart dns-vless-1ft.service
+  fi
   sleep 1; systemctl is-active "$SERVICE"
   ;;
  pubkey) "$BIN" -config "$CONFIG" -pubkey ;;
@@ -183,6 +188,16 @@ case "${1:-status}" in
    /usr/local/bin/dns-vless-hc "$HC_ACT" "$@"
   else
    echo "Script HC Relay belum terpasang. Jalankan: sudo dns-vlessctl update" >&2
+   exit 1
+  fi
+  ;;
+ 1ft-install|1ft-status|1ft-pubkey|1ft-uninstall)
+  FT_ACT="${1#1ft-}"
+  shift || true
+  if [[ -x /usr/local/bin/dns-vless-1ft ]]; then
+   /usr/local/bin/dns-vless-1ft "$FT_ACT" "$@"
+  else
+   echo "Script 1FTunnel Relay belum terpasang. Jalankan: sudo dns-vlessctl update" >&2
    exit 1
   fi
   ;;
@@ -211,7 +226,7 @@ case "${1:-status}" in
     ;;
   esac
   ;;
- stats|stats-reset|vps|kernel|tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+ stats|stats-reset|vps|kernel|tuning|1ft-tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
  join-code)
@@ -371,6 +386,7 @@ Pakai: dns-vlessctl <perintah>
            user-enable <nama|uuid> | user-disable <nama|uuid>
            user-kick <nama|uuid> | user-del <nama|uuid>
   HC     : hc-install [path_slowdns] | hc-status | hc-pubkey | hc-uninstall
+  1FT    : 1ft-install [path_bin] | 1ft-status | 1ft-pubkey | 1ft-tuning | 1ft-uninstall
   Node   : join-code | node-enable <ip_master> | node-allow <ip_master>
   Bot    : bot-status | bot-restart | bot-log
 EOF

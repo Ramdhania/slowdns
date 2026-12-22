@@ -31,6 +31,7 @@ SERVICE_RESTART_BIN=/usr/local/bin/dns-vless-restart-services
 NODE_FW_BIN=/usr/local/bin/dns-vless-node-fw
 SSL_BIN=/usr/local/bin/dns-vless-ssl
 HC_BIN=/usr/local/bin/dns-vless-hc
+FT_BIN=/usr/local/bin/dns-vless-1ft
 
 fail() { echo "GAGAL: $*" >&2; exit 1; }
 
@@ -499,7 +500,7 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/kernel.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/1ft.env" "$CONFIG_DIR/kernel.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -522,6 +523,9 @@ install -o root -g root -m 755 "$TMP/src/server/notrack.sh" "$NOTRACK_BIN"
 install -o root -g root -m 755 "$TMP/src/server/setup-ssl.sh" "$SSL_BIN"
 if [[ -f "$TMP/src/server/setup-hc.sh" ]]; then
   install -o root -g root -m 755 "$TMP/src/server/setup-hc.sh" "$HC_BIN"
+fi
+if [[ -f "$TMP/src/server/setup-1ft.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/setup-1ft.sh" "$FT_BIN"
 fi
 if [[ -f "$TMP/src/server/vps-reboot.sh" ]]; then
   install -o root -g root -m 755 "$TMP/src/server/vps-reboot.sh" "$REBOOT_BIN"
@@ -762,6 +766,21 @@ elif systemctl is-active --quiet dns-vless-hc.service 2>/dev/null; then
   HC_ACTIVE=1
 fi
 
+# Pemasangan otomatis 1FTunnel SlowDNS Relay standalone (sc-fast22, loopback terisolasi) untuk amd64 & arm64
+FT_ACTIVE=0
+FT_SRC_BIN="$TMP/src/server/bin/1ft-slowdns-${ARCH}"
+if [[ -f "$FT_SRC_BIN" && -x "$FT_BIN" && ! -f "$CONFIG_DIR/1ft/.disabled" ]]; then
+  echo ""
+  echo "==> Memasang & mengaktifkan 1FTunnel SlowDNS Relay (1ft.$TUNNEL -> 127.0.0.1:5354 -> 127.0.0.1:10081)..."
+  if "$FT_BIN" install "$FT_SRC_BIN"; then
+    FT_ACTIVE=1
+  else
+    echo "==> 1FTunnel Relay dilewati sementara (server utama & HC tetap aktif normal)."
+  fi
+elif systemctl is-active --quiet dns-vless-1ft.service 2>/dev/null; then
+  FT_ACTIVE=1
+fi
+
 printf '\n============================================================\n'
 if [[ "$IS_UPGRADE" == "1" ]]; then
   printf 'UPDATE SERVER & BOT DNS-VLESS SELESAI (DATA TETAP AMAN)!\n'
@@ -796,6 +815,14 @@ if [[ "$HC_ACTIVE" == "1" ]]; then
   printf 'HC Relay     : AKTIF (NS: hc.%s)\n' "$TUNNEL"
   if [[ -n "$HC_PUBKEY" ]]; then
     printf 'HC PubKey    : %s\n' "$HC_PUBKEY"
+  fi
+fi
+
+if [[ "$FT_ACTIVE" == "1" ]]; then
+  FT_PUBKEY=$("$FT_BIN" pubkey 2>/dev/null || true)
+  printf '1FT Relay    : AKTIF (NS: 1ft.%s)\n' "$TUNNEL"
+  if [[ -n "$FT_PUBKEY" ]]; then
+    printf '1FT PubKey   : %s\n' "$FT_PUBKEY"
   fi
 fi
 

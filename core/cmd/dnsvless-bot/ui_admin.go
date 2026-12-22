@@ -847,6 +847,8 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string)
 		PublicKey      string           `json:"publicKey"`
 		HCDomain       string           `json:"hcDomain"`
 		HCPublicKey    string           `json:"hcPublicKey"`
+		FTDomain       string           `json:"ftDomain"`
+		FTPublicKey    string           `json:"ftPublicKey"`
 		MaxSessions    int              `json:"maxSessions"`
 		TotalAccounts  int64            `json:"totalAccounts"`
 		ActiveAccounts int64            `json:"activeAccounts"`
@@ -918,11 +920,16 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string)
 		resp.Stats["authenticatedStreams"], resp.Stats["authFailed"],
 		resp.Stats["limitRejected"], resp.Stats["quotaExceeded"],
 		func() string {
-			if resp.HCDomain == "" {
-				return ""
+			var out strings.Builder
+			if resp.HCDomain != "" {
+				out.WriteString(fmt.Sprintf("\n• 📱 HC Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
+					html.EscapeString(resp.HCDomain), resp.Stats["hcRelayQueries"], resp.Stats["hcRelayAnswers"], resp.Stats["hcRelayDrops"]))
 			}
-			return fmt.Sprintf("\n• 📱 HC Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
-				html.EscapeString(resp.HCDomain), resp.Stats["hcRelayQueries"], resp.Stats["hcRelayAnswers"], resp.Stats["hcRelayDrops"])
+			if resp.FTDomain != "" {
+				out.WriteString(fmt.Sprintf("\n• 🚀 1FT Relay (<code>%s</code>) : Q <b>%d</b> | Ans <b>%d</b> | Drop <b>%d</b>",
+					html.EscapeString(resp.FTDomain), resp.Stats["ftRelayQueries"], resp.Stats["ftRelayAnswers"], resp.Stats["ftRelayDrops"]))
+			}
+			return out.String()
 		}(),
 		persistLine,
 	)
@@ -1005,6 +1012,8 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 	var resp struct {
 		Tuning          RuntimeTuningView `json:"tuning"`
 		HCEnabled       bool              `json:"hcEnabled"`
+		FTEnabled       bool              `json:"ftEnabled"`
+		FTTuning        OneFTTuningView   `json:"ftTuning"`
 		LiveKCPSessions int               `json:"liveKCPSessions"`
 		Kernel          KernelStatusView  `json:"kernel"`
 	}
@@ -1057,6 +1066,16 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 		maxBtn = "✅ Max Speed"
 	}
 
+	ftLine := "⚪ Nonaktif"
+	ftBtnLabel := "🚀 Tuning 1FTunnel (sc-fast22)"
+	if resp.FTEnabled {
+		ftLine = format1FTBadge(resp.FTTuning)
+		lockTag := "Lock OFF"
+		if resp.FTTuning.AppLock {
+			lockTag = "Lock ON"
+		}
+		ftBtnLabel = fmt.Sprintf("🚀 Tuning 1FTunnel (MTU %d • %s)", resp.FTTuning.MTU, lockTag)
+	}
 	kernelLine := formatKernelBadge(resp.Kernel)
 	kernelBtnLabel := formatKernelButtonLabel(resp.Kernel)
 
@@ -1066,6 +1085,7 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			"• 🎯 Preset Utama : <b>%s</b>\n"+
 			"• ⚡ Sesi KCP Live : <b>%d sesi</b>\n"+
 			"• 📱 HTTP Custom : %s\n"+
+			"• 🚀 1FTunnel : %s\n"+
 			"• 🧬 Kernel Sysctl : %s\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"📡 <b>Server Utama (MaxDNS / DeemXray / DnsVlessL • Engine v4.1)</b>\n"+
@@ -1075,14 +1095,15 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			"• KCP Interval : <b>%d ms</b>\n"+
 			"• Congestion Ctrl : <b>%s</b>\n"+
 			"• smux Frame : <b>%d B</b>\n"+
-			"<i>Perubahan Server Utama berlaku live tanpa restart &amp; tidak menyentuh HTTP Custom.</i>\n"+
+			"<i>Perubahan Server Utama berlaku live tanpa restart &amp; tidak menyentuh HC maupun 1FTunnel.</i>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"Pilih preset, ubah parameter Server Utama, atur <b>Mode &amp; MTU HC</b>, atau pilih <b>Kernel Sysctl</b>:",
+			"Pilih preset, ubah parameter Server Utama, atur <b>HC</b>, <b>1FTunnel</b>, atau <b>Kernel Sysctl</b>:",
 		noticeBlock,
 		html.EscapeString(srv.Name),
 		formatTuningPresetLabel(t.Preset),
 		resp.LiveKCPSessions,
 		hcLine,
+		ftLine,
 		kernelLine,
 		t.UDPCap,
 		t.KCPWindow,
@@ -1101,6 +1122,9 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			},
 			{
 				{Text: hcBtnLabel, CallbackData: "a:tune:hc"},
+			},
+			{
+				{Text: ftBtnLabel, CallbackData: "a:tune:1ft"},
 			},
 			{
 				{Text: kernelBtnLabel, CallbackData: "a:tune:kernel"},
@@ -1238,6 +1262,207 @@ func (b *Bot) applyAdminHCTuning(chatID, msgID int64, adminID int64, payload map
 		}
 	}
 	b.showAdminHCTuning(chatID, msgID, adminID, notice)
+}
+
+func format1FTBadge(t OneFTTuningView) string {
+	lockTxt := "Lock OFF"
+	if t.AppLock {
+		lockTxt = "🔒 Lock ON"
+	}
+	mtu := t.MTU
+	if mtu <= 0 {
+		mtu = 1232
+	}
+	win := t.KCPWindow
+	if win <= 0 {
+		win = 2048
+	}
+	return fmt.Sprintf("🟢 sc-fast22 (<code>MTU %d • Win %d • %s</code>)", mtu, win, lockTxt)
+}
+
+func format1FTPresetLabel(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "stable":
+		return "🛡️ Stabil Seluler (MTU 1000 / Win 1024)"
+	case "balanced":
+		return "⚖️ Balanced (Default sc-fast22)"
+	case "maxspeed":
+		return "🚀 Max Speed (Win 4096 / Q 4096)"
+	default:
+		return "🎛 Custom"
+	}
+}
+
+func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	var resp struct {
+		FTEnabled   bool            `json:"ftEnabled"`
+		FTDomain    string          `json:"ftDomain"`
+		FTPublicKey string          `json:"ftPublicKey"`
+		Tuning      OneFTTuningView `json:"tuning"`
+	}
+	if err := b.callAdminAPI(adminID, http.MethodGet, "/api/system/1ft", nil, &resp); err != nil {
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan 1FTunnel:\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Tuning", CallbackData: "a:tune"}}}},
+		)
+		return
+	}
+
+	t := resp.Tuning
+	statusLine := "⚪ Nonaktif (pasang dengan: <code>sudo dns-vlessctl 1ft-install</code>)"
+	if resp.FTEnabled {
+		statusLine = fmt.Sprintf("🟢 Aktif (<code>%s</code>)", html.EscapeString(resp.FTDomain))
+	}
+	lockText := "⚪ MATI (Semua versi 1FTunnel)"
+	lockBtn := "🔓 App Lock: MATI (Klik untuk ON)"
+	lockCB := "a:tune:1ft:applock:1"
+	if t.AppLock {
+		lockText = "🔒 AKTIF (Khusus 1FTunnel 0.7.22+)"
+		lockBtn = "🔒 App Lock: AKTIF (Klik untuk OFF)"
+		lockCB = "a:tune:1ft:applock:0"
+	}
+	stBtn := "🛡️ Stabil"
+	balBtn := "⚖️ Balanced"
+	maxBtn := "🚀 Max Speed"
+	switch strings.ToLower(strings.TrimSpace(t.Preset)) {
+	case "stable":
+		stBtn = "✅ Stabil"
+	case "balanced":
+		balBtn = "✅ Balanced"
+	case "maxspeed":
+		maxBtn = "✅ Max Speed"
+	}
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	text := fmt.Sprintf(
+		"%s🚀 <b>TUNING 1FTUNNEL STANDALONE (sc-fast22)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 📡 Status Relay : %s\n"+
+			"• 🎯 Preset 1FT : <b>%s</b>\n"+
+			"• 📏 MTU DNS : <b>%d B</b> <i>(512–1400)</i>\n"+
+			"• 🪟 KCP Window : <b>%d</b> <i>(128–16384)</i>\n"+
+			"• 📦 Record Queue : <b>%d</b> <i>(100–8192)</i>\n"+
+			"• 🔁 KCP Interval : <b>%d ms</b>\n"+
+			"• 🔒 App Lock : <b>%s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<i>🔒 Isolasi Penuh: Perubahan di sini hanya me-restart <code>dns-vless-1ft</code> (±1 detik) dan <b>tidak pernah mengganggu Server Utama maupun HTTP Custom</b>.</i>",
+		noticeBlock,
+		statusLine,
+		format1FTPresetLabel(t.Preset),
+		t.MTU,
+		t.KCPWindow,
+		t.RecordQueue,
+		t.KCPInterval,
+		lockText,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: stBtn, CallbackData: "a:tune:1ft:p:stable"},
+				{Text: balBtn, CallbackData: "a:tune:1ft:p:balanced"},
+				{Text: maxBtn, CallbackData: "a:tune:1ft:p:maxspeed"},
+			},
+			{
+				{Text: fmt.Sprintf("📏 MTU (%d)", t.MTU), CallbackData: "a:tune:1ft:e:mtu"},
+				{Text: fmt.Sprintf("🪟 Window (%d)", t.KCPWindow), CallbackData: "a:tune:1ft:e:kcpWindow"},
+			},
+			{
+				{Text: fmt.Sprintf("📦 Queue (%d)", t.RecordQueue), CallbackData: "a:tune:1ft:e:recordQueue"},
+				{Text: "♻️ Reset Default", CallbackData: "a:tune:1ft:reset"},
+			},
+			{
+				{Text: lockBtn, CallbackData: lockCB},
+			},
+			{
+				{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"},
+				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdmin1FTTuning(chatID, msgID int64, adminID int64, payload map[string]any) {
+	var res struct {
+		Tuning          OneFTTuningView `json:"tuning"`
+		ReloadTriggered bool            `json:"reloadTriggered"`
+		FTEnabled       bool            `json:"ftEnabled"`
+	}
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/system/1ft", payload, &res); err != nil {
+		b.showAdmin1FTTuning(chatID, msgID, adminID, "❌ Gagal mengubah setelan 1FTunnel: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	var notice string
+	if !res.ReloadTriggered {
+		notice = "ℹ️ <b>Setelan 1FTunnel sudah pada nilai yang sama</b> (service tidak di-restart)."
+	} else if res.FTEnabled {
+		notice = "✅ <b>Setelan 1FTunnel disimpan ke <code>1ft.env</code>!</b> Auto-reload <code>dns-vless-1ft</code> ±1 detik (Utama &amp; HC tidak terganggu)."
+	} else {
+		notice = "✅ <b>Setelan 1FTunnel disimpan ke <code>1ft.env</code>.</b>"
+	}
+	b.showAdmin1FTTuning(chatID, msgID, adminID, notice)
+}
+
+func (b *Bot) promptAdmin1FTTuningField(chatID, msgID int64, adminID int64, field string) {
+	var title, desc string
+	var rows [][]tgButton
+	switch field {
+	case "mtu":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_mtu"})
+		title = "📏 UBAH MTU 1FTUNNEL"
+		desc = "Masukkan angka bulat <b>512 – 1400</b> untuk flag <code>-mtu</code> pada <code>dns-vless-1ft-bin</code>:\n\n" +
+			"• <code>1232</code> ⭐ : Default resmi sc-fast22 (speed &amp; stabilitas optimal).\n" +
+			"• <code>950 – 1000</code> : Alternatif jika resolver seluler membuang paket &gt;1050 B."
+		rows = [][]tgButton{
+			{
+				{Text: "950", CallbackData: "a:tune:1ft:set:mtu:950"},
+				{Text: "1000", CallbackData: "a:tune:1ft:set:mtu:1000"},
+				{Text: "1232 ⭐", CallbackData: "a:tune:1ft:set:mtu:1232"},
+			},
+		}
+	case "kcpWindow":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_kcpWindow"})
+		title = "🪟 UBAH KCP WINDOW 1FTUNNEL"
+		desc = "Mengatur <code>SLOWDNS_KCP_WINDOW</code> (rentang <b>128 – 16384</b>):\n\n" +
+			"• <code>1024</code> : Hemat RAM / anti-jitter.\n" +
+			"• <code>2048</code> ⭐ : Default resmi VPS 1–2 Core.\n" +
+			"• <code>3072 – 4096</code> : VPS 2–4 Core (speed tinggi)."
+		rows = [][]tgButton{
+			{
+				{Text: "1024", CallbackData: "a:tune:1ft:set:kcpWindow:1024"},
+				{Text: "2048 ⭐", CallbackData: "a:tune:1ft:set:kcpWindow:2048"},
+			},
+			{
+				{Text: "3072", CallbackData: "a:tune:1ft:set:kcpWindow:3072"},
+				{Text: "4096", CallbackData: "a:tune:1ft:set:kcpWindow:4096"},
+			},
+		}
+	case "recordQueue":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_recordQueue"})
+		title = "📦 UBAH RECORD QUEUE 1FTUNNEL"
+		desc = "Mengatur flag <code>-record-queue</code> (rentang <b>100 – 8192</b>):\n\n" +
+			"• <code>1024</code> : Ringan.\n" +
+			"• <code>2048</code> ⭐ : Default resmi sc-fast22.\n" +
+			"• <code>4096</code> : Untuk trafik padat banyak user."
+		rows = [][]tgButton{
+			{
+				{Text: "1024", CallbackData: "a:tune:1ft:set:recordQueue:1024"},
+				{Text: "2048 ⭐", CallbackData: "a:tune:1ft:set:recordQueue:2048"},
+				{Text: "4096", CallbackData: "a:tune:1ft:set:recordQueue:4096"},
+			},
+		}
+	default:
+		b.showAdmin1FTTuning(chatID, msgID, adminID, "")
+		return
+	}
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:tune:1ft"}})
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }
 
 func formatKernelBufferShort(b int64) string {
@@ -1442,7 +1667,13 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 		"  – <b>1100–1232:</b> Resolver longgar / Wi-Fi (speed max).\n" +
 		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel).\n\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"🧬 <b>3. KERNEL SYSCTL VPS (LIVE TANPA RESTART)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"🚀 <b>3. 1FTUNNEL STANDALONE (<code>dnstt sc-fast22</code>)</b>\n" +
+		"• ⚖️ <b>Balanced (Default ⭐):</b> <code>MTU 1232, Window 2048, Queue 2048, Interval 10ms</code>.\n" +
+		"• 🛡️ <b>Stabil Seluler:</b> <code>MTU 1000, Window 1024</code> bila resolver memotong paket &gt;1050 B.\n" +
+		"• 🔒 <b>App Lock:</b> Aktifkan (ON) jika semua user memakai 1FTunnel <code>0.7.22+</code> agar menolak klien lain.\n\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"🧬 <b>4. KERNEL SYSCTL VPS (LIVE TANPA RESTART)</b>\n" +
 		"• 🐧 <b>Default Ubuntu (Tanpa File sysctl):</b> <code>cubic, fq_codel, buffer 208 KB</code> — bawaan murni Ubuntu.\n" +
 		"• ⭐ <b>Setelan Ideal (Sweet Spot • Default):</b> <code>bbr, fq, default 208 KB / max 8 MB</code> — aktif otomatis saat instal &amp; update (TCP ringan 208 KB, UDP utama 1 MB, HC relay 4 MB).\n" +
 		"• 🔥 <b>Setelan Hard:</b> <code>bbr, fq, default 4 MB / max 16 MB</code> — profil agresif (bisa diganti kapan saja di Bot)."
@@ -2089,6 +2320,8 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
 		HCPublicKey string      `json:"hcPublicKey"`
+		FTDomain    string      `json:"ftDomain"`
+		FTPublicKey string      `json:"ftPublicKey"`
 		Account     AccountView `json:"account"`
 	}
 	accSrv := b.findAccountServer(adminID, uuid)
@@ -2149,6 +2382,10 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 				hcExtra += fmt.Sprintf("\n• PubKey HC: <code>%s</code>", html.EscapeString(resp.HCPublicKey))
 			}
 		}
+		if resp.FTDomain != "" && resp.FTPublicKey != "" {
+			ftURI := b.build1FTunnelURI(a, resp.FTDomain, resp.Nameserver, resp.FTPublicKey, 80)
+			hcExtra += fmt.Sprintf("\n\n🚀 <b>1FTunnel (WS :80):</b>\n<code>%s</code>", html.EscapeString(ftURI))
+		}
 		linkSection = fmt.Sprintf(
 			"⚡ <b>App MaxDNS (SPF :80):</b>\n<code>%s</code>%s\n\n"+
 				"🔗 <b>DeemXray &amp; DnsVlessL (%s):</b>\n<code>%s</code>",
@@ -2192,7 +2429,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 
 	rows := [][]tgButton{
 		{
-			{Text: "📱 Semua Mode Config (MaxDNS / HC / Deem)", CallbackData: "u:acc:" + a.UUID + ":MAX80"},
+			{Text: "📱 Semua Mode Config (MaxDNS / HC / 1FT / Deem)", CallbackData: "u:acc:" + a.UUID + ":MAX80"},
 		},
 		{
 			{Text: "➕ Tambah Kuota GB", CallbackData: "a:accgb:" + a.UUID},
@@ -2488,6 +2725,8 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
 		HCPublicKey string      `json:"hcPublicKey"`
+		FTDomain    string      `json:"ftDomain"`
+		FTPublicKey string      `json:"ftPublicKey"`
 		Account     AccountView `json:"account"`
 	}
 	srv := b.adminServer(admin.ID)
@@ -2526,7 +2765,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 	if resp.PublicKey == "" {
 		defaultMode = b.cfg.DefaultQType
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
 }
 
 func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64, adminID int64) {
@@ -3111,6 +3350,27 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 			return
 		}
 		b.showAdminServerDetail(chatID, 0, user.ID, act.TargetServerID, "✅ <b>Nama server berhasil diperbarui!</b>")
+
+	case "admin_tune_1ft_mtu", "admin_tune_1ft_kcpWindow", "admin_tune_1ft_recordQueue":
+		field := strings.TrimPrefix(act.Kind, "admin_tune_1ft_")
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		minV, maxV := 0, 0
+		switch field {
+		case "mtu":
+			minV, maxV = 512, 1400
+		case "kcpWindow":
+			minV, maxV = 128, 16384
+		case "recordQueue":
+			minV, maxV = 100, 8192
+		}
+		if err != nil || val < minV || val > maxV {
+			b.sendMessage(chatID,
+				fmt.Sprintf("⚠️ Nilai 1FTunnel tidak valid. Masukkan angka bulat antara <b>%d</b> sampai <b>%d</b>.", minV, maxV),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune:1ft"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdmin1FTTuning(chatID, 0, user.ID, map[string]any{field: val})
 
 	case "admin_tune_hcMTU":
 		val, err := strconv.Atoi(strings.TrimSpace(text))

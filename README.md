@@ -12,7 +12,7 @@ Server **SlowDNS / DNSTT Multi-Akun & Multi-Server** berbasis Go dengan dukungan
   * **Kontrol ON/OFF Server Khusus Bot Telegram:** Admin dapat menonaktifkan/mengaktifkan server mana saja (termasuk Server Utama) langsung dari menu **`🌐 Kelola Server`**. Saat OFF, tombol server di sisi User berubah menjadi **merah (`🔴`)** dan memunculkan notifikasi popup **`🔴 Server Full`** saat ditekan — sementara layanan VPN & akun yang sudah aktif di server tersebut **tetap berjalan normal seperti biasa**.
 * **Multi-Client Lengkap & Jalur HTTP Custom `v4.7` Murni:**
   * **App MaxDNS (Noise Public Key):** Port 80 (No-TLS) & Port 443 (TLS + WebSocket).
-  * **App 1FTunnel (`1FT2` / TXT / NULL / AAAA / A):** Path default `/vless?ed=2048`.
+  * **App 1FTunnel Standalone (`1ft.<domain>` — `dnstt sc-fast22`):** Relay loopback terisolasi penuh (`127.0.0.1:5354 -> 127.0.0.1:10081`, mendukung `amd64` & `arm64`, path `/vless?ed=2048`, dengan menu Tuning & App Lock terpisah di Bot tanpa menyentuh Server Utama maupun HC).
   * **App HTTP Custom (`hc.<domain>`):** Relay loopback terisolasi penuh (`v4.7` polos tanpa `-mtu` secara default, dengan opsi Dual-Mode Custom `-mtu` di menu Bot).
   * **App DeemXray & DnsVlessL (Mode 2):** Mendukung QTYPE `SPF`, `TXT`, `NULL`, `URI`, `CAA`, `DNSKEY`.
 * **Panel Monitoring & Tuning Terpusat (Bekerja di Master & Semua Node):**
@@ -43,6 +43,7 @@ Siapkan 3 hal berikut sebelum masuk ke VPS (**Ubuntu 22.04/24.04** atau **Debian
 | **VPS Master** *(contoh: SG Tencent)* | **`A`** | `dns.domainkamu.com` | `<IP_VPS_MASTER>` | **DNS Only (awan abu-abu)** |
 | **VPS Master** | **`NS`** | `dnstt.domainkamu.com` | `dns.domainkamu.com` | — |
 | **VPS Master** *(HTTP Custom)* | **`NS`** | `hc.dnstt.domainkamu.com` | `dns.domainkamu.com` | — |
+| **VPS Master** *(1FTunnel)* | **`NS`** | `1ft.dnstt.domainkamu.com` | `dns.domainkamu.com` | — |
 | **VPS Node 1** *(contoh: SG DO)* | **`A`** | `dns-sgdo.domainkamu.com` | `<IP_VPS_SGDO>` | **DNS Only (awan abu-abu)** |
 | **VPS Node 1** | **`NS`** | `dnstt-sgdo.domainkamu.com` | `dns-sgdo.domainkamu.com` | — |
 | **VPS Node 1** *(HTTP Custom)* | **`NS`** | `hc.dnstt-sgdo.domainkamu.com` | `dns-sgdo.domainkamu.com` | — |
@@ -181,7 +182,8 @@ Di **Panel Admin → `🌐 Kelola Server`**, setiap server (termasuk **`🏠 Ser
 | `sudo dns-vlessctl kernel [default\|ideal\|hard]` | Cek atau ubah profil Kernel Sysctl secara live |
 | `sudo dns-vlessctl tuning` / `tune <preset>` | Cek atau ubah preset live tuning (`lowping` / `balanced` / `maxspeed` / `reset`) |
 | `sudo dns-vlessctl restart` | Validasi config lalu restart `dns-vless-server` |
-| `sudo dns-vlessctl restart-all` | Validasi config lalu restart `dns-vless-server` & `dns-vless-hc` sekaligus |
+| `sudo dns-vlessctl restart-all` | Validasi config lalu restart `dns-vless-server`, `dns-vless-hc` & `dns-vless-1ft` sekaligus |
+| `sudo dns-vlessctl 1ft-status` / `1ft-pubkey` / `1ft-tuning` | Cek status, Public Key, atau setelan tuning 1FTunnel standalone |
 | `sudo dns-vlessctl ssl [--force]` | Pasang / perbarui SSL Let's Encrypt Port 443 |
 | `sudo dns-vlessctl pubkey` | Tampilkan Public Key server (Noise/MaxDNS) |
 | `sudo dns-vlessctl join-code` | Cetak 1 baris Join Code HTTPS Node (`DNSVLESS-NODE:...`) |

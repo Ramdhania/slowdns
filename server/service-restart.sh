@@ -49,3 +49,9 @@ if [[ -f /etc/systemd/system/dns-vless-hc.service && ! -f /etc/dns-vless-server/
   || systemctl is-enabled --quiet dns-vless-hc.service 2>/dev/null; then
   systemctl restart dns-vless-hc.service
 fi
+
+if [[ -f /etc/systemd/system/dns-vless-1ft.service && ! -f /etc/dns-vless-server/1ft/.disabled ]] \
+  || systemctl is-active --quiet dns-vless-1ft.service 2>/dev/null \
+  || systemctl is-enabled --quiet dns-vless-1ft.service 2>/dev/null; then
+  systemctl restart dns-vless-1ft.service
+fi

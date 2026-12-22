@@ -528,14 +528,7 @@ func (m *OneFTTuningManager) Update(patch OneFTTuningPatch) (updated OneFTTuning
 			lockVal = "on"
 		}
 		content := fmt.Sprintf(
-			"FT_MTU=%d
-FT_RECORD_QUEUE=%d
-FT_KCP_WINDOW=%d
-FT_KCP_INTERVAL=%d
-FT_KCP_ACK_NODELAY=%d
-FT_UDP_RCVBUF=%d
-FT_APP_LOCK=%s
-",
+			"FT_MTU=%d\nFT_RECORD_QUEUE=%d\nFT_KCP_WINDOW=%d\nFT_KCP_INTERVAL=%d\nFT_KCP_ACK_NODELAY=%d\nFT_UDP_RCVBUF=%d\nFT_APP_LOCK=%s\n",
 			next.MTU, next.RecordQueue, next.KCPWindow, next.KCPInterval, ackVal, next.UDPRcvBuf, lockVal,
 		)
 		if err := writeFileAtomic(m.envPath, []byte(content), 0o640); err != nil {
@@ -554,8 +547,7 @@ func readOneFTEnv(path string) (OneFTTuning, bool) {
 	}
 	t := DefaultOneFTTuning()
 	foundAny := false
-	for _, line := range strings.Split(string(raw), "
-") {
+	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue

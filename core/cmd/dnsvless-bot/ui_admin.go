@@ -1667,7 +1667,6 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 		"  – <b>1100–1232:</b> Resolver longgar / Wi-Fi (speed max).\n" +
 		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel).\n\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"🚀 <b>3. 1FTUNNEL STANDALONE (<code>dnstt sc-fast22</code>)</b>\n" +
 		"• ⚖️ <b>Balanced (Default ⭐):</b> <code>MTU 1232, Window 2048, Queue 2048, Interval 10ms</code>.\n" +
 		"• 🛡️ <b>Stabil Seluler:</b> <code>MTU 1000, Window 1024</code> bila resolver memotong paket &gt;1050 B.\n" +

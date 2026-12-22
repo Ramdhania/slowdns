@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	TuningSchemaVersion = 2 // v4.2-strict primary engine baseline
+	TuningSchemaVersion = 3 // v6.2.1 anti-bufferbloat (window=512, nc=0, 15ms/20ms, 450B MTU)
 
 	DefaultUDPCap          = 1232
-	DefaultKCPWindow       = 4096
-	DefaultPiggybackAckMs  = 0 // 0 = exact v4.2-strict 200us fast check (zero 10ms worker stall)
-	DefaultKCPIntervalMs   = 10
-	DefaultKCPNoCongestion = true
+	DefaultKCPWindow       = 512
+	DefaultPiggybackAckMs  = 0 // 0 = exact v4.2-strict 200us fast check (zero worker stall)
+	DefaultKCPIntervalMs   = 15
+	DefaultKCPNoCongestion = false // nc=0: KCP congestion control active (prevents queueDrops & high ping)
 	DefaultSmuxFrameSize   = 2048
 
 	HCMTUModePlain  = "plain"
@@ -103,10 +103,10 @@ func PresetRuntimeTuning(name string, currentHCMTUMode string, currentHCMTU int)
 			SchemaVersion:   TuningSchemaVersion,
 			Preset:          "lowping",
 			UDPCap:          1024,
-			KCPWindow:       1024,
+			KCPWindow:       256,
 			PiggybackAckMs:  0,
-			KCPIntervalMs:   10,
-			KCPNoCongestion: true,
+			KCPIntervalMs:   15,
+			KCPNoCongestion: false,
 			SmuxFrameSize:   2048,
 			HCMTUMode:       mode,
 			HCMTU:           currentHCMTU,
@@ -121,7 +121,7 @@ func PresetRuntimeTuning(name string, currentHCMTUMode string, currentHCMTU int)
 			SchemaVersion:   TuningSchemaVersion,
 			Preset:          "maxspeed",
 			UDPCap:          1232,
-			KCPWindow:       8192,
+			KCPWindow:       1024,
 			PiggybackAckMs:  0,
 			KCPIntervalMs:   10,
 			KCPNoCongestion: true,

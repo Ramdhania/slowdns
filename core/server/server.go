@@ -370,10 +370,16 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 		if win <= 0 || win > rt.KCPWindow {
 			win = rt.KCPWindow
 		}
-		if item.peer != nil && item.peer.isNoise.Load() && win > 4096 {
-			win = 4096
+		interval := rt.KCPIntervalMs
+		if item.peer != nil && item.peer.isNoise.Load() {
+			if win > 4096 {
+				win = 4096
+			}
+		} else if interval < 20 {
+			// Keep Plain Mode 2 (DeemXray / DnsVlessLite) synced with 20ms client tick.
+			interval = 20
 		}
-		item.conn.SetNoDelay(1, rt.KCPIntervalMs, 2, nc)
+		item.conn.SetNoDelay(1, interval, 2, nc)
 		item.conn.SetACKNoDelay(true)
 		item.conn.SetWindowSize(win, win)
 		if item.peer != nil && item.peer.authenticated.Load() {
@@ -824,6 +830,9 @@ func (s *Server) acceptKCP() {
 		conn.SetWindowSize(initWin, initWin)
 		conn.SetACKNoDelay(true)
 		initMTU := s.cfg.MTU()
+		if s.cfg.MaxUDP <= 1232 && initMTU > 450 {
+			initMTU = 450
+		}
 		if !conn.SetMtu(initMTU) {
 			conn.Close()
 			<-s.sessionSlots
@@ -896,12 +905,17 @@ func (s *Server) acceptKCP() {
 				if plainWin > rt.KCPWindow {
 					plainWin = rt.KCPWindow
 				}
-				conn.SetNoDelay(1, rt.KCPIntervalMs, 2, nc)
+				plainInterval := rt.KCPIntervalMs
+				if plainInterval < 20 {
+					// Sync with DnsVlessLite/DeemXray 20ms KCP interval to avoid premature retransmit storms.
+					plainInterval = 20
+				}
+				conn.SetNoDelay(1, plainInterval, 2, nc)
 				conn.SetACKNoDelay(true)
 				conn.SetWindowSize(plainWin, plainWin)
 			}
-			// Exact v4.2-strict MTU logic: keep full 480B MTU on 1232B resolvers; only reduce
-			// if resolver EDNS0 budget or admin UDP Cap forces safeMTU < cfg.MTU().
+			// Optimal 450B SPF MTU on 1232B resolvers: packs 2 segments cleanly on both
+			// short polls (1007B < 1050B mobile limit) and max dx. QNAMEs (1197B <= 1232B).
 			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
 			if targetMTU < initMTU && conn.SetMtu(targetMTU) {
 				p.kcpMTU.Store(int32(targetMTU))
@@ -912,14 +926,16 @@ func (s *Server) acceptKCP() {
 			cfg.KeepAliveInterval = 10 * time.Second
 			cfg.KeepAliveTimeout = 45 * time.Second
 			if isNoise {
-				// Exact v4.2-strict Noise smux settings (default 2 KB frames, 4 MB recv, 256 KB stream).
+				// Noise (MaxDNS): 2 KB smux frames interleave ping/ACK smoothly during download.
 				cfg.MaxFrameSize = rt.SmuxFrameSize
 				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
 				cfg.MaxStreamBuffer = 256 * 1024
 			} else {
-				// Exact v4.2-strict Plain Mode 2 (DeemXray / DnsVlessLite) smux settings.
-				cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-				cfg.MaxStreamBuffer = 1024 * 1024
+				// Plain Mode 2 (DeemXray / DnsVlessLite): 4 KB frames eliminate 32 KB HoL blocking
+				// so download throughput stays high while preserving low ping.
+				cfg.MaxFrameSize = 4096
+				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+				cfg.MaxStreamBuffer = 512 * 1024
 			}
 			session, e := smux.Server(sessionConn, cfg)
 			if e != nil {
@@ -1013,6 +1029,10 @@ func (s *Server) acceptKCP() {
 // 1232B configs) unless the peer's EDNS0 budget or an explicit admin udpCap (<1232)
 // leaves less than cfg.MTU() + 320 bytes.
 func safeV42KCPMTU(peerBudget, maxUDP, udpCap, cfgMTU int) int {
+	baseMTU := cfgMTU
+	if maxUDP <= 1232 && baseMTU > 450 {
+		baseMTU = 450
+	}
 	eff := peerBudget
 	if eff <= 0 {
 		eff = maxUDP
@@ -1024,8 +1044,8 @@ func safeV42KCPMTU(peerBudget, maxUDP, udpCap, cfgMTU int) int {
 	if safeMTU < 160 {
 		safeMTU = 160
 	}
-	if safeMTU < cfgMTU {
+	if safeMTU < baseMTU {
 		return safeMTU
 	}
-	return cfgMTU
+	return baseMTU
 }

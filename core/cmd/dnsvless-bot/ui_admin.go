@@ -1453,12 +1453,12 @@ func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
 	text := "♻️ <b>KONFIRMASI RESET SERVER UTAMA KE DEFAULT</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
-		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default v4.2-strict</b>:\n\n" +
-		"• 📡 Batas UDP Utama : <b>1232 B</b>\n" +
-		"• 🪟 KCP Window : <b>4096</b>\n" +
-		"• ⏱ Piggyback ACK : <b>0 ms (200µs v4.2)</b>\n" +
-		"• 🔁 KCP Interval : <b>10 ms</b>\n" +
-		"• 🚦 Congestion Ctrl : <b>Mati (nc=1)</b>\n" +
+		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default Balanced (v6.2.1)</b>:\n\n" +
+		"• 📡 Batas UDP Utama : <b>1232 B (MTU 450 B)</b>\n" +
+		"• 🪟 KCP Window : <b>512 (Anti-Bufferbloat)</b>\n" +
+		"• ⏱ Piggyback ACK : <b>0 ms (200µs)</b>\n" +
+		"• 🔁 KCP Interval : <b>15 ms (Noise) / 20 ms (Plain)</b>\n" +
+		"• 🚦 Congestion Ctrl : <b>Aktif (nc=0 • Anti-Drop)</b>\n" +
 		"• 📦 smux Frame : <b>2048 B (2 KB)</b>\n\n" +
 		"<i>Mode &amp; MTU HTTP Custom tidak akan diubah atau di-restart.</i>\n" +
 		"Lanjutkan reset Server Utama?"
@@ -1666,12 +1666,12 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 			"Pilih tombol cepat atau ketik angka 32–8192:"
 		rows = [][]tgButton{
 			{
-				{Text: "512", CallbackData: "a:tune:set:kcpWindow:512"},
-				{Text: "1024 (LowPing)", CallbackData: "a:tune:set:kcpWindow:1024"},
+				{Text: "256 (LowPing)", CallbackData: "a:tune:set:kcpWindow:256"},
+				{Text: "512 (Default ⭐)", CallbackData: "a:tune:set:kcpWindow:512"},
 			},
 			{
-				{Text: "4096 (Default v4.2)", CallbackData: "a:tune:set:kcpWindow:4096"},
-				{Text: "8192 (Max)", CallbackData: "a:tune:set:kcpWindow:8192"},
+				{Text: "1024 (MaxSpeed)", CallbackData: "a:tune:set:kcpWindow:1024"},
+				{Text: "4096 (Legacy v4.2)", CallbackData: "a:tune:set:kcpWindow:4096"},
 			},
 		}
 	case "piggybackAckMs":
@@ -1702,8 +1702,8 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 			"Pilih tombol cepat atau ketik angka 10–40:"
 		rows = [][]tgButton{
 			{
-				{Text: "10 ms (Default v4.2)", CallbackData: "a:tune:set:kcpIntervalMs:10"},
-				{Text: "15 ms", CallbackData: "a:tune:set:kcpIntervalMs:15"},
+				{Text: "10 ms", CallbackData: "a:tune:set:kcpIntervalMs:10"},
+				{Text: "15 ms (Default ⭐)", CallbackData: "a:tune:set:kcpIntervalMs:15"},
 				{Text: "20 ms", CallbackData: "a:tune:set:kcpIntervalMs:20"},
 			},
 			{

@@ -27,7 +27,7 @@ const (
 	noiseProtocolName      = "Noise_NK_25519_ChaChaPoly_BLAKE2s"
 	dnsttNoisePrologue     = "dnstt 2020-04-13"
 	noiseKeyLen            = 32
-	noiseMaxWriteChunk     = 4096
+	noiseMaxWriteChunk     = 2048
 	noiseMaxHandshakeFrame = 4096
 )
 

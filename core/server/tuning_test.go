@@ -21,8 +21,8 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 
 	m := NewTuningManager(tuningPath, hcEnvPath)
 	def := m.Current()
-	if def.Preset != "balanced" || def.UDPCap != 1232 || def.KCPWindow != 4096 ||
-		def.PiggybackAckMs != 0 || def.KCPIntervalMs != 10 || !def.KCPNoCongestion ||
+	if def.Preset != "balanced" || def.UDPCap != 1232 || def.KCPWindow != 512 ||
+		def.PiggybackAckMs != 0 || def.KCPIntervalMs != 15 || def.KCPNoCongestion ||
 		def.SmuxFrameSize != 2048 || def.HCMTUMode != HCMTUModePlain || def.HCMTU != 1232 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
@@ -67,7 +67,7 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 	if hcReload {
 		t.Fatal("primary server Reset must NOT trigger HC reload")
 	}
-	if r1.Preset != "balanced" || r1.UDPCap != 1232 || r1.KCPWindow != 4096 || r1.PiggybackAckMs != 0 || r1.KCPIntervalMs != 10 || r1.HCMTUMode != HCMTUModeCustom || r1.HCMTU != 1000 {
+	if r1.Preset != "balanced" || r1.UDPCap != 1232 || r1.KCPWindow != 512 || r1.PiggybackAckMs != 0 || r1.KCPIntervalMs != 15 || r1.KCPNoCongestion || r1.HCMTUMode != HCMTUModeCustom || r1.HCMTU != 1000 {
 		t.Fatalf("primary reset unexpectedly altered HC: %+v", r1)
 	}
 
@@ -119,8 +119,8 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 }
 
 func TestSafeV42KCPMTUAndLegacyMigration(t *testing.T) {
-	if got := safeV42KCPMTU(1232, 1232, 1232, 480); got != 480 {
-		t.Fatalf("expected 480B at 1232B budget, got %d", got)
+	if got := safeV42KCPMTU(1232, 1232, 1232, 480); got != 450 {
+		t.Fatalf("expected 450B at 1232B budget, got %d", got)
 	}
 	if got := safeV42KCPMTU(512, 1232, 1232, 480); got != 192 {
 		t.Fatalf("expected 192B at 512B budget, got %d", got)
@@ -140,7 +140,7 @@ func TestSafeV42KCPMTUAndLegacyMigration(t *testing.T) {
 	}
 	m := NewTuningManager(tuningPath, hcEnvPath)
 	got := m.Current()
-	if got.SchemaVersion != TuningSchemaVersion || got.UDPCap != 1232 || got.KCPWindow != 4096 || got.PiggybackAckMs != 0 || got.KCPIntervalMs != 10 || got.HCMTUMode != HCMTUModePlain {
+	if got.SchemaVersion != TuningSchemaVersion || got.UDPCap != 1232 || got.KCPWindow != 512 || got.PiggybackAckMs != 0 || got.KCPIntervalMs != 15 || got.KCPNoCongestion || got.HCMTUMode != HCMTUModePlain {
 		t.Fatalf("legacy tuning.json did not migrate to v4.2-strict: %+v", got)
 	}
 }

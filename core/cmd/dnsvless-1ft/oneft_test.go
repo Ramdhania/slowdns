@@ -362,3 +362,108 @@ func TestXQConnFullDuplexAndOutOfOrderSACK(t *testing.T) {
 		}
 	}
 }
+
+func TestXQRACKFastRetransmitAndProbeStepDown(t *testing.T) {
+	// 1. Test Adaptive Response-Size Probe step-down (resolver drops >512B responses):
+	id1 := turbotunnel.ClientID{9, 9, 9, 9, 1, 2, 3, 4}
+	c1 := newXQConn(id1, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c1.Close()
+
+	// Write 1200 bytes (> xqSafeFloorCap=440) to trigger clean 1-RTT probe.
+	stream := make([]byte, 1200)
+	for i := range stream {
+		stream[i] = byte(i & 0xff)
+	}
+	if _, err := c1.Write(stream); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	// First poll gets 1140B probe chunk (seq=0).
+	r0, ok := c1.onPacketAndBuildReply(t0, xqPacket{Flags: xqFlagNonce, Nonce: 1, Ack: 0}, 1145, 0)
+	if !ok {
+		t.Fatal("expected alive")
+	}
+	p0, err := xqParse(r0)
+	if err != nil || p0.Flags&xqFlagData == 0 || p0.Seq != 0 || len(p0.Data) <= xqMidProbeCap {
+		t.Fatalf("expected large initial probe chunk, got seq=%d len=%d err=%v", p0.Seq, len(p0.Data), err)
+	}
+	// Simulate resolver dropping >512B responses: polls arrive with Ack=0 after probe delays.
+	// Try 2 of 1140B at +250ms, then step-down to 820B at +500ms, try 2 of 820B at +750ms, then lock 440B at +1000ms!
+	now := t0
+	var delivered []byte
+	var wantSeq uint16
+	for step := 0; step < 20; step++ {
+		now = now.Add(260 * time.Millisecond)
+		raw, alive := c1.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 2), Ack: wantSeq}, 1145, 0)
+		if !alive {
+			t.Fatal("session died during probe step-down")
+		}
+		pkt, err := xqParse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pkt.Flags&xqFlagData != 0 && len(pkt.Data) <= xqSafeFloorCap {
+			if pkt.Seq != wantSeq {
+				t.Fatalf("stream corruption during step-down: got seq=%d want=%d", pkt.Seq, wantSeq)
+			}
+			delivered = append(delivered, pkt.Data...)
+			wantSeq++
+		}
+		if len(delivered) == len(stream) {
+			break
+		}
+	}
+	if !bytes.Equal(delivered, stream) {
+		t.Fatalf("step-down stream mismatch: got %d bytes want %d bytes", len(delivered), len(stream))
+	}
+	st := c1.stats()
+	if st.capState != xqCapLocked || st.chunkCap != xqSafeFloorCap {
+		t.Fatalf("expected locked cap=%d, got state=%d cap=%d", xqSafeFloorCap, st.capState, st.chunkCap)
+	}
+
+	// 2. Test RACK + SACK bit-0 immediate hole retransmit on locked full-speed connection:
+	id2 := turbotunnel.ClientID{8, 8, 8, 8, 5, 6, 7, 8}
+	c2 := newXQConn(id2, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c2.Close()
+	c2.mu.Lock()
+	c2.capState = xqCapLocked
+	c2.chunkCap = 100
+	c2.mu.Unlock()
+
+	if _, err := c2.Write(bytes.Repeat([]byte("X"), 500)); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now()
+	// Send seq 0, 1, 2, 3 (100B each)
+	for i := 0; i < 4; i++ {
+		raw, _ := c2.onPacketAndBuildReply(t1.Add(time.Duration(i)*2*time.Millisecond), xqPacket{Flags: xqFlagNonce, Nonce: uint16(i + 1), Ack: 0}, 200, 0)
+		pkt, err := xqParse(raw)
+		if err != nil || pkt.Seq != uint16(i) {
+			t.Fatalf("expected seq %d, got %+v err=%v", i, pkt, err)
+		}
+	}
+	// Simulate seq=0 and seq=2 lost; seq=1 and seq=3 received -> Ack=0, SackBase=1, SackBitmap=[0b00000101] (bits 0 and 2 set, bit 1=seq 2 is 0!)
+	tSack := t1.Add(40 * time.Millisecond)
+	rRet1, _ := c2.onPacketAndBuildReply(tSack, xqPacket{
+		Flags:      xqFlagSack | xqFlagNonce,
+		Nonce:      10,
+		Ack:        0,
+		SackBase:   1,
+		SackBitmap: []byte{0x05},
+	}, 200, 0)
+	pRet1, err := xqParse(rRet1)
+	if err != nil || pRet1.Flags&xqFlagData == 0 || pRet1.Seq != 0 {
+		t.Fatalf("expected immediate RACK retransmit of seq=0, got %+v err=%v", pRet1, err)
+	}
+	rRet2, _ := c2.onPacketAndBuildReply(tSack.Add(1*time.Millisecond), xqPacket{
+		Flags:      xqFlagSack | xqFlagNonce,
+		Nonce:      11,
+		Ack:        0,
+		SackBase:   1,
+		SackBitmap: []byte{0x05},
+	}, 200, 0)
+	pRet2, err := xqParse(rRet2)
+	if err != nil || pRet2.Flags&xqFlagData == 0 || pRet2.Seq != 2 {
+		t.Fatalf("expected immediate RACK retransmit of SACK bit-0 hole seq=2, got %+v err=%v", pRet2, err)
+	}
+}

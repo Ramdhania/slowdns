@@ -25,7 +25,7 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.8-native-1ft-e2-xq-14qtype"
+const version = "0.6.8.1-native-1ft-e2-xq-speedfix"
 
 const (
 	defaultMaxUDP      = 1232
@@ -659,6 +659,16 @@ func (s *ftServer) handleKCPQuery(query *dns.Message, dataLabels dns.Name, q dns
 		payload = cand
 	}
 
+	// ENGINE 1 (KCP) burst-poll signal matching libdnstt.so DNSPacketConn.recvLoop (0xfe 0x01).
+	if len(payload) > 0 && len(payload)+4 <= maxPay && (len(unstash) > 0 || len(outgoing) > 0) {
+		moreCand := append(payload, 0x00, 0x02, 0xfe, 0x01)
+		if moreAns := encode1FTAnswers(q.Name, q.Type, moreCand); moreAns != nil {
+			if moreWire, err := build1FTDNSResponse(query, moreAns, dns.RcodeNoError, hasOPT, s.maxUDP); err == nil && len(moreWire) <= budget {
+				_, _ = s.udpConn.WriteToUDP(moreWire, clientAddr)
+				return
+			}
+		}
+	}
 	ans := encode1FTAnswers(q.Name, q.Type, payload)
 	if wire, err := build1FTDNSResponse(query, ans, dns.RcodeNoError, hasOPT, s.maxUDP); err == nil {
 		_, _ = s.udpConn.WriteToUDP(wire, clientAddr)
@@ -753,7 +763,14 @@ func (s *ftServer) serveSessionConn(raw net.Conn, id turbotunnel.ClientID, engin
 	defer sess.Close()
 
 	active := s.activeSess.Add(1)
-	defer s.activeSess.Add(-1)
+	defer func() {
+		rem := s.activeSess.Add(-1)
+		if xc, ok := raw.(*xqConn); ok {
+			st := xc.stats()
+			log.Printf("1FTunnel session %s ended: engine=XQ qtype=%d cap=%d srtt=%dms tx=%d retrans=%d ack=%d down=%dKB up=%dKB active=%d",
+				id.String(), qtype, st.chunkCap, st.srtt.Milliseconds(), st.txChunks, st.retrans, st.acked, st.downBytes/1024, st.upBytes/1024, rem)
+		}
+	}()
 	log.Printf("1FTunnel session %s started: engine=%s noise=%s qtype=%d active=%d", id.String(), engine, mode, qtype, active)
 
 	for {

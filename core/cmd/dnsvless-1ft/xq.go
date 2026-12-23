@@ -18,13 +18,25 @@ const (
 	xqFlagMore  byte = 1 << 3 // 0x08
 	xqFlagNonce byte = 1 << 4 // 0x10
 
-	xqMaxWindowChunks = 2048
+	xqMaxWindowChunks = 512
 	xqMaxSendBuffer   = 4 * 1024 * 1024
 	xqMaxRecvBuffer   = 4 * 1024 * 1024
 	xqMaxOOOChunks    = 2048
-	xqDefaultRTO      = 350 * time.Millisecond
-	xqMinRTO          = 120 * time.Millisecond
-	xqMaxRTO          = 1500 * time.Millisecond
+
+	xqDefaultInitRTO  = 300 * time.Millisecond
+	xqMinHeadRTO      = 150 * time.Millisecond
+	xqMaxHeadRTO      = 2000 * time.Millisecond
+	xqMinRackDelay    = 15 * time.Millisecond
+	xqMaxRackDelay    = 250 * time.Millisecond
+	xqProbeStepDelay  = 220 * time.Millisecond
+	xqSafeFloorCap    = 440 // Fits inside <512B DNS response on every resolver
+	xqMidProbeCap     = 820 // Mid-tier step for resolvers with ~900-1000B UDP limit
+)
+
+const (
+	xqCapUnprobed = 0
+	xqCapProbing  = 1
+	xqCapLocked   = 2
 )
 
 var (
@@ -161,9 +173,22 @@ type xqSentChunk struct {
 	data        []byte
 	sentAt      time.Time
 	firstSentAt time.Time
-	sacked      bool
-	passedBy    int
-	retries     int
+	delivered   bool
+	queued      bool
+	sends       int
+}
+
+type xqStats struct {
+	txChunks   int64
+	retrans    int64
+	acked      int64
+	downBytes  int64
+	upBytes    int64
+	srtt       time.Duration
+	chunkCap   int
+	capState   int
+	inFlight   int
+	sendBufLen int
 }
 
 type xqConn struct {
@@ -171,18 +196,37 @@ type xqConn struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
 
-	mu         sync.Mutex
-	closed     bool
-	lastActive time.Time
-	srtt       time.Duration
-	rto        time.Duration
+	mu          sync.Mutex
+	closed      bool
+	lastActive  time.Time
+	lastWriteAt time.Time
+
+	// RTT & RACK state (matching libdnstt.so xq.Sender)
+	hasRTT        bool
+	srtt          time.Duration
+	rttvar        time.Duration
+	minRTT        time.Duration
+	hasMaxDeliv   bool
+	maxDelivSent  time.Time
+	maxDelivSeq   uint16
+	lastSendAt    time.Time
+	tailProbed    bool
+
+	// Adaptive response-size probe (safe 1-RTT probe: full -> 820B -> 440B)
+	capState    int
+	probeSeq    uint16
+	probeTarget int
+	probeTries  int
+	chunkCap    int
 
 	// Sender (server -> client)
-	sndUna   uint16
-	sndNext  uint16
-	inflight map[uint16]*xqSentChunk
-	sendBuf  []byte
-	maxWin   int
+	sndUna       uint16
+	sndNext      uint16
+	inFlightCnt  int
+	inflight     map[uint16]*xqSentChunk
+	retransQueue []uint16
+	sendBuf      []byte
+	maxWin       int
 
 	// Receiver (client -> server)
 	rcvNext    uint16
@@ -190,6 +234,13 @@ type xqConn struct {
 	oooMaxSeq  uint16
 	sackCursor uint16
 	recvBuf    []byte
+
+	// Telemetry
+	txChunks  int64
+	retrans   int64
+	ackedCnt  int64
+	downBytes int64
+	upBytes   int64
 
 	readSignal    chan struct{}
 	writeSignal   chan struct{}
@@ -201,24 +252,24 @@ type xqConn struct {
 
 func newXQConn(id turbotunnel.ClientID, localAddr net.Addr, maxWin int) *xqConn {
 	if maxWin < 64 {
-		maxWin = 512
+		maxWin = 256
 	}
 	if maxWin > xqMaxWindowChunks {
 		maxWin = xqMaxWindowChunks
 	}
 	return &xqConn{
-		id:          id,
-		localAddr:   localAddr,
-		remoteAddr:  id,
-		lastActive:  time.Now(),
-		rto:         xqDefaultRTO,
-		inflight:    make(map[uint16]*xqSentChunk, 256),
-		ooo:         make(map[uint16][]byte, 64),
-		maxWin:      maxWin,
-		readSignal:  make(chan struct{}, 1),
-		writeSignal: make(chan struct{}, 1),
-		sendReady:   make(chan struct{}, 1),
-		closedCh:    make(chan struct{}),
+		id:           id,
+		localAddr:    localAddr,
+		remoteAddr:   id,
+		lastActive:   time.Now(),
+		inflight:     make(map[uint16]*xqSentChunk, 256),
+		retransQueue: make([]uint16, 0, 64),
+		ooo:          make(map[uint16][]byte, 64),
+		maxWin:       maxWin,
+		readSignal:   make(chan struct{}, 1),
+		writeSignal:  make(chan struct{}, 1),
+		sendReady:    make(chan struct{}, 1),
+		closedCh:     make(chan struct{}),
 	}
 }
 
@@ -243,33 +294,129 @@ func (c *xqConn) signalSendReady() {
 	}
 }
 
-func (c *xqConn) hasImmediateDownstreamLocked(now time.Time) bool {
-	if len(c.sendBuf) > 0 {
-		return true
+func (c *xqConn) stats() xqStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return xqStats{
+		txChunks:   c.txChunks,
+		retrans:    c.retrans,
+		acked:      c.ackedCnt,
+		downBytes:  c.downBytes,
+		upBytes:    c.upBytes,
+		srtt:       c.srtt,
+		chunkCap:   c.chunkCap,
+		capState:   c.capState,
+		inFlight:   c.inFlightCnt,
+		sendBufLen: len(c.sendBuf),
 	}
-	if len(c.inflight) > 0 {
-		rto := c.rto
-		if rto < xqMinRTO {
-			rto = xqMinRTO
+}
+
+func (c *xqConn) headRTOLocked(sends int) time.Duration {
+	rto := xqDefaultInitRTO
+	if c.hasRTT {
+		rto = c.srtt + c.rttvar
+		if rto < xqMinHeadRTO {
+			rto = xqMinHeadRTO
 		}
-		fastDelay := c.srtt / 2
-		if fastDelay < 40*time.Millisecond {
-			fastDelay = 40 * time.Millisecond
+		if rto > xqMaxHeadRTO {
+			rto = xqMaxHeadRTO
 		}
-		scanned := 0
-		for seq := c.sndUna; int16(c.sndNext-seq) > 0 && scanned < c.maxWin; seq++ {
-			scanned++
-			ch, ok := c.inflight[seq]
-			if !ok || ch.sacked {
-				continue
-			}
-			age := now.Sub(ch.sentAt)
-			if (ch.passedBy >= 2 && age >= fastDelay) || age >= rto {
-				return true
+	}
+	for i := 1; i < sends && rto < xqMaxHeadRTO; i++ {
+		rto *= 2
+	}
+	if rto > xqMaxHeadRTO {
+		rto = xqMaxHeadRTO
+	}
+	return rto
+}
+
+func (c *xqConn) rackDelayLocked() time.Duration {
+	if !c.hasRTT {
+		return 40 * time.Millisecond
+	}
+	d := c.srtt / 4
+	if 2*c.rttvar > d {
+		d = 2 * c.rttvar
+	}
+	if d < xqMinRackDelay {
+		d = xqMinRackDelay
+	}
+	if d > xqMaxRackDelay {
+		d = xqMaxRackDelay
+	}
+	return d
+}
+
+func (c *xqConn) tailProbeDelayLocked() time.Duration {
+	if !c.hasRTT {
+		return xqDefaultInitRTO
+	}
+	return c.srtt + c.rackDelayLocked()
+}
+
+func (c *xqConn) enqueueRetransLocked(seq uint16, ch *xqSentChunk) {
+	if ch == nil || ch.delivered || ch.queued {
+		return
+	}
+	ch.queued = true
+	c.retransQueue = append(c.retransQueue, seq)
+}
+
+func (c *xqConn) deliverLocked(now time.Time, seq uint16, ch *xqSentChunk) {
+	if ch == nil || ch.delivered {
+		return
+	}
+	ch.delivered = true
+	ch.queued = false
+	if c.inFlightCnt > 0 {
+		c.inFlightCnt--
+	}
+	c.ackedCnt++
+	c.tailProbed = false
+
+	// If this was our size probe chunk, lock confirmed chunkCap immediately!
+	if c.capState == xqCapProbing && seq == c.probeSeq {
+		c.capState = xqCapLocked
+		c.chunkCap = c.probeTarget
+	}
+
+	// Jacobson/Karels RTT estimator on clean (first-transmission) delivery, matching libdnstt.so.
+	if ch.sends == 1 {
+		rtt := now.Sub(ch.firstSentAt)
+		if rtt < time.Millisecond {
+			rtt = time.Millisecond
+		}
+		if rtt < 10*time.Second {
+			if !c.hasRTT {
+				c.srtt = rtt
+				c.rttvar = rtt / 2
+				c.minRTT = rtt
+				c.hasRTT = true
+			} else {
+				if rtt < c.minRTT {
+					c.minRTT = rtt
+				}
+				diff := c.srtt - rtt
+				if diff < 0 {
+					diff = -diff
+				}
+				c.srtt = (7*c.srtt + rtt) / 8
+				c.rttvar = (3*c.rttvar + diff) / 4
 			}
 		}
 	}
-	return false
+
+	// Update RACK watermark (skip spurious fast-retransmit deliveries where elapsed < minRTT).
+	if ch.sends > 1 && c.hasRTT && now.Sub(ch.sentAt) < c.minRTT {
+		return
+	}
+	if !c.hasMaxDeliv || ch.sentAt.After(c.maxDelivSent) ||
+		(ch.sentAt.Equal(c.maxDelivSent) && int16(seq-c.maxDelivSeq) > 0) {
+		c.maxDelivSent = ch.sentAt
+		c.maxDelivSeq = seq
+		c.hasMaxDeliv = true
+	}
 }
 
 func (c *xqConn) onPacketAndBuildReply(now time.Time, pkt xqPacket, maxPayload int, piggybackWait time.Duration) ([]byte, bool) {
@@ -293,9 +440,8 @@ func (c *xqConn) onPacketAndBuildReply(now time.Time, pkt xqPacket, maxPayload i
 		c.onChunkLocked(pkt.Seq, pkt.Data)
 	}
 
-	// 3. Brief piggyback wait (only if no downstream data is queued yet) so Noise handshake
-	//    responses and fast interactive replies ride back on the same DNS query without extra RTT.
-	if piggybackWait > 0 && !c.hasImmediateDownstreamLocked(now) {
+	// 3. Tiny piggyback wait only when no downstream data/retrans is immediately ready.
+	if piggybackWait > 0 && len(c.sendBuf) == 0 && len(c.retransQueue) == 0 && c.capState != xqCapProbing {
 		c.mu.Unlock()
 		timer := time.NewTimer(piggybackWait)
 		select {
@@ -319,72 +465,61 @@ func (c *xqConn) onPacketAndBuildReply(now time.Time, pkt xqPacket, maxPayload i
 }
 
 func (c *xqConn) onAckLocked(now time.Time, ack uint16, sackBase uint16, sackBitmap []byte) {
+	inFlightSpan := int(int16(c.sndNext - c.sndUna))
+	ackAdvance := int(int16(ack - c.sndUna))
+	if ackAdvance > inFlightSpan {
+		return // invalid future ACK
+	}
 	acked := false
-	for int16(ack-c.sndUna) > 0 && int16(c.sndNext-c.sndUna) > 0 {
-		if ch, ok := c.inflight[c.sndUna]; ok {
-			if ch.retries == 0 {
-				rtt := now.Sub(ch.firstSentAt)
-				if rtt > 0 && rtt < 10*time.Second {
-					if c.srtt == 0 {
-						c.srtt = rtt
-					} else {
-						c.srtt = (7*c.srtt + rtt) / 8
-					}
-					rto := c.srtt * 2
-					if rto < xqMinRTO {
-						rto = xqMinRTO
-					}
-					if rto > xqMaxRTO {
-						rto = xqMaxRTO
-					}
-					c.rto = rto
-				}
-			}
-			delete(c.inflight, c.sndUna)
+	for ackAdvance > 0 {
+		ch := c.inflight[c.sndUna]
+		if ch != nil && !ch.delivered {
+			c.deliverLocked(now, c.sndUna, ch)
 			acked = true
 		}
+		delete(c.inflight, c.sndUna)
 		c.sndUna++
+		ackAdvance--
 	}
 
+	// Exact libdnstt.so xq.(*Sender).OnAck SACK handling:
+	// - Enqueue the gap at `ack` (sndUna) immediately.
+	// - For every bit in sackBitmap: 1 => deliverLocked (updates RACK + RTT), 0 => enqueueRetransLocked!
 	if len(sackBitmap) > 0 {
-		var highestSacked uint16
-		hasSacked := false
-		for bi, b := range sackBitmap {
-			if b == 0 {
-				continue
-			}
-			for bit := 0; bit < 8; bit++ {
-				if b&(1<<uint(bit)) == 0 {
-					continue
-				}
-				seq := sackBase + uint16(bi*8+bit)
-				if int16(seq-c.sndUna) >= 0 && int16(c.sndNext-seq) > 0 {
-					if ch, ok := c.inflight[seq]; ok && !ch.sacked {
-						ch.sacked = true
-						acked = true
+		if int16(ack-c.sndUna) >= 0 && int16(c.sndNext-ack) > 0 {
+			c.enqueueRetransLocked(ack, c.inflight[ack])
+		}
+		if int16(sackBase-ack) > 0 {
+			for bi, b := range sackBitmap {
+				for bit := 0; bit < 8; bit++ {
+					seq := sackBase + uint16(bi*8+bit)
+					if int16(seq-c.sndUna) < 0 || int16(c.sndNext-seq) <= 0 {
+						continue
 					}
-					if !hasSacked || int16(seq-highestSacked) > 0 {
-						highestSacked = seq
-						hasSacked = true
+					ch := c.inflight[seq]
+					if ch == nil {
+						continue
+					}
+					if b&(1<<uint(bit)) != 0 {
+						if !ch.delivered {
+							c.deliverLocked(now, seq, ch)
+							acked = true
+						}
+					} else {
+						c.enqueueRetransLocked(seq, ch)
 					}
 				}
 			}
 		}
+		// Advance sndUna across any leading delivered chunks.
 		for int16(c.sndNext-c.sndUna) > 0 {
-			ch, ok := c.inflight[c.sndUna]
-			if ok && !ch.sacked {
+			ch := c.inflight[c.sndUna]
+			if ch != nil && !ch.delivered {
 				break
 			}
 			delete(c.inflight, c.sndUna)
 			c.sndUna++
 			acked = true
-		}
-		if hasSacked {
-			for seq := c.sndUna; int16(highestSacked-seq) > 0; seq++ {
-				if ch, ok := c.inflight[seq]; ok && !ch.sacked {
-					ch.passedBy++
-				}
-			}
 		}
 	}
 
@@ -406,6 +541,7 @@ func (c *xqConn) onChunkLocked(seq uint16, data []byte) {
 			return
 		}
 		c.recvBuf = append(c.recvBuf, data...)
+		c.upBytes += int64(len(data))
 		c.rcvNext++
 		for {
 			nextChunk, ok := c.ooo[c.rcvNext]
@@ -428,6 +564,7 @@ func (c *xqConn) onChunkLocked(seq uint16, data []byte) {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	c.ooo[seq] = cp
+	c.upBytes += int64(len(data))
 	if len(c.ooo) == 1 || int16(seq-c.oooMaxSeq) > 0 {
 		c.oooMaxSeq = seq
 	}
@@ -479,6 +616,219 @@ func (c *xqConn) buildSackLocked(maxBytes int) (uint16, []byte) {
 	return start, bm
 }
 
+// nextChunkLocked implements libdnstt.so xq.(*Sender).nextWithLimit + safe 1-RTT response-size probing.
+// Returns (seq, data, ok, wantMore).
+func (c *xqConn) nextChunkLocked(now time.Time, maxData int) (uint16, []byte, bool, bool) {
+	if maxData <= 0 {
+		return 0, nil, false, len(c.sendBuf) > 0 || len(c.retransQueue) > 0
+	}
+
+	// 0. If currently probing path response size (only 1 chunk in flight: probeSeq):
+	if c.capState == xqCapProbing {
+		ch := c.inflight[c.probeSeq]
+		if ch == nil || ch.delivered {
+			c.capState = xqCapLocked
+			c.chunkCap = c.probeTarget
+		} else {
+			wait := xqProbeStepDelay
+			if c.hasRTT && c.srtt*2 > wait {
+				wait = c.srtt * 2
+				if wait > 500*time.Millisecond {
+					wait = 500 * time.Millisecond
+				}
+			}
+			if now.Sub(ch.sentAt) < wait {
+				// Still waiting for probe ACK; keep FlagMore so client polls stay alive.
+				return 0, nil, false, true
+			}
+			if c.probeTries < 2 && len(ch.data) <= maxData {
+				c.probeTries++
+				ch.sentAt = now
+				ch.sends++
+				c.lastSendAt = now
+				c.txChunks++
+				c.retrans++
+				return ch.seq, ch.data, true, true
+			}
+			// Probe failed! Because no chunk > probeSeq was ever sent, we can SAFELY pop
+			// probeSeq back onto the front of sendBuf and step down the chunk cap!
+			delete(c.inflight, c.probeSeq)
+			c.sndNext = c.probeSeq
+			if c.inFlightCnt > 0 {
+				c.inFlightCnt--
+			}
+			restored := make([]byte, len(ch.data)+len(c.sendBuf))
+			copy(restored, ch.data)
+			copy(restored[len(ch.data):], c.sendBuf)
+			c.sendBuf = restored
+
+			if c.probeTarget > xqMidProbeCap {
+				c.probeTarget = xqMidProbeCap
+				c.capState = xqCapUnprobed
+			} else {
+				// Step down directly to universal <512B safe floor and lock!
+				c.chunkCap = xqSafeFloorCap
+				c.capState = xqCapLocked
+			}
+		}
+	}
+
+	// 1. Priority 1: Head RTO on oldest unacked chunk (sndUna).
+	for int16(c.sndNext-c.sndUna) > 0 {
+		ch := c.inflight[c.sndUna]
+		if ch == nil || ch.delivered {
+			delete(c.inflight, c.sndUna)
+			c.sndUna++
+			continue
+		}
+		if now.Sub(ch.sentAt) >= c.headRTOLocked(ch.sends) {
+			// Mid-session safety valve: if a large chunk times out >=4 times, shrink future chunkCap.
+			if ch.sends >= 4 && c.capState == xqCapLocked && c.chunkCap > xqSafeFloorCap {
+				nextCap := (c.chunkCap * 3) / 4
+				if nextCap < xqSafeFloorCap {
+					nextCap = xqSafeFloorCap
+				}
+				c.chunkCap = nextCap
+			}
+			if len(ch.data) <= maxData {
+				ch.sentAt = now
+				ch.sends++
+				ch.queued = false
+				c.lastSendAt = now
+				c.txChunks++
+				c.retrans++
+				return ch.seq, ch.data, true, true
+			}
+		}
+		break
+	}
+
+	// 2. Priority 2: RACK Fast Retransmit from SACK hole queue (retransQueue).
+	if len(c.retransQueue) > 0 {
+		rackDelay := c.rackDelayLocked()
+		var chosen *xqSentChunk
+		var chosenSeq uint16
+		kept := c.retransQueue[:0]
+		for _, seq := range c.retransQueue {
+			if int16(seq-c.sndUna) < 0 || int16(c.sndNext-seq) <= 0 {
+				continue
+			}
+			ch := c.inflight[seq]
+			if ch == nil || ch.delivered || !ch.queued {
+				continue
+			}
+			if chosen == nil && len(ch.data) <= maxData && now.Sub(ch.sentAt) >= rackDelay {
+				rackEligible := !c.hasMaxDeliv ||
+					ch.sentAt.Before(c.maxDelivSent) ||
+					(ch.sentAt.Equal(c.maxDelivSent) && int16(seq-c.maxDelivSeq) < 0)
+				if rackEligible {
+					chosen = ch
+					chosenSeq = seq
+					continue
+				}
+			}
+			kept = append(kept, seq)
+		}
+		c.retransQueue = kept
+		if chosen != nil {
+			chosen.sentAt = now
+			chosen.sends++
+			chosen.queued = false
+			c.lastSendAt = now
+			c.txChunks++
+			c.retrans++
+			wantMore := len(c.sendBuf) > 0 || len(c.retransQueue) > 0
+			return chosenSeq, chosen.data, true, wantMore
+		}
+	}
+
+	// 3. Priority 3: New data chunk from sendBuf.
+	inFlightSpan := int(uint16(c.sndNext - c.sndUna))
+	if len(c.sendBuf) > 0 && c.inFlightCnt < c.maxWin && inFlightSpan < c.maxWin-1 {
+		effCap := maxData
+		if c.capState == xqCapLocked && c.chunkCap > 0 && c.chunkCap < effCap {
+			effCap = c.chunkCap
+		} else if c.capState == xqCapUnprobed {
+			target := c.probeTarget
+			if target == 0 || target > maxData {
+				target = maxData
+			}
+			if target <= xqSafeFloorCap {
+				// Resolver/QTYPE already <=440B: no probe needed!
+				c.chunkCap = maxData
+				c.capState = xqCapLocked
+				effCap = maxData
+			} else if len(c.sendBuf) > xqSafeFloorCap {
+				// First large download chunk: wait briefly for tiny handshake chunks to drain so probeSeq is isolated.
+				if c.inFlightCnt > 0 {
+					// Send safe-floor chunk while in-flight drains, or wait if almost drained.
+					effCap = xqSafeFloorCap
+				} else {
+					// Clean 1-RTT probe at target size!
+					c.capState = xqCapProbing
+					c.probeSeq = c.sndNext
+					c.probeTarget = target
+					c.probeTries = 1
+					effCap = target
+				}
+			}
+		}
+
+		n := len(c.sendBuf)
+		if n > effCap {
+			n = effCap
+		}
+		chunkData := make([]byte, n)
+		copy(chunkData, c.sendBuf[:n])
+		c.sendBuf = c.sendBuf[n:]
+		if len(c.sendBuf) == 0 {
+			c.sendBuf = c.sendBuf[:0]
+		}
+		seq := c.sndNext
+		c.sndNext++
+		c.inFlightCnt++
+		c.inflight[seq] = &xqSentChunk{
+			seq:         seq,
+			data:        chunkData,
+			sentAt:      now,
+			firstSentAt: now,
+			sends:       1,
+		}
+		c.lastSendAt = now
+		c.txChunks++
+		c.downBytes += int64(n)
+		wantMore := len(c.sendBuf) > 0 || len(c.retransQueue) > 0 || c.capState == xqCapProbing
+		return seq, chunkData, true, wantMore
+	}
+
+	// 4. Priority 4: Tail Loss Probe (RFC 8985 / libdnstt.so xq.(*Sender).tailProbe).
+	if !c.tailProbed && c.inFlightCnt > 0 && int16(c.sndNext-c.sndUna) > 0 &&
+		now.Sub(c.lastSendAt) >= c.tailProbeDelayLocked() {
+		for seq := c.sndNext - 1; int16(seq-c.sndUna) >= 0; seq-- {
+			ch := c.inflight[seq]
+			if ch == nil || ch.delivered {
+				continue
+			}
+			if len(ch.data) <= maxData {
+				c.tailProbed = true
+				ch.sentAt = now
+				ch.sends++
+				ch.queued = false
+				c.lastSendAt = now
+				c.txChunks++
+				c.retrans++
+				return seq, ch.data, true, false
+			}
+			break
+		}
+	}
+
+	// Preserve pipeline during brief TCP read gaps (<150ms since last downstream write).
+	recentDown := !c.lastWriteAt.IsZero() && now.Sub(c.lastWriteAt) < 150*time.Millisecond
+	wantMore := len(c.sendBuf) > 0 || len(c.retransQueue) > 0 || (recentDown && c.inFlightCnt > 0)
+	return 0, nil, false, wantMore
+}
+
 func (c *xqConn) buildReplyLocked(now time.Time, maxPayload int) []byte {
 	pkt := xqPacket{
 		Ack: c.rcvNext,
@@ -487,90 +837,27 @@ func (c *xqConn) buildReplyLocked(now time.Time, maxPayload int) []byte {
 		return pkt.appendTo(make([]byte, 0, 3))
 	}
 
+	// Reserve ~10% for SACK when out-of-order upstream chunks exist (matching libdnstt.so Endpoint.Build).
 	sackReserve := 0
 	if len(c.ooo) > 0 && maxPayload > 32 {
-		sackReserve = 12
-		if maxPayload < 80 {
+		sackReserve = maxPayload / 10
+		if sackReserve < 6 {
 			sackReserve = 6
+		}
+		if sackReserve > 24 {
+			sackReserve = 24
 		}
 	}
 	maxData := maxPayload - 5 - sackReserve
 	if maxData < 1 && maxPayload >= 6 {
 		maxData = maxPayload - 5
-		sackReserve = 0
 	}
 
-	var chosen *xqSentChunk
-	var retransmitExtra bool
-	if maxData >= 1 && len(c.inflight) > 0 {
-		rto := c.rto
-		if rto < xqMinRTO {
-			rto = xqMinRTO
-		}
-		fastDelay := c.srtt / 2
-		if fastDelay < 40*time.Millisecond {
-			fastDelay = 40 * time.Millisecond
-		}
-		scanned := 0
-		for seq := c.sndUna; int16(c.sndNext-seq) > 0 && scanned < c.maxWin; seq++ {
-			scanned++
-			ch, ok := c.inflight[seq]
-			if !ok || ch.sacked {
-				continue
-			}
-			age := now.Sub(ch.sentAt)
-			needFast := ch.passedBy >= 2 && age >= fastDelay
-			needRTO := age >= rto
-			if !needFast && !needRTO {
-				continue
-			}
-			if len(ch.data) <= maxPayload-5 {
-				if chosen == nil {
-					chosen = ch
-				} else {
-					retransmitExtra = true
-					break
-				}
-			} else {
-				// Chunk needs a shorter poll query to fit; request immediate poll via FlagMore.
-				retransmitExtra = true
-			}
-		}
-	}
-
-	if chosen != nil {
-		chosen.sentAt = now
-		chosen.passedBy = 0
-		chosen.retries++
+	seq, data, ok, wantMore := c.nextChunkLocked(now, maxData)
+	if ok {
 		pkt.Flags |= xqFlagData
-		pkt.Seq = chosen.seq
-		pkt.Data = chosen.data
-	} else if maxData >= 1 && len(c.sendBuf) > 0 {
-		inFlightSpan := int(uint16(c.sndNext - c.sndUna))
-		if inFlightSpan < c.maxWin {
-			n := len(c.sendBuf)
-			if n > maxData {
-				n = maxData
-			}
-			chunkData := make([]byte, n)
-			copy(chunkData, c.sendBuf[:n])
-			c.sendBuf = c.sendBuf[n:]
-			if len(c.sendBuf) == 0 {
-				c.sendBuf = c.sendBuf[:0]
-			}
-			seq := c.sndNext
-			c.sndNext++
-			c.inflight[seq] = &xqSentChunk{
-				seq:         seq,
-				data:        chunkData,
-				sentAt:      now,
-				firstSentAt: now,
-			}
-			pkt.Flags |= xqFlagData
-			pkt.Seq = seq
-			pkt.Data = chunkData
-			c.signalWrite()
-		}
+		pkt.Seq = seq
+		pkt.Data = data
 	}
 
 	if len(c.ooo) > 0 {
@@ -588,7 +875,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, maxPayload int) []byte {
 		}
 	}
 
-	if len(c.sendBuf) > 0 || retransmitExtra {
+	if wantMore {
 		pkt.Flags |= xqFlagMore
 	}
 
@@ -655,6 +942,7 @@ func (c *xqConn) Write(p []byte) (int, error) {
 				n = space
 			}
 			c.sendBuf = append(c.sendBuf, p[:n]...)
+			c.lastWriteAt = time.Now()
 			written += n
 			p = p[n:]
 			c.mu.Unlock()

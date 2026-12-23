@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.6.9-hybrid-v4.1core-v4.7hc-1ftfast22v2-dx42"
+const version = "0.6.10-hybrid-v4.1core-v4.7hc-1ftv2xq-dx42"
 
 func main() { os.Exit(run()) }
 

@@ -92,7 +92,7 @@ do_install() {
   src_bin="$(find_ft_binary "${1:-}")" || fail "Binary 1FTunnel (dnstt-server-linux-amd64/arm64) tidak ditemukan. Jalankan: sudo dns-vlessctl 1ft-install /path/ke/dnstt-server-linux-amd64"
   verify_elf "$src_bin" || fail "File $src_bin bukan binary Linux ELF yang valid."
 
-  echo "==> Memasang binary 1FTunnel SlowDNS (sc-fast22) ke $FT_BIN..."
+  echo "==> Memasang binary 1FTunnel v2 Native (ENGINE 2 XQ + 14 QTYPE) ke $FT_BIN..."
   if [[ "$src_bin" != "$FT_BIN" ]]; then
     install -o root -g root -m 755 "$src_bin" "${FT_BIN}.new"
     mv -f "${FT_BIN}.new" "$FT_BIN"
@@ -231,7 +231,7 @@ ENVEOF
   echo "==> Menulis service $FT_UNIT ($ft_domain -> $FT_RELAY -> $FT_VLESS)..."
   cat > "$FT_UNIT" <<EOF
 [Unit]
-Description=1FTunnel SlowDNS Relay Backend (sc-fast22 loopback only)
+Description=1FTunnel v2 Native SlowDNS Relay Backend (ENGINE 1 KCP + ENGINE 2 XQ loopback only)
 After=network-online.target $SRV_UNIT
 Wants=network-online.target
 StartLimitIntervalSec=0

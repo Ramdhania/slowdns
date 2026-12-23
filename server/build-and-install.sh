@@ -94,6 +94,31 @@ WantedBy=multi-user.target
 EOF
   chmod 644 /etc/systemd/system/dns-vless-kernel-apply.path
 fi
+if [[ -f "$SCRIPT_DIR/resources-apply.sh" ]]; then
+  install -o root -g root -m 755 "$SCRIPT_DIR/resources-apply.sh" /usr/local/bin/dns-vless-resources-apply
+  cat >/etc/systemd/system/dns-vless-resources-apply.service <<'EOF'
+[Unit]
+Description=Apply Admin-Selected RAM & CPU Resource Profile (/etc/dns-vless-server/resources.env)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dns-vless-resources-apply
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-resources-apply.service
+  cat >/etc/systemd/system/dns-vless-resources-apply.path <<'EOF'
+[Unit]
+Description=Watch Admin RAM & CPU Resource Profile (/etc/dns-vless-server/resources.env)
+
+[Path]
+PathModified=/etc/dns-vless-server/resources.env
+Unit=dns-vless-resources-apply.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-resources-apply.path
+fi
 if [[ -f "$SCRIPT_DIR/service-restart.sh" ]]; then
   install -o root -g root -m 755 "$SCRIPT_DIR/service-restart.sh" /usr/local/bin/dns-vless-restart-services
   rm -f /etc/dns-vless-server/.restart-services-request
@@ -258,7 +283,7 @@ PY
   chmod 640 "$BOT_CONFIG"
 fi
 
-for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/tuning.json /etc/dns-vless-server/server_stats.json /etc/dns-vless-server/hc.env /etc/dns-vless-server/1ft.env /etc/dns-vless-server/kernel.env /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
+for sf in /etc/dns-vless-server/accounts.json /etc/dns-vless-server/bot_state.json /etc/dns-vless-server/tuning.json /etc/dns-vless-server/server_stats.json /etc/dns-vless-server/hc.env /etc/dns-vless-server/1ft.env /etc/dns-vless-server/kernel.env /etc/dns-vless-server/resources.env /etc/dns-vless-server/server.key /etc/dns-vless-server/server.pub; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -285,6 +310,12 @@ if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
 fi
 if [[ -f /etc/systemd/system/dns-vless-kernel-apply.path ]]; then
   systemctl enable --now dns-vless-kernel-apply.path >/dev/null 2>&1 || true
+fi
+if [[ -f /etc/systemd/system/dns-vless-resources-apply.path ]]; then
+  systemctl enable --now dns-vless-resources-apply.path >/dev/null 2>&1 || true
+fi
+if [[ -f /etc/dns-vless-server/resources.env && -x /usr/local/bin/dns-vless-resources-apply ]]; then
+  /usr/local/bin/dns-vless-resources-apply --no-restart || true
 fi
 if [[ -f /etc/systemd/system/dns-vless-service-restart.path ]]; then
   systemctl enable --now dns-vless-service-restart.path >/dev/null 2>&1 || true

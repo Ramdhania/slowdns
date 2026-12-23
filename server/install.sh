@@ -27,6 +27,7 @@ CTL_BIN=/usr/local/bin/dns-vlessctl
 NOTRACK_BIN=/usr/local/bin/dns-vless-notrack
 REBOOT_BIN=/usr/local/bin/dns-vless-reboot
 KERNEL_APPLY_BIN=/usr/local/bin/dns-vless-kernel-apply
+RESOURCES_APPLY_BIN=/usr/local/bin/dns-vless-resources-apply
 SERVICE_RESTART_BIN=/usr/local/bin/dns-vless-restart-services
 NODE_FW_BIN=/usr/local/bin/dns-vless-node-fw
 SSL_BIN=/usr/local/bin/dns-vless-ssl
@@ -500,7 +501,7 @@ install -o root -g dns-vless -m 640 "$TMP/config.json" "$CONFIG"
 install -o root -g dns-vless -m 640 "$TMP/bot.json" "$BOT_CONFIG"
 
 # Pastikan file state persisten dimiliki user dns-vless agar selalu bisa dibaca/tulis
-for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/1ft.env" "$CONFIG_DIR/kernel.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
+for sf in "$CONFIG_DIR/accounts.json" "$CONFIG_DIR/bot_state.json" "$CONFIG_DIR/tuning.json" "$CONFIG_DIR/server_stats.json" "$CONFIG_DIR/hc.env" "$CONFIG_DIR/1ft.env" "$CONFIG_DIR/kernel.env" "$CONFIG_DIR/resources.env" "$CONFIG_DIR/server.key" "$CONFIG_DIR/server.pub"; do
   if [[ -f "$sf" ]]; then
     chown dns-vless:dns-vless "$sf"
     if [[ "$sf" == *server.key ]]; then chmod 600 "$sf"; else chmod 640 "$sf"; fi
@@ -577,6 +578,31 @@ Unit=dns-vless-kernel-apply.service
 WantedBy=multi-user.target
 EOF
   chmod 644 /etc/systemd/system/dns-vless-kernel-apply.path
+fi
+if [[ -f "$TMP/src/server/resources-apply.sh" ]]; then
+  install -o root -g root -m 755 "$TMP/src/server/resources-apply.sh" "$RESOURCES_APPLY_BIN"
+  cat >/etc/systemd/system/dns-vless-resources-apply.service <<EOF
+[Unit]
+Description=Apply Admin-Selected RAM & CPU Resource Profile ($CONFIG_DIR/resources.env)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=$RESOURCES_APPLY_BIN
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-resources-apply.service
+  cat >/etc/systemd/system/dns-vless-resources-apply.path <<EOF
+[Unit]
+Description=Watch Admin RAM & CPU Resource Profile ($CONFIG_DIR/resources.env)
+
+[Path]
+PathModified=$CONFIG_DIR/resources.env
+Unit=dns-vless-resources-apply.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 /etc/systemd/system/dns-vless-resources-apply.path
 fi
 if [[ -f "$TMP/src/server/service-restart.sh" ]]; then
   install -o root -g root -m 755 "$TMP/src/server/service-restart.sh" "$SERVICE_RESTART_BIN"
@@ -658,6 +684,12 @@ if [[ -f /etc/systemd/system/dns-vless-vps-reboot.path ]]; then
 fi
 if [[ -f /etc/systemd/system/dns-vless-kernel-apply.path ]]; then
   systemctl enable --now dns-vless-kernel-apply.path >/dev/null 2>&1 || true
+fi
+if [[ -f /etc/systemd/system/dns-vless-resources-apply.path ]]; then
+  systemctl enable --now dns-vless-resources-apply.path >/dev/null 2>&1 || true
+fi
+if [[ -f "$CONFIG_DIR/resources.env" && -x "$RESOURCES_APPLY_BIN" ]]; then
+  "$RESOURCES_APPLY_BIN" --no-restart || true
 fi
 if [[ -f /etc/systemd/system/dns-vless-service-restart.path ]]; then
   systemctl enable --now dns-vless-service-restart.path >/dev/null 2>&1 || true

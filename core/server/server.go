@@ -70,6 +70,7 @@ type Server struct {
 	kcpSessions                         map[*kcp.UDPSession]*peer
 	tuning                              *TuningManager
 	ftTuning                            *OneFTTuningManager
+	resources                           *ResourceManager
 	statsStore                          *StatsStore
 	hcStatsOffset                       struct {
 		queries atomic.Int64
@@ -364,16 +365,18 @@ func New(c Config) (*Server, error) {
 		connections:  make(map[net.Conn]bool),
 		kcpSessions:  make(map[*kcp.UDPSession]*peer),
 	}
-	var tuningPath, hcEnvPath, ftEnvPath, statsPath string
+	var tuningPath, hcEnvPath, ftEnvPath, resEnvPath, statsPath string
 	if strings.TrimSpace(c.AccountsFile) != "" {
 		baseDir := filepath.Dir(strings.TrimSpace(c.AccountsFile))
 		tuningPath = filepath.Join(baseDir, "tuning.json")
 		hcEnvPath = filepath.Join(baseDir, "hc.env")
 		ftEnvPath = filepath.Join(baseDir, "1ft.env")
+		resEnvPath = filepath.Join(baseDir, "resources.env")
 		statsPath = filepath.Join(baseDir, "server_stats.json")
 	}
 	s.tuning = NewTuningManager(tuningPath, hcEnvPath)
 	s.ftTuning = NewOneFTTuningManager(ftEnvPath)
+	s.resources = NewResourceManager(resEnvPath)
 	s.statsStore = NewStatsStore(statsPath)
 	s.loadPersistedStats()
 	s.dial = s.dialPublic
@@ -1082,7 +1085,13 @@ func (s *Server) acceptKCP() {
 			cfg.KeepAliveTimeout = 90 * time.Second
 			if isNoise {
 				// Exact v4.1-strict Noise smux settings (default 2 KB frames, 4 MB recv, 256 KB stream).
-				cfg.MaxFrameSize = rt.SmuxFrameSize
+				fs := rt.SmuxFrameSize
+				if fs < 1 {
+					fs = DefaultSmuxFrameSize
+				} else if fs > 65535 {
+					fs = 65535
+				}
+				cfg.MaxFrameSize = fs
 				cfg.MaxReceiveBuffer = 4 * 1024 * 1024
 				cfg.MaxStreamBuffer = 256 * 1024
 			} else {
@@ -1186,7 +1195,7 @@ func safeV42KCPMTU(peerBudget, maxUDP, udpCap, cfgMTU int) int {
 	if eff <= 0 {
 		eff = maxUDP
 	}
-	if maxUDP <= 1232 && udpCap >= MinUDPCap && udpCap < 1232 && eff > udpCap {
+	if maxUDP <= 1232 && udpCap > 0 && udpCap < 1232 && eff > udpCap {
 		eff = udpCap
 	}
 	safeMTU := eff - 320

@@ -116,8 +116,10 @@ if [[ -f "$HC_ENV" ]]; then
     esac
   done < "$HC_ENV"
 fi
-if [[ "$HC_MTU_MODE" == "custom" && "$HC_MTU" =~ ^[0-9]+$ ]] && (( HC_MTU >= 512 && HC_MTU <= 1400 )); then
-  exec "$HC_BIN" -udp "$HC_RELAY" -mtu "$HC_MTU" -privkey-file "$HC_KEY" "$HC_DOMAIN" "$HC_VLESS"
+if [[ "$HC_MTU_MODE" == "custom" && "$HC_MTU" =~ ^[0-9]+$ ]] && (( HC_MTU >= 1 )); then
+  EFF_MTU="$HC_MTU"
+  if (( EFF_MTU < 400 )); then EFF_MTU="400"; fi
+  exec "$HC_BIN" -udp "$HC_RELAY" -mtu "$EFF_MTU" -privkey-file "$HC_KEY" "$HC_DOMAIN" "$HC_VLESS"
 fi
 exec "$HC_BIN" -udp "$HC_RELAY" -privkey-file "$HC_KEY" "$HC_DOMAIN" "$HC_VLESS"
 RUNEOF

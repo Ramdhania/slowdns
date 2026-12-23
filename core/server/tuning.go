@@ -94,7 +94,7 @@ func DefaultRuntimeTuning() RuntimeTuning {
 // PresetRuntimeTuning returns a named main-server preset while keeping HC untouched.
 func PresetRuntimeTuning(name string, currentHCMTUMode string, currentHCMTU int) (RuntimeTuning, error) {
 	mode := normalizeHCMTUMode(currentHCMTUMode)
-	if currentHCMTU < MinHCMTU || currentHCMTU > MaxHCMTU {
+	if currentHCMTU < 1 {
 		currentHCMTU = DefaultHCMTU
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
@@ -160,26 +160,26 @@ func detectTuningPreset(t RuntimeTuning) string {
 }
 
 func (t RuntimeTuning) Validate() error {
-	if t.UDPCap < MinUDPCap || t.UDPCap > MaxUDPCap {
-		return fmt.Errorf("udpCap must be between %d and %d", MinUDPCap, MaxUDPCap)
+	if t.UDPCap < 1 {
+		return errors.New("udpCap must be >= 1")
 	}
-	if t.KCPWindow < MinKCPWindow || t.KCPWindow > MaxKCPWindow {
-		return fmt.Errorf("kcpWindow must be between %d and %d", MinKCPWindow, MaxKCPWindow)
+	if t.KCPWindow < 1 {
+		return errors.New("kcpWindow must be >= 1")
 	}
-	if t.PiggybackAckMs < MinPiggybackAckMs || t.PiggybackAckMs > MaxPiggybackAckMs {
-		return fmt.Errorf("piggybackAckMs must be between %d and %d", MinPiggybackAckMs, MaxPiggybackAckMs)
+	if t.PiggybackAckMs < 0 {
+		return errors.New("piggybackAckMs must be >= 0")
 	}
-	if t.KCPIntervalMs < MinKCPIntervalMs || t.KCPIntervalMs > MaxKCPIntervalMs {
-		return fmt.Errorf("kcpIntervalMs must be between %d and %d", MinKCPIntervalMs, MaxKCPIntervalMs)
+	if t.KCPIntervalMs < 1 {
+		return errors.New("kcpIntervalMs must be >= 1")
 	}
-	if t.SmuxFrameSize < MinSmuxFrameSize || t.SmuxFrameSize > MaxSmuxFrameSize {
-		return fmt.Errorf("smuxFrameSize must be between %d and %d", MinSmuxFrameSize, MaxSmuxFrameSize)
+	if t.SmuxFrameSize < 1 {
+		return errors.New("smuxFrameSize must be >= 1")
 	}
 	if t.HCMTUMode != HCMTUModePlain && t.HCMTUMode != HCMTUModeCustom {
 		return fmt.Errorf("hcMTUMode must be %q or %q", HCMTUModePlain, HCMTUModeCustom)
 	}
-	if t.HCMTU < MinHCMTU || t.HCMTU > MaxHCMTU {
-		return fmt.Errorf("hcMTU must be between %d and %d", MinHCMTU, MaxHCMTU)
+	if t.HCMTU < 1 {
+		return errors.New("hcMTU must be >= 1")
 	}
 	return nil
 }
@@ -224,7 +224,7 @@ func NewTuningManager(filePath, hcEnvPath string) *TuningManager {
 					if strings.TrimSpace(p.HCMTUMode) != "" {
 						cur.HCMTUMode = normalizeHCMTUMode(p.HCMTUMode)
 					}
-					if p.HCMTU != nil && *p.HCMTU >= MinHCMTU && *p.HCMTU <= MaxHCMTU {
+					if p.HCMTU != nil && *p.HCMTU >= 1 {
 						cur.HCMTU = *p.HCMTU
 					}
 					migratedLegacy = true
@@ -425,7 +425,7 @@ func readHCEnv(path string) (mode string, mtu int, ok bool) {
 			}
 		} else if strings.HasPrefix(line, "HC_MTU=") {
 			valStr := strings.TrimSpace(strings.Trim(strings.TrimPrefix(line, "HC_MTU="), `"'`))
-			if v, err := strconv.Atoi(valStr); err == nil && v >= MinHCMTU && v <= MaxHCMTU {
+			if v, err := strconv.Atoi(valStr); err == nil && v >= 1 {
 				mtu = v
 				foundAny = true
 			}

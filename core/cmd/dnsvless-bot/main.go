@@ -164,6 +164,19 @@ type OneFTTuningView struct {
 	AppLock       bool   `json:"appLock"`
 }
 
+type ResourceStatusView struct {
+	Profile         string `json:"profile"`
+	SrvGoMemLimitMB int    `json:"srvGoMemLimitMB"`
+	SrvMemoryMaxMB  int    `json:"srvMemoryMaxMB"`
+	FTGoMemLimitMB  int    `json:"ftGoMemLimitMB"`
+	MaxSessions     int    `json:"maxSessions"`
+	MaxStreams      int    `json:"maxStreams"`
+	MaxQPS          int    `json:"maxQPS"`
+	VPSCores        int    `json:"vpsCores"`
+	VPSMemTotalMB   int64  `json:"vpsMemTotalMB"`
+	DropInFound     bool   `json:"dropInFound"`
+}
+
 type PendingAction struct {
 	Kind         string
 	TargetID     int64
@@ -254,7 +267,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.4-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel Standalone sc-fast22 + Kernel Ideal Default + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.5-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel sc-fast22 + RAM&CPU Manager + Free Tuning + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
@@ -780,8 +793,8 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 
 	case strings.HasPrefix(data, "a:tune:hc:set:"):
 		val, err := strconv.Atoi(strings.TrimPrefix(data, "a:tune:hc:set:"))
-		if err != nil || val < 512 || val > 1400 {
-			b.answerCallback(cbID, "Nilai MTU HC harus 512–1400")
+		if err != nil || val < 1 {
+			b.answerCallback(cbID, "Nilai MTU HC harus angka bulat >= 1")
 			return
 		}
 		b.clearPending(admin.ID)
@@ -901,6 +914,39 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		tab := strings.TrimPrefix(data, "a:vps:tr:")
 		b.answerCallback(cbID, "Memuat trafik vnStat...")
 		b.showAdminVPSTraffic(chatID, msgID, admin.ID, tab)
+
+	case data == "a:vps:res":
+		b.answerCallback(cbID, "Memuat setelan RAM & CPU...")
+		b.showAdminVPSResources(chatID, msgID, admin.ID, "")
+
+	case data == "a:vps:res:custom":
+		b.answerCallback(cbID, "")
+		b.showAdminVPSResourcesCustom(chatID, msgID, admin.ID, "")
+
+	case strings.HasPrefix(data, "a:vps:res:set:"):
+		prof := strings.TrimPrefix(data, "a:vps:res:set:")
+		b.answerCallback(cbID, "Menerapkan profil RAM & CPU...")
+		b.applyAdminResources(chatID, msgID, admin.ID, map[string]any{"profile": prof}, false)
+
+	case strings.HasPrefix(data, "a:vps:res:e:"):
+		field := strings.TrimPrefix(data, "a:vps:res:e:")
+		b.answerCallback(cbID, "")
+		b.promptAdminResourceField(chatID, msgID, admin.ID, field)
+
+	case strings.HasPrefix(data, "a:vps:res:v:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "a:vps:res:v:"), ":", 2)
+		if len(parts) != 2 {
+			b.answerCallback(cbID, "Parameter tidak valid")
+			return
+		}
+		val, err := strconv.Atoi(parts[1])
+		if err != nil {
+			b.answerCallback(cbID, "Nilai tidak valid")
+			return
+		}
+		b.clearPending(admin.ID)
+		b.answerCallback(cbID, "Menyimpan setelan Custom RAM & CPU...")
+		b.applyAdminResources(chatID, msgID, admin.ID, map[string]any{parts[0]: val}, true)
 
 	case data == "a:reboot":
 		b.answerCallback(cbID, "")

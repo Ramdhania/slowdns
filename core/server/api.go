@@ -18,6 +18,7 @@ func (s *Server) newAPIServer() *http.Server {
 	mux.HandleFunc("/api/system/vps", s.withAPIAuth(s.handleAPISystemVPS))
 	mux.HandleFunc("/api/system/kernel", s.withAPIAuth(s.handleAPISystemKernel))
 	mux.HandleFunc("/api/system/1ft", s.withAPIAuth(s.handleAPISystem1FT))
+	mux.HandleFunc("/api/system/resources", s.withAPIAuth(s.handleAPISystemResources))
 	mux.HandleFunc("/api/system/restart", s.withAPIAuth(s.handleAPISystemRestart))
 	mux.HandleFunc("/api/system/reboot", s.withAPIAuth(s.handleAPISystemReboot))
 	mux.HandleFunc("/api/backup", s.withAPIAuth(s.handleAPIBackup))
@@ -224,6 +225,37 @@ func (s *Server) handleAPISystem1FT(w http.ResponseWriter, r *http.Request) {
 			"tuning":          updated,
 			"reloadTriggered": reloadTriggered,
 			"ftEnabled":       s.ftRelay != nil,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleAPISystemResources(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"resources": s.CurrentResourceStatus(),
+		})
+	case http.MethodPost:
+		if s.resources == nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "resource manager unavailable"})
+			return
+		}
+		var patch ResourcePatch
+		if err := decodeJSONBody(w, r, &patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		updated, err := s.resources.Update(s.CurrentResourceStatus(), patch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":         "updated",
+			"resources":      updated,
+			"applyTriggered": true,
 		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})

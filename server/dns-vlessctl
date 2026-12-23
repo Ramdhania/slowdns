@@ -65,6 +65,15 @@ try:
         print(json.dumps(req("GET", "/api/tuning"), indent=2))
     elif action == "1ft-tuning":
         print(json.dumps(req("GET", "/api/system/1ft"), indent=2))
+    elif action == "resources":
+        if len(args) < 1:
+            print(json.dumps(req("GET", "/api/system/resources"), indent=2))
+        else:
+            prof = args[0].strip().lower()
+            if prof not in ("default", "max"):
+                print("Profil RAM & CPU tidak dikenal. Pakai: default | max", file=sys.stderr)
+                sys.exit(2)
+            print(json.dumps(req("POST", "/api/system/resources", {"profile": prof}), indent=2))
     elif action == "vps":
         print(json.dumps(req("GET", "/api/system/vps"), indent=2))
     elif action == "kernel":
@@ -226,7 +235,7 @@ case "${1:-status}" in
     ;;
   esac
   ;;
- stats|stats-reset|vps|kernel|tuning|1ft-tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
+ stats|stats-reset|vps|kernel|resources|tuning|1ft-tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
   ;;
  join-code)
@@ -375,7 +384,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | restart-all | update | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
+  Server : status | log | restart | restart-all | update | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | resources [default|max] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

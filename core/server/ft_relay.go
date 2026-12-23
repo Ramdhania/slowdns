@@ -405,20 +405,20 @@ func detectOneFTPreset(t OneFTTuning) string {
 }
 
 func (t OneFTTuning) Validate() error {
-	if t.MTU < MinFTMTU || t.MTU > MaxFTMTU {
-		return fmt.Errorf("1ft mtu must be between %d and %d", MinFTMTU, MaxFTMTU)
+	if t.MTU < 1 {
+		return errors.New("1ft mtu must be >= 1")
 	}
-	if t.RecordQueue < MinFTRecordQueue || t.RecordQueue > MaxFTRecordQueue {
-		return fmt.Errorf("1ft recordQueue must be between %d and %d", MinFTRecordQueue, MaxFTRecordQueue)
+	if t.RecordQueue < 1 {
+		return errors.New("1ft recordQueue must be >= 1")
 	}
-	if t.KCPWindow < MinFTKCPWindow || t.KCPWindow > MaxFTKCPWindow {
-		return fmt.Errorf("1ft kcpWindow must be between %d and %d", MinFTKCPWindow, MaxFTKCPWindow)
+	if t.KCPWindow < 1 {
+		return errors.New("1ft kcpWindow must be >= 1")
 	}
-	if t.KCPInterval < MinFTKCPInterval || t.KCPInterval > MaxFTKCPInterval {
-		return fmt.Errorf("1ft kcpInterval must be between %d and %d", MinFTKCPInterval, MaxFTKCPInterval)
+	if t.KCPInterval < 1 {
+		return errors.New("1ft kcpInterval must be >= 1")
 	}
-	if t.UDPRcvBuf != 0 && (t.UDPRcvBuf < MinFTUDPRcvBuf || t.UDPRcvBuf > MaxFTUDPRcvBuf) {
-		return fmt.Errorf("1ft udpRcvBuf must be 0 or between %d and %d", MinFTUDPRcvBuf, MaxFTUDPRcvBuf)
+	if t.UDPRcvBuf < 0 {
+		return errors.New("1ft udpRcvBuf must be >= 0")
 	}
 	return nil
 }
@@ -560,22 +560,22 @@ func readOneFTEnv(path string) (OneFTTuning, bool) {
 		v := strings.TrimSpace(strings.Trim(parts[1], `"'`))
 		switch k {
 		case "FT_MTU":
-			if n, err := strconv.Atoi(v); err == nil && n >= MinFTMTU && n <= MaxFTMTU {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 				t.MTU = n
 				foundAny = true
 			}
 		case "FT_RECORD_QUEUE":
-			if n, err := strconv.Atoi(v); err == nil && n >= MinFTRecordQueue && n <= MaxFTRecordQueue {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 				t.RecordQueue = n
 				foundAny = true
 			}
 		case "FT_KCP_WINDOW":
-			if n, err := strconv.Atoi(v); err == nil && n >= MinFTKCPWindow && n <= MaxFTKCPWindow {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 				t.KCPWindow = n
 				foundAny = true
 			}
 		case "FT_KCP_INTERVAL":
-			if n, err := strconv.Atoi(v); err == nil && n >= MinFTKCPInterval && n <= MaxFTKCPInterval {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 				t.KCPInterval = n
 				foundAny = true
 			}
@@ -588,7 +588,7 @@ func readOneFTEnv(path string) (OneFTTuning, bool) {
 				foundAny = true
 			}
 		case "FT_UDP_RCVBUF":
-			if n, err := strconv.Atoi(v); err == nil && (n == 0 || (n >= MinFTUDPRcvBuf && n <= MaxFTUDPRcvBuf)) {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 				t.UDPRcvBuf = n
 				foundAny = true
 			}

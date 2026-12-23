@@ -111,10 +111,14 @@ func TestTuningManagerIsolationAndDualHCMode(t *testing.T) {
 		t.Fatalf("expected hc.env to override tuning.json on startup, got %+v", got)
 	}
 
-	// Out-of-bounds HC MTU must fail
-	badMTU := 2000
+	// Arbitrary positive HC MTU (e.g. 2000) is now allowed freely; <= 0 must fail
+	freeMTU := 2000
+	if gotFree, _, err := m2.Update(TuningPatch{HCMTU: &freeMTU}); err != nil || gotFree.HCMTU != 2000 {
+		t.Fatalf("expected free positive hcMTU=2000 to succeed, got %+v err=%v", gotFree, err)
+	}
+	badMTU := 0
 	if _, _, err := m2.Update(TuningPatch{HCMTU: &badMTU}); err == nil {
-		t.Fatal("expected validation error for hcMTU=2000")
+		t.Fatal("expected validation error for hcMTU=0")
 	}
 }
 

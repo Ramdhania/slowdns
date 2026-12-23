@@ -347,8 +347,11 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	}
 	rt := s.CurrentTuning()
 	// At default v4.1-strict (udpCap == 1232), keep full EDNS0 budget untouched.
-	if !tcp && s.cfg.MaxUDP <= 1232 && rt.UDPCap >= MinUDPCap && rt.UDPCap < 1232 && budget > rt.UDPCap {
+	if !tcp && s.cfg.MaxUDP <= 1232 && rt.UDPCap > 0 && rt.UDPCap < 1232 && budget > rt.UDPCap {
 		budget = rt.UDPCap
+		if budget < 128 {
+			budget = 128
+		}
 	}
 	// Never hold the state-map lock while waiting for KCP output.
 	p.send.Lock()

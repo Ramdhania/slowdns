@@ -605,7 +605,10 @@ func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 			{Text: "🌐 All Trafik", CallbackData: "a:vps:tr:all"},
 		},
 		{
+			{Text: "⚡ RAM & CPU", CallbackData: "a:vps:res"},
 			{Text: "📟 Live htop (Top 12)", CallbackData: "a:vps:htop"},
+		},
+		{
 			{Text: "🔌 Restart VPS", CallbackData: "a:reboot"},
 		},
 	}
@@ -618,6 +621,331 @@ func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 	})
 	kb := &tgInlineKeyboard{InlineKeyboard: rows}
 	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func formatResourceProfileBadge(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "default":
+		return "🛡️ <b>Default</b> <i>(Standar v6.4 • VPS 1–2 GB)</i>"
+	case "max":
+		return "🚀 <b>Max CpRm</b> <i>(100+ User • VPS 4 vCPU / 4 GB)</i>"
+	default:
+		return "🎛 <b>Custom</b> <i>(Diatur bebas oleh Admin)</i>"
+	}
+}
+
+func formatMemLimitLabel(mb int) string {
+	if mb <= 0 {
+		return "♾️ Unlimited"
+	}
+	if mb >= 1024 && mb%1024 == 0 {
+		return fmt.Sprintf("%d MB (%d GB)", mb, mb/1024)
+	}
+	return fmt.Sprintf("%d MB", mb)
+}
+
+func (b *Bot) showAdminVPSResources(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
+	var resp struct {
+		Resources ResourceStatusView `json:"resources"`
+	}
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/system/resources", nil, &resp); err != nil {
+		rows := [][]tgButton{}
+		if sw := b.serverSwitchRow("vps"); sw != nil {
+			rows = append(rows, sw)
+		}
+		rows = append(rows, []tgButton{{Text: "🔙 My VPS", CallbackData: "a:vps"}})
+		b.renderScreen(chatID, msgID,
+			"❌ Gagal memuat setelan RAM &amp; CPU ("+html.EscapeString(srv.Name)+"):\n<code>"+html.EscapeString(err.Error())+"</code>",
+			&tgInlineKeyboard{InlineKeyboard: rows},
+		)
+		return
+	}
+
+	r := resp.Resources
+	defBtn := "🛡️ Default"
+	maxBtn := "🚀 Max CpRm"
+	custBtn := "🎛 Custom"
+	switch strings.ToLower(strings.TrimSpace(r.Profile)) {
+	case "default":
+		defBtn = "✅ Default"
+	case "max":
+		maxBtn = "✅ Max CpRm"
+	default:
+		custBtn = "✅ Custom"
+	}
+
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+
+	hwLine := fmt.Sprintf("<b>%d vCPU</b> | <b>%d MB RAM</b>", r.VPSCores, r.VPSMemTotalMB)
+	if r.VPSMemTotalMB >= 1024 {
+		hwLine = fmt.Sprintf("<b>%d vCPU</b> | <b>%.1f GB RAM</b> (%d MB)", r.VPSCores, float64(r.VPSMemTotalMB)/1024.0, r.VPSMemTotalMB)
+	}
+
+	text := fmt.Sprintf(
+		"%s⚡ <b>RAM &amp; CPU — %s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🖥 Spek VPS : %s\n"+
+			"• 📌 Profil Aktif : %s\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"📊 <b>Batas Aktif Saat Ini:</b>\n"+
+			"• 🧠 Server GOMEMLIMIT : <b>%s</b>\n"+
+			"• 🧱 Server MemoryMax : <b>%s</b>\n"+
+			"• 🚀 1FTunnel GOMEMLIMIT : <b>%s</b>\n"+
+			"• 👥 Max Sessions (Utama) : <b>%d</b>\n"+
+			"• 🔀 Max Streams / Jalur : <b>%d</b>\n"+
+			"• ⚡ Max QPS / Jalur : <b>%d</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"💡 <b>Saran Setingan Ideal:</b>\n"+
+			"• 🛡️ <b>Default</b> (VPS 1–2 vCPU / 1–2 GB RAM, ≤70 user): Server <code>384/512 MB</code>, 1FT <code>192 MB</code>, <code>256</code> sesi, <code>2048</code> stream, <code>50000</code> QPS.\n"+
+			"• 🚀 <b>Max CpRm</b> (VPS 4 vCPU / 4 GB RAM, 100+ user): Server <code>1536/2048 MB</code>, 1FT <code>768 MB</code>, <code>512</code> sesi, <code>4096</code> stream, <code>80000</code> QPS.\n"+
+			"• 🎛 <b>Custom</b> (VPS 8 GB+ / bebas): Saran <code>GOMEMLIMIT</code> = 40–50%% total RAM VPS, <code>MemoryMax</code> = GOMEMLIMIT + 25–35%% (atau <code>0</code> = Unlimited), <code>1FT</code> = 15–20%% total RAM.\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<i>Perubahan diterapkan otomatis ke systemd &amp; config.json (±2 detik restart server &amp; 1FT • HTTP Custom &amp; Kernel tetap aman).</i>",
+		noticeBlock,
+		html.EscapeString(srv.Name),
+		hwLine,
+		formatResourceProfileBadge(r.Profile),
+		formatMemLimitLabel(r.SrvGoMemLimitMB),
+		formatMemLimitLabel(r.SrvMemoryMaxMB),
+		formatMemLimitLabel(r.FTGoMemLimitMB),
+		r.MaxSessions,
+		r.MaxStreams,
+		r.MaxQPS,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: defBtn, CallbackData: "a:vps:res:set:default"},
+				{Text: maxBtn, CallbackData: "a:vps:res:set:max"},
+			},
+			{
+				{Text: custBtn, CallbackData: "a:vps:res:custom"},
+			},
+			{
+				{Text: "🔄 Refresh", CallbackData: "a:vps:res"},
+				{Text: "🔙 My VPS", CallbackData: "a:vps"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) showAdminVPSResourcesCustom(chatID, msgID int64, adminID int64, notice string) {
+	b.clearPending(adminID)
+	srv := b.adminServer(adminID)
+	var resp struct {
+		Resources ResourceStatusView `json:"resources"`
+	}
+	if err := b.callNodeAPI(srv, http.MethodGet, "/api/system/resources", nil, &resp); err != nil {
+		b.showAdminVPSResources(chatID, msgID, adminID, "❌ Gagal memuat data Custom RAM &amp; CPU: <code>"+html.EscapeString(err.Error())+"</code>")
+		return
+	}
+	r := resp.Resources
+	noticeBlock := ""
+	if strings.TrimSpace(notice) != "" {
+		noticeBlock = notice + "\n━━━━━━━━━━━━━━━━━━━━\n"
+	}
+	memMaxShort := fmt.Sprintf("%dMB", r.SrvMemoryMaxMB)
+	if r.SrvMemoryMaxMB <= 0 {
+		memMaxShort = "Unlim"
+	}
+
+	text := fmt.Sprintf(
+		"%s🎛 <b>CUSTOM RAM &amp; CPU — %s</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🖥 Spek VPS : <b>%d vCPU</b> | <b>%d MB RAM</b>\n"+
+			"• 🧠 Server GOMEMLIMIT : <b>%s</b>\n"+
+			"• 🧱 Server MemoryMax : <b>%s</b>\n"+
+			"• 🚀 1FTunnel GOMEMLIMIT : <b>%s</b>\n"+
+			"• 👥 Max Sessions : <b>%d</b>\n"+
+			"• 🔀 Max Streams : <b>%d</b>\n"+
+			"• ⚡ Max QPS : <b>%d</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Pilih parameter yang ingin Anda ubah (bebas memasukkan angka berapa saja sesuai kebutuhan VPS):",
+		noticeBlock,
+		html.EscapeString(srv.Name),
+		r.VPSCores, r.VPSMemTotalMB,
+		formatMemLimitLabel(r.SrvGoMemLimitMB),
+		formatMemLimitLabel(r.SrvMemoryMaxMB),
+		formatMemLimitLabel(r.FTGoMemLimitMB),
+		r.MaxSessions,
+		r.MaxStreams,
+		r.MaxQPS,
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: fmt.Sprintf("🧠 Srv GoMem (%dMB)", r.SrvGoMemLimitMB), CallbackData: "a:vps:res:e:srvGoMemLimitMB"},
+				{Text: fmt.Sprintf("🧱 Srv MemMax (%s)", memMaxShort), CallbackData: "a:vps:res:e:srvMemoryMaxMB"},
+			},
+			{
+				{Text: fmt.Sprintf("🚀 1FT GoMem (%dMB)", r.FTGoMemLimitMB), CallbackData: "a:vps:res:e:ftGoMemLimitMB"},
+				{Text: fmt.Sprintf("👥 MaxSessions (%d)", r.MaxSessions), CallbackData: "a:vps:res:e:maxSessions"},
+			},
+			{
+				{Text: fmt.Sprintf("🔀 MaxStreams (%d)", r.MaxStreams), CallbackData: "a:vps:res:e:maxStreams"},
+				{Text: fmt.Sprintf("⚡ MaxQPS (%d)", r.MaxQPS), CallbackData: "a:vps:res:e:maxQPS"},
+			},
+			{
+				{Text: "🛡️ Default", CallbackData: "a:vps:res:set:default"},
+				{Text: "🚀 Max CpRm", CallbackData: "a:vps:res:set:max"},
+			},
+			{
+				{Text: "🔙 RAM & CPU", CallbackData: "a:vps:res"},
+				{Text: "🖥 My VPS", CallbackData: "a:vps"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) promptAdminResourceField(chatID, msgID int64, adminID int64, field string) {
+	var title, desc string
+	var rows [][]tgButton
+	switch field {
+	case "srvGoMemLimitMB":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_srvGoMemLimitMB"})
+		title = "🧠 UBAH SERVER GOMEMLIMIT (MB)"
+		desc = "Rem lunak GC untuk <code>dns-vless-server</code> (bebas angka bulat <b>≥ 1 MB</b>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>384</code> : Default (VPS 1–2 GB RAM)\n" +
+			"• <code>768</code> : VPS 2 GB RAM\n" +
+			"• <code>1536</code> ⭐ : Max CpRm (VPS 4 GB RAM / 100+ user)\n" +
+			"• <code>3072</code> : VPS 8 GB RAM\n\n" +
+			"Pilih tombol cepat atau ketik angka MB bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "384 MB (Default)", CallbackData: "a:vps:res:v:srvGoMemLimitMB:384"},
+				{Text: "768 MB", CallbackData: "a:vps:res:v:srvGoMemLimitMB:768"},
+			},
+			{
+				{Text: "1536 MB (Max CpRm)", CallbackData: "a:vps:res:v:srvGoMemLimitMB:1536"},
+				{Text: "3072 MB", CallbackData: "a:vps:res:v:srvGoMemLimitMB:3072"},
+			},
+		}
+	case "srvMemoryMaxMB":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_srvMemoryMaxMB"})
+		title = "🧱 UBAH SERVER MEMORYMAX SYSTEMD (MB)"
+		desc = "Batas keras RAM systemd untuk <code>dns-vless-server</code> (bebas angka bulat <b>≥ 0 MB</b>, <code>0</code> = Unlimited).\n\n" +
+			"💡 <b>Saran Ideal:</b> 25–35% lebih besar dari <code>GOMEMLIMIT</code>.\n" +
+			"• <code>512</code> : Default (VPS 1–2 GB RAM)\n" +
+			"• <code>1024</code> : VPS 2 GB RAM\n" +
+			"• <code>2048</code> ⭐ : Max CpRm (VPS 4 GB RAM / 2 GB)\n" +
+			"• <code>0</code> : Unlimited (tanpa batas systemd)\n\n" +
+			"Pilih tombol cepat atau ketik angka MB bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "512 MB (Default)", CallbackData: "a:vps:res:v:srvMemoryMaxMB:512"},
+				{Text: "1024 MB", CallbackData: "a:vps:res:v:srvMemoryMaxMB:1024"},
+			},
+			{
+				{Text: "2048 MB (Max CpRm)", CallbackData: "a:vps:res:v:srvMemoryMaxMB:2048"},
+				{Text: "♾️ 0 (Unlimited)", CallbackData: "a:vps:res:v:srvMemoryMaxMB:0"},
+			},
+		}
+	case "ftGoMemLimitMB":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_ftGoMemLimitMB"})
+		title = "🚀 UBAH 1FTUNNEL GOMEMLIMIT (MB)"
+		desc = "Rem lunak memori untuk <code>dns-vless-1ft</code> (bebas angka bulat <b>≥ 1 MB</b>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>192</code> : Default (VPS 1–2 GB RAM)\n" +
+			"• <code>384</code> : VPS 2 GB RAM\n" +
+			"• <code>768</code> ⭐ : Max CpRm (VPS 4 GB RAM / 100+ user)\n" +
+			"• <code>1536</code> : VPS 8 GB RAM\n\n" +
+			"Pilih tombol cepat atau ketik angka MB bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "192 MB (Default)", CallbackData: "a:vps:res:v:ftGoMemLimitMB:192"},
+				{Text: "384 MB", CallbackData: "a:vps:res:v:ftGoMemLimitMB:384"},
+			},
+			{
+				{Text: "768 MB (Max CpRm)", CallbackData: "a:vps:res:v:ftGoMemLimitMB:768"},
+				{Text: "1536 MB", CallbackData: "a:vps:res:v:ftGoMemLimitMB:1536"},
+			},
+		}
+	case "maxSessions":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_maxSessions"})
+		title = "👥 UBAH MAX SESSIONS (CONFIG.JSON)"
+		desc = "Batas sesi KCP/smux bersamaan pada Server Utama (bebas angka bulat <b>≥ 1</b>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>256</code> : Default (cukup hingga ~85 user MaxDNS MAX)\n" +
+			"• <code>512</code> ⭐ : Max CpRm (target 100–150+ user bersamaan)\n" +
+			"• <code>1024</code> : Skala besar (VPS 4–8 GB RAM)\n\n" +
+			"Pilih tombol cepat atau ketik angka bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "256 (Default)", CallbackData: "a:vps:res:v:maxSessions:256"},
+				{Text: "512 (Max CpRm)", CallbackData: "a:vps:res:v:maxSessions:512"},
+				{Text: "1024", CallbackData: "a:vps:res:v:maxSessions:1024"},
+			},
+		}
+	case "maxStreams":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_maxStreams"})
+		title = "🔀 UBAH MAX STREAMS / JALUR (CONFIG.JSON)"
+		desc = "Batas koneksi TCP/UDP paralel per jalur (Utama, HC, dan 1FT masing-masing mendapat pool sebesar ini; bebas angka bulat <b>≥ 1</b>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>2048</code> : Default (cukup ~100 user ringan)\n" +
+			"• <code>4096</code> ⭐ : Max CpRm (target 100–250 user bersamaan)\n" +
+			"• <code>8192</code> : Trafik sangat padat (VPS 8 GB RAM)\n\n" +
+			"Pilih tombol cepat atau ketik angka bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "2048 (Default)", CallbackData: "a:vps:res:v:maxStreams:2048"},
+				{Text: "4096 (Max CpRm)", CallbackData: "a:vps:res:v:maxStreams:4096"},
+				{Text: "8192", CallbackData: "a:vps:res:v:maxStreams:8192"},
+			},
+		}
+	case "maxQPS":
+		b.setPending(adminID, PendingAction{Kind: "admin_res_maxQPS"})
+		title = "⚡ UBAH MAX QPS / JALUR (CONFIG.JSON)"
+		desc = "Batas query DNS per detik per jalur (bebas angka bulat <b>≥ 100</b>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>50000</code> : Default\n" +
+			"• <code>80000</code> ⭐ : Max CpRm (100+ user)\n" +
+			"• <code>150000</code> : Trafik super padat\n\n" +
+			"Pilih tombol cepat atau ketik angka bebas:"
+		rows = [][]tgButton{
+			{
+				{Text: "50000 (Default)", CallbackData: "a:vps:res:v:maxQPS:50000"},
+				{Text: "80000 (Max CpRm)", CallbackData: "a:vps:res:v:maxQPS:80000"},
+				{Text: "150000", CallbackData: "a:vps:res:v:maxQPS:150000"},
+			},
+		}
+	default:
+		b.showAdminVPSResourcesCustom(chatID, msgID, adminID, "")
+		return
+	}
+	rows = append(rows, []tgButton{{Text: "❌ Batal", CallbackData: "a:vps:res:custom"}})
+	text := fmt.Sprintf("<b>%s</b>\n━━━━━━━━━━━━━━━━━━━━\n%s", title, desc)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) applyAdminResources(chatID, msgID int64, adminID int64, payload map[string]any, stayCustom bool) {
+	var res struct {
+		Status    string             `json:"status"`
+		Resources ResourceStatusView `json:"resources"`
+	}
+	if err := b.callAdminAPI(adminID, http.MethodPost, "/api/system/resources", payload, &res); err != nil {
+		if stayCustom {
+			b.showAdminVPSResourcesCustom(chatID, msgID, adminID, "❌ Gagal menyimpan RAM &amp; CPU: <code>"+html.EscapeString(err.Error())+"</code>")
+		} else {
+			b.showAdminVPSResources(chatID, msgID, adminID, "❌ Gagal menerapkan profil RAM &amp; CPU: <code>"+html.EscapeString(err.Error())+"</code>")
+		}
+		return
+	}
+	notice := "✅ <b>Setelan RAM &amp; CPU disimpan &amp; diterapkan otomatis!</b> Service server &amp; 1FT direstart (±2 detik) • HC &amp; Kernel tidak terganggu."
+	if stayCustom {
+		b.showAdminVPSResourcesCustom(chatID, msgID, adminID, notice)
+	} else {
+		b.showAdminVPSResources(chatID, msgID, adminID, notice)
+	}
 }
 
 func (b *Bot) showAdminVPSHtop(chatID, msgID int64, adminID int64, sortBy string) {
@@ -1193,7 +1521,7 @@ func (b *Bot) showAdminHCTuning(chatID, msgID int64, adminID int64, notice strin
 		"%s📱 <b>MODE &amp; MTU HTTP CUSTOM (hc-slowdns)</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 📌 Mode Aktif : %s\n"+
-			"• 📏 Rentang MTU : <code>512 – 1400</code> B\n"+
+			"• 📏 MTU Custom : <b>Bebas (≥ 1 B)</b> <i>(saran ideal: 950–1000 seluler / 1232 Wi-Fi)</i>\n"+
 			"• 🔒 Isolasi : <i>Terpisah penuh dari Server Utama &amp; kernel tetap standar Ubuntu.</i>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"💡 <b>Saran Pemilihan MTU HC:</b>\n"+
@@ -1224,7 +1552,7 @@ func (b *Bot) showAdminHCTuning(chatID, msgID int64, adminID int64, notice strin
 				{Text: "1232", CallbackData: "a:tune:hc:set:1232"},
 			},
 			{
-				{Text: "✏️ Ketik MTU Bebas (512–1400)", CallbackData: "a:tune:e:hcMTU"},
+				{Text: "✏️ Ketik MTU Bebas (Tanpa Batas)", CallbackData: "a:tune:e:hcMTU"},
 			},
 			{
 				{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"},
@@ -1343,9 +1671,9 @@ func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice stri
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"• 📡 Status Relay : %s\n"+
 			"• 🎯 Preset 1FT : <b>%s</b>\n"+
-			"• 📏 MTU DNS : <b>%d B</b> <i>(512–1400)</i>\n"+
-			"• 🪟 KCP Window : <b>%d</b> <i>(128–16384)</i>\n"+
-			"• 📦 Record Queue : <b>%d</b> <i>(100–8192)</i>\n"+
+			"• 📏 MTU DNS : <b>%d B</b> <i>(saran ideal: 1000–1232)</i>\n"+
+			"• 🪟 KCP Window : <b>%d</b> <i>(saran ideal: 2048–4096)</i>\n"+
+			"• 📦 Record Queue : <b>%d</b> <i>(saran ideal: 2048–4096)</i>\n"+
 			"• 🔁 KCP Interval : <b>%d ms</b>\n"+
 			"• 🔒 App Lock : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
@@ -1415,7 +1743,8 @@ func (b *Bot) promptAdmin1FTTuningField(chatID, msgID int64, adminID int64, fiel
 	case "mtu":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_mtu"})
 		title = "📏 UBAH MTU 1FTUNNEL"
-		desc = "Masukkan angka bulat <b>512 – 1400</b> untuk flag <code>-mtu</code> pada <code>dns-vless-1ft-bin</code>:\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk flag <code>-mtu</code> pada <code>dns-vless-1ft-bin</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>1232</code> ⭐ : Default resmi sc-fast22 (speed &amp; stabilitas optimal).\n" +
 			"• <code>950 – 1000</code> : Alternatif jika resolver seluler membuang paket &gt;1050 B."
 		rows = [][]tgButton{
@@ -1428,10 +1757,11 @@ func (b *Bot) promptAdmin1FTTuningField(chatID, msgID int64, adminID int64, fiel
 	case "kcpWindow":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_kcpWindow"})
 		title = "🪟 UBAH KCP WINDOW 1FTUNNEL"
-		desc = "Mengatur <code>SLOWDNS_KCP_WINDOW</code> (rentang <b>128 – 16384</b>):\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk <code>SLOWDNS_KCP_WINDOW</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>1024</code> : Hemat RAM / anti-jitter.\n" +
 			"• <code>2048</code> ⭐ : Default resmi VPS 1–2 Core.\n" +
-			"• <code>3072 – 4096</code> : VPS 2–4 Core (speed tinggi)."
+			"• <code>3072 – 4096</code> : VPS 2–4 Core (100+ user / speed tinggi)."
 		rows = [][]tgButton{
 			{
 				{Text: "1024", CallbackData: "a:tune:1ft:set:kcpWindow:1024"},
@@ -1445,7 +1775,8 @@ func (b *Bot) promptAdmin1FTTuningField(chatID, msgID int64, adminID int64, fiel
 	case "recordQueue":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_recordQueue"})
 		title = "📦 UBAH RECORD QUEUE 1FTUNNEL"
-		desc = "Mengatur flag <code>-record-queue</code> (rentang <b>100 – 8192</b>):\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk flag <code>-record-queue</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>1024</code> : Ringan.\n" +
 			"• <code>2048</code> ⭐ : Default resmi sc-fast22.\n" +
 			"• <code>4096</code> : Untuk trafik padat banyak user."
@@ -1868,11 +2199,12 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_hcMTU"})
 		cancelCB = "a:tune:hc"
 		title = "✏️ KETIK CUSTOM MTU HTTP CUSTOM"
-		desc = "Masukkan angka bulat <b>512 – 1400</b> untuk flag <code>-mtu</code> pada <code>dns-vless-hc-bin</code>:\n\n" +
-			"• <code>950</code> atau <code>1000</code> ⭐ : Saran paling stabil di kartu seluler (anti-drop &gt;1050 B).\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk flag <code>-mtu</code> pada <code>dns-vless-hc-bin</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>950</code> atau <code>1000</code> ⭐ : Paling stabil di kartu seluler (anti-drop &gt;1050 B).\n" +
 			"• <code>850–900</code> : Resolver ketat / sinyal lemah.\n" +
 			"• <code>1100–1232</code> : Speed puncak tinggi bila resolver longgar.\n\n" +
-			"Ketik angka lalu kirim, atau pilih tombol di bawah:"
+			"Ketik angka bebas lalu kirim, atau pilih tombol cepat:"
 		rows = [][]tgButton{
 			{
 				{Text: "🟢 Kembali ke Mode Polos v4.7", CallbackData: "a:tune:hc:plain"},
@@ -1886,11 +2218,12 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "udpCap":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_udpCap"})
 		title = "📡 UBAH BATAS UDP SERVER UTAMA"
-		desc = "Mengatur batas maksimal jawaban DNS UDP untuk <b>MaxDNS, DeemXray &amp; DnsVlessL</b> (rentang <b>512–1232</b>).\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk batas jawaban DNS UDP <b>MaxDNS, DeemXray &amp; DnsVlessL</b>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>1232</code> ⭐ : Default v4.1 (budget penuh tanpa potong paket).\n" +
 			"• <code>1024</code> : Alternatif jika resolver operator memotong &gt;1050 B.\n" +
 			"• <code>950</code> : Resolver sangat ketat.\n\n" +
-			"Pilih tombol cepat atau ketik angka 512–1232:"
+			"Pilih tombol cepat atau ketik angka bebas:"
 		rows = [][]tgButton{
 			{
 				{Text: "950", CallbackData: "a:tune:set:udpCap:950"},
@@ -1901,11 +2234,12 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "kcpWindow":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpWindow"})
 		title = "🪟 UBAH KCP WINDOW SERVER UTAMA"
-		desc = "Mengatur ukuran jendela pengiriman KCP (rentang <b>32–8192</b>).\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1</b>) untuk ukuran jendela pengiriman KCP.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>1024</code> : Mode hemat memori / Low Ping.\n" +
 			"• <code>4096</code> : Noise Cap (batas otomatis MaxDNS).\n" +
 			"• <code>8192</code> ⭐ : Default v4.1 (Plain 8192 / Noise otomatis 4096).\n\n" +
-			"Pilih tombol cepat atau ketik angka 32–8192:"
+			"Pilih tombol cepat atau ketik angka bebas:"
 		rows = [][]tgButton{
 			{
 				{Text: "512", CallbackData: "a:tune:set:kcpWindow:512"},
@@ -1919,10 +2253,11 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "piggybackAckMs":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_piggybackAckMs"})
 		title = "⏱ UBAH PIGGYBACK ACK WAIT (MS)"
-		desc = "Waktu tunggu paket keluar pada worker DNS (rentang <b>0–20 ms</b>).\n\n" +
+		desc = "Bebas masukkan angka bulat (<b>≥ 0 ms</b>) untuk waktu tunggu paket keluar worker DNS.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>0 ms</code> ⭐ : Default v4.1 (tunggu 200µs saja — ping paling kecil &amp; worker tidak macet).\n" +
 			"• <code>2–10 ms</code> : Menahan worker lebih lama (hanya untuk tes khusus).\n\n" +
-			"Pilih tombol cepat atau ketik angka 0–20:"
+			"Pilih tombol cepat atau ketik angka bebas:"
 		rows = [][]tgButton{
 			{
 				{Text: "0 ms (Default v4.1)", CallbackData: "a:tune:set:piggybackAckMs:0"},
@@ -1937,11 +2272,12 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "kcpIntervalMs":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_kcpIntervalMs"})
 		title = "🔁 UBAH KCP INTERVAL (MS)"
-		desc = "Interval tick internal KCP (rentang <b>10–40 ms</b>).\n\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1 ms</b>) untuk interval tick internal KCP.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
 			"• <code>10 ms</code> ⭐ : Default v4.1 (respons cepat &amp; ping rendah).\n" +
 			"• <code>15–20 ms</code> : Moderat.\n" +
 			"• <code>30–40 ms</code> : Hemat CPU di sinyal lemah.\n\n" +
-			"Pilih tombol cepat atau ketik angka 10–40:"
+			"Pilih tombol cepat atau ketik angka bebas:"
 		rows = [][]tgButton{
 			{
 				{Text: "10 ms (Default v4.1)", CallbackData: "a:tune:set:kcpIntervalMs:10"},
@@ -1956,10 +2292,11 @@ func (b *Bot) promptAdminTuningField(chatID, msgID int64, adminID int64, field s
 	case "smuxFrameSize":
 		b.setPending(adminID, PendingAction{Kind: "admin_tune_smuxFrameSize"})
 		title = "📦 UBAH SMUX FRAME SIZE (BYTE)"
-		desc = "Ukuran chunk frame <code>smux</code> untuk sesi baru (rentang <b>1024–8192 B</b>).\n\n" +
-			"• <code>1024–2048 B</code> : Ping &amp; buka web paling responsif (default: 2048).\n" +
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1 B</b>) untuk ukuran chunk frame <code>smux</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>1024–2048 B</code> ⭐ : Ping &amp; buka web paling responsif (default: 2048).\n" +
 			"• <code>4096–8192 B</code> : Unduhan file besar sedikit lebih efisien.\n\n" +
-			"Pilih tombol cepat atau ketik angka 1024–8192:"
+			"Pilih tombol cepat atau ketik angka bebas:"
 		rows = [][]tgButton{
 			{
 				{Text: "1024 (1 KB)", CallbackData: "a:tune:set:smuxFrameSize:1024"},
@@ -3350,21 +3687,30 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.showAdminServerDetail(chatID, 0, user.ID, act.TargetServerID, "✅ <b>Nama server berhasil diperbarui!</b>")
 
+	case "admin_res_srvGoMemLimitMB", "admin_res_srvMemoryMaxMB", "admin_res_ftGoMemLimitMB", "admin_res_maxSessions", "admin_res_maxStreams", "admin_res_maxQPS":
+		field := strings.TrimPrefix(act.Kind, "admin_res_")
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		minV := 1
+		if field == "srvMemoryMaxMB" {
+			minV = 0
+		} else if field == "maxQPS" {
+			minV = 100
+		}
+		if err != nil || val < minV {
+			b.sendMessage(chatID,
+				fmt.Sprintf("⚠️ Nilai tidak valid. Masukkan angka bulat <b>≥ %d</b>.", minV),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:vps:res:custom"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdminResources(chatID, 0, user.ID, map[string]any{field: val}, true)
+
 	case "admin_tune_1ft_mtu", "admin_tune_1ft_kcpWindow", "admin_tune_1ft_recordQueue":
 		field := strings.TrimPrefix(act.Kind, "admin_tune_1ft_")
 		val, err := strconv.Atoi(strings.TrimSpace(text))
-		minV, maxV := 0, 0
-		switch field {
-		case "mtu":
-			minV, maxV = 512, 1400
-		case "kcpWindow":
-			minV, maxV = 128, 16384
-		case "recordQueue":
-			minV, maxV = 100, 8192
-		}
-		if err != nil || val < minV || val > maxV {
+		if err != nil || val < 1 {
 			b.sendMessage(chatID,
-				fmt.Sprintf("⚠️ Nilai 1FTunnel tidak valid. Masukkan angka bulat antara <b>%d</b> sampai <b>%d</b>.", minV, maxV),
+				"⚠️ Nilai 1FTunnel tidak valid. Masukkan angka bulat positif (<b>≥ 1</b>).",
 				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune:1ft"}}}})
 			return
 		}
@@ -3373,9 +3719,9 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 
 	case "admin_tune_hcMTU":
 		val, err := strconv.Atoi(strings.TrimSpace(text))
-		if err != nil || val < 512 || val > 1400 {
+		if err != nil || val < 1 {
 			b.sendMessage(chatID,
-				"⚠️ Nilai MTU HC tidak valid. Masukkan angka bulat antara <b>512</b> sampai <b>1400</b> (saran: <code>950</code> atau <code>1000</code>).",
+				"⚠️ Nilai MTU HC tidak valid. Masukkan angka bulat positif (<b>≥ 1</b>; saran ideal: <code>950</code> atau <code>1000</code>).",
 				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune:hc"}}}})
 			return
 		}
@@ -3385,22 +3731,13 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 	case "admin_tune_udpCap", "admin_tune_kcpWindow", "admin_tune_piggybackAckMs", "admin_tune_kcpIntervalMs", "admin_tune_smuxFrameSize":
 		field := strings.TrimPrefix(act.Kind, "admin_tune_")
 		val, err := strconv.Atoi(strings.TrimSpace(text))
-		minV, maxV := 0, 0
-		switch field {
-		case "udpCap":
-			minV, maxV = 512, 1232
-		case "kcpWindow":
-			minV, maxV = 32, 8192
-		case "piggybackAckMs":
-			minV, maxV = 0, 20
-		case "kcpIntervalMs":
-			minV, maxV = 10, 40
-		case "smuxFrameSize":
-			minV, maxV = 1024, 8192
+		minV := 1
+		if field == "piggybackAckMs" {
+			minV = 0
 		}
-		if err != nil || val < minV || val > maxV {
+		if err != nil || val < minV {
 			b.sendMessage(chatID,
-				fmt.Sprintf("⚠️ Nilai tidak valid. Masukkan angka bulat antara <b>%d</b> sampai <b>%d</b>.", minV, maxV),
+				fmt.Sprintf("⚠️ Nilai tidak valid. Masukkan angka bulat <b>≥ %d</b>.", minV),
 				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune"}}}})
 			return
 		}

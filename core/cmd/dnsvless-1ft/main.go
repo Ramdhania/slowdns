@@ -56,10 +56,11 @@ type ftServer struct {
 	xqMu       sync.RWMutex
 	xqSessions map[turbotunnel.ClientID]*xqConn
 
-	kcpMu     sync.Mutex
-	kcpQTypes map[turbotunnel.ClientID]uint16
-	kcpConns  map[turbotunnel.ClientID]*kcp.UDPSession
-	kcpMTUs   map[turbotunnel.ClientID]int
+	kcpMu      sync.Mutex
+	kcpQTypes  map[turbotunnel.ClientID]uint16
+	kcpBudgets map[turbotunnel.ClientID]int
+	kcpConns   map[turbotunnel.ClientID]*kcp.UDPSession
+	kcpMTUs    map[turbotunnel.ClientID]int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -190,6 +191,7 @@ func main() {
 		pconn:         turbotunnel.NewQueuePacketConn(udpConn.LocalAddr(), sessionIdleTimeout),
 		xqSessions:    make(map[turbotunnel.ClientID]*xqConn, 64),
 		kcpQTypes:     make(map[turbotunnel.ClientID]uint16, 64),
+		kcpBudgets:    make(map[turbotunnel.ClientID]int, 64),
 		kcpConns:      make(map[turbotunnel.ClientID]*kcp.UDPSession, 64),
 		kcpMTUs:       make(map[turbotunnel.ClientID]int, 64),
 		ctx:           ctx,
@@ -436,8 +438,8 @@ func (s *ftServer) handleXQQuery(query *dns.Message, dataLabels dns.Name, q dns.
 		maxPay = 3
 	}
 	var piggyWait time.Duration
-	if queuedJobs < 8 {
-		piggyWait = 1200 * time.Microsecond
+	if pkt.Flags&xqFlagData != 0 && queuedJobs < 4 {
+		piggyWait = 400 * time.Microsecond
 	}
 	replyBytes, alive := sess.onPacketAndBuildReply(time.Now(), pkt, maxPay, piggyWait)
 	if !alive {
@@ -452,7 +454,7 @@ func (s *ftServer) handleXQQuery(query *dns.Message, dataLabels dns.Name, q dns.
 		_, _ = s.udpConn.WriteToUDP(wire, clientAddr)
 		return
 	}
-	ackOnly := (&xqPacket{Ack: pkt.Seq}).appendTo(make([]byte, 0, 3))
+	ackOnly := (&xqPacket{Ack: sess.currentAck()}).appendTo(make([]byte, 0, 3))
 	ans = encode1FTAnswers(q.Name, q.Type, ackOnly)
 	if wire, err := build1FTDNSResponse(query, ans, dns.RcodeNoError, hasOPT, s.maxUDP); err == nil {
 		_, _ = s.udpConn.WriteToUDP(wire, clientAddr)
@@ -553,13 +555,17 @@ func nextKCPPacket(r *bytes.Reader) ([]byte, error) {
 }
 
 func safeKCPMTUFor1FTQType(qtype uint16, budget int) int {
-	maxPay := maxRawPayload1FT(qtype, budget, 90, true)
+	if budget < 512 {
+		budget = 512
+	}
+	// Use worst-case 255-byte QNAME wire length so any KCP segment fits even on full upstream data queries.
+	maxPay := maxRawPayload1FT(qtype, budget, 255, true)
 	mtu := maxPay - 2
 	if mtu > 900 {
 		mtu = 900
 	}
-	if mtu < 120 {
-		mtu = 120
+	if mtu < 80 {
+		mtu = 80
 	}
 	return mtu
 }
@@ -578,8 +584,10 @@ func (s *ftServer) handleKCPQuery(query *dns.Message, dataLabels dns.Name, q dns
 
 	s.kcpMu.Lock()
 	prevQT := s.kcpQTypes[id]
-	if prevQT != q.Type {
+	prevBudget := s.kcpBudgets[id]
+	if prevQT != q.Type || prevBudget != budget {
 		s.kcpQTypes[id] = q.Type
+		s.kcpBudgets[id] = budget
 		if kc := s.kcpConns[id]; kc != nil {
 			target := safeKCPMTUFor1FTQType(q.Type, budget)
 			if s.kcpMTUs[id] != target && kc.SetMtu(target) {
@@ -627,19 +635,25 @@ func (s *ftServer) handleKCPQuery(query *dns.Message, dataLabels dns.Name, q dns
 			break
 		}
 		if len(payload)+2+len(pkt) > maxPay {
-			s.pconn.Stash(pkt, id)
+			if len(payload) > 0 || qnameWireLen > 120 {
+				s.pconn.Stash(pkt, id)
+			}
 			break
 		}
 		cand := append(payload, byte(len(pkt)>>8), byte(len(pkt)))
 		cand = append(cand, pkt...)
 		ans := encode1FTAnswers(q.Name, q.Type, cand)
 		if ans == nil {
-			s.pconn.Stash(pkt, id)
+			if len(payload) > 0 || qnameWireLen > 120 {
+				s.pconn.Stash(pkt, id)
+			}
 			break
 		}
 		wire, err := build1FTDNSResponse(query, ans, dns.RcodeNoError, hasOPT, s.maxUDP)
 		if err != nil || len(wire) > budget {
-			s.pconn.Stash(pkt, id)
+			if len(payload) > 0 || qnameWireLen > 120 {
+				s.pconn.Stash(pkt, id)
+			}
 			break
 		}
 		payload = cand
@@ -685,7 +699,11 @@ func (s *ftServer) acceptKCPSessions(ln *kcp.Listener) {
 		if qt == 0 {
 			qt = 16
 		}
-		mtu := safeKCPMTUFor1FTQType(qt, s.maxUDP)
+		effBudget := s.kcpBudgets[id]
+		if effBudget <= 0 {
+			effBudget = s.maxUDP
+		}
+		mtu := safeKCPMTUFor1FTQType(qt, effBudget)
 		if conn.SetMtu(mtu) {
 			s.kcpMTUs[id] = mtu
 		}
@@ -701,6 +719,7 @@ func (s *ftServer) acceptKCPSessions(ln *kcp.Listener) {
 					delete(s.kcpConns, id)
 					delete(s.kcpMTUs, id)
 					delete(s.kcpQTypes, id)
+					delete(s.kcpBudgets, id)
 				}
 				s.kcpMu.Unlock()
 				_ = conn.Close()

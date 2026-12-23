@@ -531,6 +531,9 @@ func (c *xqConn) buildReplyLocked(now time.Time, maxPayload int) []byte {
 					retransmitExtra = true
 					break
 				}
+			} else {
+				// Chunk needs a shorter poll query to fit; request immediate poll via FlagMore.
+				retransmitExtra = true
 			}
 		}
 	}
@@ -700,6 +703,13 @@ func (c *xqConn) Close() error {
 	c.closeLocked()
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *xqConn) currentAck() uint16 {
+	c.mu.Lock()
+	ack := c.rcvNext
+	c.mu.Unlock()
+	return ack
 }
 
 func (c *xqConn) isIdle(now time.Time, timeout time.Duration) bool {

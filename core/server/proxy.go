@@ -229,7 +229,7 @@ func (s *Server) handleVLESSConnWithSession(stream net.Conn, sess *smux.Session,
 	// DeemXray latest probe 02 handshake on plain smux session.
 	// Lift the 512B anti-amplification budget early (same as Noise) while authTimeout
 	// still enforces valid UUID authentication on the first data stream.
-	if firstByte == 2 && vlessSess != nil && !vlessSess.IsEnabled() {
+	if firstByte == 2 && vlessSess != nil {
 		vlessSess.Enable()
 		if p != nil {
 			p.authenticated.Store(true)

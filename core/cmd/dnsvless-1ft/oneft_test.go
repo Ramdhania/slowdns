@@ -351,4 +351,14 @@ func TestXQConnFullDuplexAndOutOfOrderSACK(t *testing.T) {
 	if string(readBuf[:n]) != "HELLOWORLD" {
 		t.Fatalf("unexpected reassembled upstream: %q", string(readBuf[:n]))
 	}
+	if conn.currentAck() != 2 {
+		t.Fatalf("expected currentAck() == 2, got %d", conn.currentAck())
+	}
+	for _, qt := range []uint16{1, 2, 5, 10, 15, 16, 28, 33, 37, 44, 52, 61, 64, 65} {
+		m1232 := safeKCPMTUFor1FTQType(qt, 1232)
+		m512 := safeKCPMTUFor1FTQType(qt, 512)
+		if m1232 < 80 || m512 < 80 || m512 > m1232 {
+			t.Fatalf("bad KCP MTU bounds for qtype %d: m1232=%d m512=%d", qt, m1232, m512)
+		}
+	}
 }

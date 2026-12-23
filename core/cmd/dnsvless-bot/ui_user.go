@@ -737,7 +737,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		}
 		extraInfo = ftKeyLine +
 			fmt.Sprintf("• 📡 DNS Resolver : <code>%s</code>\n", html.EscapeString(resHost)) +
-			"• ⚙️ Mode 1FTunnel : <b>Otomatis (sc-fast22 • 1FTunnel 0.7.22+)</b>\n"
+			"• ⚙️ Mode 1FTunnel : <b>1FT2 Recomend</b>, • Suport 1F A AAAA\n"
 		if mode == "1FT_RAW443" {
 			mode = "1FT_WS443"
 		} else if mode != "1FT_WS443" {

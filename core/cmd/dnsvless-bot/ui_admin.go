@@ -1171,6 +1171,7 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string)
 	srv := b.adminServer(adminID)
 	var resp struct {
 		Domain         string           `json:"domain"`
+		DXDomain       string           `json:"dxDomain"`
 		Nameserver     string           `json:"nameserver"`
 		PublicKey      string           `json:"publicKey"`
 		HCDomain       string           `json:"hcDomain"`
@@ -1219,8 +1220,8 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string)
 	text := fmt.Sprintf(
 		"%s📊 <b>STATISTIK SERVER — %s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"• 🌍 Domain : <code>%s</code>\n"+
-			"• 🧭 Nameserver : <code>%s</code>\n"+
+			"• 🌍 Domain (MaxDNS) : <code>%s</code>%s\n"+
+			"• 🧭 Host A (NS) : <code>%s</code>\n"+
 			"• 🔐 Public Key : %s\n"+
 			"• 🔑 Akun : <b>%d aktif</b> / %d total\n"+
 			"• ⚡ Sesi Online : <b>%d</b> / %d\n"+
@@ -1236,6 +1237,12 @@ func (b *Bot) showAdminStatus(chatID, msgID int64, adminID int64, notice string)
 		noticeBlock,
 		html.EscapeString(srv.Name),
 		html.EscapeString(resp.Domain),
+		func() string {
+			if resp.DXDomain != "" && resp.DXDomain != "dx."+resp.Domain {
+				return "\n• 🔗 DeemXray : <code>" + html.EscapeString(resp.DXDomain) + "</code>"
+			}
+			return ""
+		}(),
 		html.EscapeString(resp.Nameserver),
 		pubLine,
 		resp.ActiveAccounts, resp.TotalAccounts,
@@ -2246,8 +2253,8 @@ func (b *Bot) confirmAdminRestartServices(chatID, msgID int64, adminID int64) {
 		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
 		"Perintah ini menjalankan hal yang sama persis dengan:\n" +
 		"<code>sudo dns-vlessctl restart &amp;&amp; sudo systemctl restart dns-vless-hc</code>\n\n" +
-		"• ⚡ Merestart layanan <code>dns-vless-server</code> (Server Utama) dan <code>dns-vless-hc</code> (HTTP Custom) secara cepat (<b>±2–3 detik</b>).\n" +
-		"• 🧬 Cocok dijalankan setelah mengganti profil <b>Kernel Sysctl</b> agar buffer UDP port <code>53/5300/5353</code> langsung mengikuti ukuran baru.\n" +
+		"• ⚡ Merestart layanan <code>dns-vless-server</code> (Server Utama), <code>dns-vless-hc</code> (HTTP Custom), dan <code>dns-vless-1ft</code> (1FTunnel) secara cepat (<b>±2–3 detik</b>).\n" +
+		"• 🧬 Cocok dijalankan setelah mengganti profil <b>Kernel Sysctl</b> agar buffer UDP port <code>53/5300/5353/5354</code> langsung mengikuti ukuran baru.\n" +
 		"• 🖥 <b>VPS tidak di-reboot</b> dan Bot Telegram tetap online.\n" +
 		"• 💾 Seluruh akun, kuota, statistik permanen, dan setelan tuning/HC tetap aman.\n\n" +
 		"Lanjutkan restart server &amp; HC sekarang?"
@@ -2288,7 +2295,7 @@ func (b *Bot) executeAdminRestartServices(chatID, msgID int64, adminID int64) {
 	text := "🔄 <b>RESTART SERVER &amp; HC DIJALANKAN!</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"• 🌐 Target VPS : <b>" + html.EscapeString(srv.Name) + "</b>\n\n" +
-		"Layanan <code>dns-vless-server</code> dan <code>dns-vless-hc</code> sedang direstart (setara <code>dns-vlessctl restart &amp;&amp; systemctl restart dns-vless-hc</code>).\n\n" +
+		"Layanan <code>dns-vless-server</code>, <code>dns-vless-hc</code>, dan <code>dns-vless-1ft</code> sedang direstart (setara <code>sudo dns-vlessctl restart-all</code>).\n\n" +
 		"<i>Tunggu sekitar 2–3 detik hingga layanan kembali aktif, lalu tekan tombol di bawah untuk memastikan statusnya normal.</i>"
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{

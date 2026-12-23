@@ -368,6 +368,14 @@ func (c Config) Validate() error {
 			return errors.New("ftVlessListen must differ from hcVlessListen")
 		}
 	}
+	if effHC, effFT := c.EffectiveHCDomain(), c.EffectiveFTDomain(); effHC != "" && effFT != "" && effHC == effFT {
+		return errors.New("effective HC and 1FT relay domains must differ")
+	}
+	for _, eff := range []string{c.EffectiveHCDomain(), c.EffectiveFTDomain()} {
+		if eff != "" && (c.Nameserver == eff || strings.HasSuffix(c.Nameserver, "."+eff)) {
+			return errors.New("nameserver host must be outside relay domains")
+		}
+	}
 	if c.MaxUDP < 1232 || c.MaxUDP > 4096 {
 		return errors.New("maxUDP must be 1232..4096")
 	}

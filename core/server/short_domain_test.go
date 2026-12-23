@@ -176,4 +176,23 @@ func TestParallelShortDomainsRoutingAndValidation(t *testing.T) {
 	if err := tunDX.VerifySession(); err != nil {
 		t.Fatal("dx.example.invalid tunnel verify failed:", err)
 	}
+
+	// 6. Verify trailing base32 label literally named "dx" is NOT stripped when alreadyDeem=true
+	dxZone, _ := dns.ParseName("dx.example.invalid")
+	// 15 bytes (8B ClientID + tag 230 + 6B padding) = 24 base32 chars; low 10 bits 0x0077 -> "DX"
+	raw15 := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 230, 0x01, 0x02, 0x03, 0x04, 0x00, 0x77}
+	enc15 := b32.EncodeToString(raw15)
+	if len(enc15) != 24 || enc15[22:] != "DX" {
+		t.Fatalf("test vector sanity check failed: enc15=%q", enc15)
+	}
+	qWithDXTail, _ := dns.ParseName(enc15[:22] + ".dx.dx.example.invalid")
+	if _, _, deem, ok := upstreamWithZoneMode(qWithDXTail, dxZone, true); !ok || !deem {
+		t.Fatalf("expected alreadyDeem=true to preserve valid base32 trailing dx label, got ok=%v deem=%v", ok, deem)
+	}
+	// Meanwhile legacy mode (alreadyDeem=false) still strips explicit .dx. prefix on main zone
+	mainZone, _ := dns.ParseName("mx.example.invalid")
+	qLegacyDX, _ := dns.ParseName(enc15 + ".dx.mx.example.invalid")
+	if _, _, deem, ok := upstreamWithZoneMode(qLegacyDX, mainZone, false); !ok || !deem {
+		t.Fatalf("expected legacy .dx. prefix on mainZone to set deem=true, got ok=%v deem=%v", ok, deem)
+	}
 }

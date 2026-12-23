@@ -206,13 +206,17 @@ func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) 
 }
 
 func upstreamWithMode(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool, bool) {
+	return upstreamWithZoneMode(q, zone, false)
+}
+
+func upstreamWithZoneMode(q dns.Name, zone dns.Name, alreadyDeem bool) (turbotunnel.ClientID, [][]byte, bool, bool) {
 	var id turbotunnel.ClientID
 	prefix, ok := q.TrimSuffix(zone)
 	if !ok || len(prefix) == 0 {
 		return id, nil, false, false
 	}
-	deemMode := false
-	if len(prefix) >= 2 && bytes.EqualFold(prefix[len(prefix)-1], []byte("dx")) {
+	deemMode := alreadyDeem
+	if !alreadyDeem && len(prefix) >= 2 && bytes.EqualFold(prefix[len(prefix)-1], []byte("dx")) {
 		deemMode = true
 		prefix = prefix[:len(prefix)-1]
 	}
@@ -353,10 +357,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !supported(effType) {
 		effType = fallbackType()
 	}
-	id, packets, deemMode, ok := upstreamWithMode(q.Name, activeZone)
-	if forcedDeem {
-		deemMode = true
-	}
+	id, packets, deemMode, ok := upstreamWithZoneMode(q.Name, activeZone, forcedDeem)
 	if !ok {
 		r.Flags |= 3
 		return finish()

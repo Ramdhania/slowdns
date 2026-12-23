@@ -974,7 +974,7 @@ func (b *Bot) collectExistingTunnelDomains() []string {
 	var doms []string
 	for _, n := range nodes {
 		d := strings.TrimSpace(n.Domain)
-		if d == "" && n.IsLocal {
+		if n.IsLocal {
 			p := b.probeNode(n)
 			if p.Domain != "" {
 				d = p.Domain
@@ -999,6 +999,21 @@ func (b *Bot) detectMasterPublicIPv4() string {
 		cand := strings.TrimSpace(string(body))
 		if ip := net.ParseIP(cand); ip != nil && ip.To4() != nil {
 			return ip.To4().String()
+		}
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 != nil && !ip4.IsLoopback() && !ip4.IsPrivate() && !ip4.IsLinkLocalUnicast() && !ip4.IsMulticast() {
+				return ip4.String()
+			}
 		}
 	}
 	return "<IP_VPS_MASTER>"
@@ -1161,7 +1176,7 @@ func (b *Bot) handleAdminNodeGenNSInput(chatID int64, adminID int64, raw string)
 		"hc" + suf + "." + d.RootDomain,
 		"1ft" + suf + "." + d.RootDomain,
 	} {
-		if fqdn == blocked {
+		if fqdn == blocked || strings.HasSuffix(fqdn, "."+blocked) {
 			b.sendMessage(chatID,
 				fmt.Sprintf("⚠️ Host A (<code>%s</code>) tidak boleh sama dengan subdomain tunnel (<code>mx%s/dx%s/hc%s/1ft%s</code>). Pilih nama lain seperti <code>sg</code> atau <code>dns%s</code>:", html.EscapeString(fqdn), suf, suf, suf, suf, suf),
 				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
@@ -1211,8 +1226,25 @@ func (b *Bot) applyAdminNodeGenSlot(chatID, msgID int64, adminID int64, newSlot 
 	}
 	oldDefault := "dns" + formatSlotSuffix(d.Slot)
 	d.Slot = newSlot
+	newSuf := formatSlotSuffix(newSlot)
 	if d.NSLabel == "" || d.NSLabel == oldDefault {
-		d.NSLabel = "dns" + formatSlotSuffix(newSlot)
+		d.NSLabel = "dns" + newSuf
+	} else {
+		fqdn := d.NSLabel
+		if !strings.Contains(fqdn, ".") {
+			fqdn = d.NSLabel + "." + d.RootDomain
+		}
+		for _, blocked := range []string{
+			"mx" + newSuf + "." + d.RootDomain,
+			"dx" + newSuf + "." + d.RootDomain,
+			"hc" + newSuf + "." + d.RootDomain,
+			"1ft" + newSuf + "." + d.RootDomain,
+		} {
+			if fqdn == blocked || strings.HasSuffix(fqdn, "."+blocked) {
+				d.NSLabel = "dns" + newSuf
+				break
+			}
+		}
 	}
 	b.setNodeGenDraft(adminID, d)
 	b.showAdminNodeGenResult(chatID, msgID, adminID)

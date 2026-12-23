@@ -479,9 +479,11 @@ PY
     [[ -n "$NS_LABEL" ]] || NS_LABEL="$DEFAULT_NS_LABEL"
     NAMESERVER="${NS_LABEL}.${DOMAIN}"
   fi
-  if [[ "$NAMESERVER" == "$TUNNEL" || "$NAMESERVER" == "$DX_DOMAIN" || "$NAMESERVER" == "$HC_EFF_DOMAIN" || "$NAMESERVER" == "$FT_EFF_DOMAIN" ]]; then
-    fail "Host A ($NAMESERVER) tidak boleh sama dengan subdomain tunnel (mx/dx/hc/1ft). Gunakan nama lain seperti sg, id, atau dns."
-  fi
+  for _tdom in "$TUNNEL" "$DX_DOMAIN" "$HC_EFF_DOMAIN" "$FT_EFF_DOMAIN"; do
+    if [[ "$NAMESERVER" == "$_tdom" || "$NAMESERVER" == *."$_tdom" ]]; then
+      fail "Host A ($NAMESERVER) tidak boleh sama dengan atau berada di dalam subdomain tunnel ($_tdom). Gunakan nama lain seperti sg, id, atau dns."
+    fi
+  done
 
   # Peringatan keamanan jika record A Host Nameserver ternyata sudah menunjuk ke IP VPS lain
   if [[ -n "${PRE_PUBLIC_IP:-}" ]]; then
@@ -564,7 +566,9 @@ PY
   "$TMP/dns-vless-server" -config "$TMP/config.json" -check
 fi
 
-PUBLIC_DEFAULT=$(python3 - "$LOCAL_IP" <<'PY'
+PUBLIC_DEFAULT="${PRE_PUBLIC_IP:-}"
+if [[ -z "$PUBLIC_DEFAULT" ]]; then
+  PUBLIC_DEFAULT=$(python3 - "$LOCAL_IP" <<'PY'
 import ipaddress, sys
 try:
     a = ipaddress.IPv4Address(sys.argv[1])
@@ -572,7 +576,8 @@ try:
 except ValueError:
     print("")
 PY
-)
+  )
+fi
 if [[ -z "$PUBLIC_DEFAULT" ]]; then
   for ip_url in https://api.ipify.org https://ifconfig.me/ip https://ipv4.icanhazip.com https://checkip.amazonaws.com; do
     DETECTED_IP=$(curl -4 -fsS --max-time 3 "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)
@@ -608,6 +613,9 @@ if [[ "$NONINTERACTIVE" == "1" ]]; then
   PUBLIC_IP="${PUBLIC_DEFAULT:-$LOCAL_IP}"
 elif [[ "$IS_UPGRADE" == "1" && -n "$PUBLIC_DEFAULT" ]]; then
   PUBLIC_IP="$PUBLIC_DEFAULT"
+elif [[ "$INSTALL_NODE" == "1" && -n "$CLI_DOMAIN" && -n "$CLI_MASTER_IP" && -n "$PUBLIC_DEFAULT" ]]; then
+  PUBLIC_IP="$PUBLIC_DEFAULT"
+  echo "==> IPv4 publik VPS Node terdeteksi otomatis: $PUBLIC_IP"
 else
   prompt_read "IPv4 publik VPS untuk record A [${PUBLIC_DEFAULT:-wajib diisi}]: " PUBLIC_IP
   PUBLIC_IP="${PUBLIC_IP:-$PUBLIC_DEFAULT}"

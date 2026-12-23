@@ -390,12 +390,14 @@ PY
     echo "Akun VPN, Public Key, Bot, Statistik, Tuning, dan SSL tidak akan dihapus."
     read -r -p "Domain utama (contoh: budistoremail.my.id): " ARG_ROOT
     read -r -p "Nomor slot [Enter = 0 tanpa angka (mx/dx/hc/1ft) | ketik 1 / 2 ...]: " ARG_SLOT
-    read -r -p "Subdomain Host A bebas (contoh: sg / id / - untuk pertahankan Host A lama | Enter = dns${ARG_SLOT#0}): " ARG_NS
+    ARG_SLOT=$(printf '%s' "$ARG_SLOT" | tr -cd '0-9')
+    ARG_SLOT="${ARG_SLOT#"${ARG_SLOT%%[!0]*}"}"
+    read -r -p "Subdomain Host A bebas (contoh: sg / id / - untuk pertahankan Host A lama | Enter = dns${ARG_SLOT}): " ARG_NS
   fi
   ARG_ROOT=$(printf '%s' "$ARG_ROOT" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
   [[ -n "$ARG_ROOT" && "$ARG_ROOT" == *.* ]] || { echo "Domain utama tidak valid. Contoh: sudo dns-vlessctl set-domain budistoremail.my.id sg 0" >&2; exit 2; }
   ARG_SLOT=$(printf '%s' "$ARG_SLOT" | tr -cd '0-9')
-  if [[ "$ARG_SLOT" == "0" ]]; then ARG_SLOT=""; fi
+  ARG_SLOT="${ARG_SLOT#"${ARG_SLOT%%[!0]*}"}"
 
   NEW_MX="mx${ARG_SLOT}.${ARG_ROOT}"
   NEW_DX="dx${ARG_SLOT}.${ARG_ROOT}"
@@ -430,12 +432,10 @@ with open(src) as f:
 c["domain"] = mx
 c["dxDomain"] = dx
 c["nameserver"] = ns
-if c.get("hcRelayTarget"):
-    c["hcDomain"] = hc
-    c.pop("hcSubdomain", None)
-if c.get("ftRelayTarget"):
-    c["ftDomain"] = ft
-    c.pop("ftSubdomain", None)
+c["hcDomain"] = hc
+c.pop("hcSubdomain", None)
+c["ftDomain"] = ft
+c.pop("ftSubdomain", None)
 with open(dst, "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
@@ -449,10 +449,20 @@ PY
 
   # Sinkronkan unit systemd HC & 1FT agar binary loopback memakai hcDomain & ftDomain baru tanpa ganti kunci publik
   if [[ -f /etc/systemd/system/dns-vless-hc.service && -x /usr/local/bin/dns-vless-hc-bin && -x /usr/local/bin/dns-vless-hc && ! -f /etc/dns-vless-server/hc/.disabled ]]; then
-    /usr/local/bin/dns-vless-hc install /usr/local/bin/dns-vless-hc-bin >/dev/null
+    if ! /usr/local/bin/dns-vless-hc install /usr/local/bin/dns-vless-hc-bin >/dev/null; then
+      echo "PERINGATAN: Gagal menyinkronkan dns-vless-hc; memulihkan backup $BACKUP_SD..." >&2
+      install -o root -g dns-vless -m 640 "$BACKUP_SD" "$CONFIG"
+      systemctl restart "$SERVICE" || true
+      exit 1
+    fi
   fi
   if [[ -f /etc/systemd/system/dns-vless-1ft.service && -x /usr/local/bin/dns-vless-1ft-bin && -x /usr/local/bin/dns-vless-1ft && ! -f /etc/dns-vless-server/1ft/.disabled ]]; then
-    /usr/local/bin/dns-vless-1ft install /usr/local/bin/dns-vless-1ft-bin >/dev/null
+    if ! /usr/local/bin/dns-vless-1ft install /usr/local/bin/dns-vless-1ft-bin >/dev/null; then
+      echo "PERINGATAN: Gagal menyinkronkan dns-vless-1ft; memulihkan backup $BACKUP_SD..." >&2
+      install -o root -g dns-vless -m 640 "$BACKUP_SD" "$CONFIG"
+      systemctl restart "$SERVICE" || true
+      exit 1
+    fi
   fi
 
   systemctl restart "$SERVICE"

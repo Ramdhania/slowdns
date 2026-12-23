@@ -279,6 +279,49 @@ func TestOneFTTuningIsolationAndAPIEndpoint(t *testing.T) {
 	if got := m2.Current(); got != res.Tuning {
 		t.Fatalf("reloaded 1FT tuning mismatch: got %+v want %+v", got, res.Tuning)
 	}
+
+	// Modify KCP Interval, ACK NoDelay, and UDP RcvBuf via API
+	reqExtra := httptest.NewRequest(http.MethodPost, "/api/system/1ft", bytes.NewBufferString(`{"kcpInterval":25,"kcpAckNoDelay":false,"udpRcvBuf":4194304}`))
+	reqExtra.Header.Set("X-API-Token", "secret-token")
+	rrExtra := httptest.NewRecorder()
+	s.withAPIAuth(s.handleAPISystem1FT)(rrExtra, reqExtra)
+	if rrExtra.Code != http.StatusOK {
+		t.Fatalf("POST extra 1ft fields status=%d body=%s", rrExtra.Code, rrExtra.Body.String())
+	}
+	m3 := NewOneFTTuningManager(ftEnvPath)
+	gotExtra := m3.Current()
+	if gotExtra.KCPInterval != 25 || gotExtra.KCPAckNoDelay || gotExtra.UDPRcvBuf != 4194304 || gotExtra.Preset != "custom" {
+		t.Fatalf("extra 1FT fields did not persist: %+v", gotExtra)
+	}
+
+	// Reset Default must restore all 7 fields cleanly to DefaultOneFTTuning() without touching hc.env or tuning.json
+	reqReset := httptest.NewRequest(http.MethodPost, "/api/system/1ft", bytes.NewBufferString(`{"reset":true}`))
+	reqReset.Header.Set("X-API-Token", "secret-token")
+	rrReset := httptest.NewRecorder()
+	s.withAPIAuth(s.handleAPISystem1FT)(rrReset, reqReset)
+	if rrReset.Code != http.StatusOK {
+		t.Fatalf("POST reset 1ft status=%d body=%s", rrReset.Code, rrReset.Body.String())
+	}
+	var resReset struct {
+		Tuning          OneFTTuning `json:"tuning"`
+		ReloadTriggered bool        `json:"reloadTriggered"`
+	}
+	if err := json.Unmarshal(rrReset.Body.Bytes(), &resReset); err != nil {
+		t.Fatal(err)
+	}
+	if !resReset.ReloadTriggered || resReset.Tuning != DefaultOneFTTuning() {
+		t.Fatalf("1FT reset mismatch: reload=%v got=%+v want=%+v", resReset.ReloadTriggered, resReset.Tuning, DefaultOneFTTuning())
+	}
+	m4 := NewOneFTTuningManager(ftEnvPath)
+	if gotDef := m4.Current(); gotDef != DefaultOneFTTuning() {
+		t.Fatalf("reloaded 1FT after reset mismatch: got %+v want %+v", gotDef, DefaultOneFTTuning())
+	}
+	if _, err := os.Stat(hcEnvPath); !os.IsNotExist(err) {
+		t.Fatal("1FT reset must NEVER touch hc.env")
+	}
+	if _, err := os.Stat(tuningPath); !os.IsNotExist(err) {
+		t.Fatal("1FT reset must NEVER touch tuning.json")
+	}
 }
 
 func TestConfig1FTValidation(t *testing.T) {

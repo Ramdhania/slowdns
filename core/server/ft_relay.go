@@ -517,6 +517,11 @@ func (m *OneFTTuningManager) Update(patch OneFTTuningPatch) (updated OneFTTuning
 		next.KCPAckNoDelay != cur.KCPAckNoDelay ||
 		next.UDPRcvBuf != cur.UDPRcvBuf ||
 		next.AppLock != cur.AppLock
+	if !reloadTriggered && patch.Reset && m.envPath != "" {
+		if _, statErr := os.Stat(m.envPath); os.IsNotExist(statErr) {
+			reloadTriggered = true
+		}
+	}
 
 	if m.envPath != "" && reloadTriggered {
 		ackVal := 0

@@ -806,8 +806,17 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		b.showAdmin1FTTuning(chatID, msgID, admin.ID, "")
 
 	case data == "a:tune:1ft:reset":
+		b.answerCallback(cbID, "")
+		b.confirmAdmin1FTTuningReset(chatID, msgID, admin.ID)
+
+	case data == "a:tune:1ft:reset:yes":
 		b.answerCallback(cbID, "Mereset 1FTunnel ke default sc-fast22...")
 		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{"reset": true})
+
+	case strings.HasPrefix(data, "a:tune:1ft:ack:"):
+		en := strings.TrimPrefix(data, "a:tune:1ft:ack:") == "1"
+		b.answerCallback(cbID, "Mengubah ACK NoDelay 1FTunnel...")
+		b.applyAdmin1FTTuning(chatID, msgID, admin.ID, map[string]any{"kcpAckNoDelay": en})
 
 	case strings.HasPrefix(data, "a:tune:1ft:p:"):
 		preset := strings.TrimPrefix(data, "a:tune:1ft:p:")

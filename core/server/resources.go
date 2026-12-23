@@ -121,14 +121,14 @@ func (r ResourceStatus) Validate() error {
 	if r.FTGoMemLimitMB < 1 {
 		return errors.New("ftGoMemLimitMB must be >= 1")
 	}
-	if r.MaxSessions < 1 {
-		return errors.New("maxSessions must be >= 1")
+	if r.MaxSessions < 1 || r.MaxSessions > 1000000 {
+		return errors.New("maxSessions must be between 1 and 1000000")
 	}
-	if r.MaxStreams < 1 {
-		return errors.New("maxStreams must be >= 1")
+	if r.MaxStreams < 1 || r.MaxStreams > 1000000 {
+		return errors.New("maxStreams must be between 1 and 1000000")
 	}
-	if r.MaxQPS < 100 {
-		return errors.New("maxQPS must be >= 100")
+	if r.MaxQPS < 100 || r.MaxQPS > 100000000 {
+		return errors.New("maxQPS must be between 100 and 100000000")
 	}
 	return nil
 }

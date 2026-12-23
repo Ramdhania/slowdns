@@ -1476,7 +1476,7 @@ func (b *Bot) showAdminTuning(chatID, msgID int64, adminID int64, notice string)
 			},
 			{
 				{Text: "📖 Panduan Parameter", CallbackData: "a:tune:guide"},
-				{Text: "♻️ Reset Server Utama", CallbackData: "a:tune:reset"},
+				{Text: "♻️ Reset Default", CallbackData: "a:tune:reset"},
 			},
 			{
 				{Text: "🔄 Refresh", CallbackData: "a:tune"},
@@ -1621,6 +1621,80 @@ func format1FTPresetLabel(p string) string {
 	}
 }
 
+func format1FTUDPRcvBufShort(b int) string {
+	if b <= 0 {
+		return "OS"
+	}
+	if b >= 1024*1024 {
+		if b%(1024*1024) == 0 {
+			return fmt.Sprintf("%dMB", b/(1024*1024))
+		}
+		return fmt.Sprintf("%.1fMB", float64(b)/(1024.0*1024.0))
+	}
+	if b >= 1024 && b%1024 == 0 {
+		return fmt.Sprintf("%dKB", b/1024)
+	}
+	return fmt.Sprintf("%dB", b)
+}
+
+func format1FTUDPRcvBufDetail(b int) string {
+	if b <= 0 {
+		return "0 (Ikut Default OS)"
+	}
+	if b >= 1024*1024 {
+		if b%(1024*1024) == 0 {
+			return fmt.Sprintf("%d MB (%d B)", b/(1024*1024), b)
+		}
+		return fmt.Sprintf("%.1f MB (%d B)", float64(b)/(1024.0*1024.0), b)
+	}
+	if b >= 1024 && b%1024 == 0 {
+		return fmt.Sprintf("%d KB (%d B)", b/1024, b)
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
+func parse1FTUDPRcvBufInput(raw string) (int, error) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.ReplaceAll(s, ",", ".")
+	if s == "" {
+		return 0, fmt.Errorf("input kosong")
+	}
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "MB"):
+		mult = 1024 * 1024
+		s = strings.TrimSuffix(s, "MB")
+	case strings.HasSuffix(s, "M"):
+		mult = 1024 * 1024
+		s = strings.TrimSuffix(s, "M")
+	case strings.HasSuffix(s, "KB"):
+		mult = 1024
+		s = strings.TrimSuffix(s, "KB")
+	case strings.HasSuffix(s, "K"):
+		mult = 1024
+		s = strings.TrimSuffix(s, "K")
+	case strings.HasSuffix(s, "B"):
+		s = strings.TrimSuffix(s, "B")
+	}
+	if mult == 1.0 {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("harus angka bulat >= 0")
+		}
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, fmt.Errorf("nilai ukuran buffer tidak valid")
+	}
+	res := math.Round(f * mult)
+	if res > float64(math.MaxInt32) {
+		return 0, fmt.Errorf("nilai terlalu besar")
+	}
+	return int(res), nil
+}
+
 func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice string) {
 	b.clearPending(adminID)
 	var resp struct {
@@ -1641,6 +1715,14 @@ func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice stri
 	statusLine := "⚪ Nonaktif (pasang dengan: <code>sudo dns-vlessctl 1ft-install</code>)"
 	if resp.FTEnabled {
 		statusLine = fmt.Sprintf("🟢 Aktif (<code>%s</code>)", html.EscapeString(resp.FTDomain))
+	}
+	ackText := "AKTIF (1 • Respons Cepat)"
+	ackBtn := "⚡ ACK NoDelay: ON (1)"
+	ackCB := "a:tune:1ft:ack:0"
+	if !t.KCPAckNoDelay {
+		ackText = "MATI (0 • Hemat Paket)"
+		ackBtn = "⚡ ACK NoDelay: OFF (0)"
+		ackCB = "a:tune:1ft:ack:1"
 	}
 	lockText := "⚪ MATI (Semua versi 1FTunnel)"
 	lockBtn := "🔓 App Lock: MATI (Klik untuk ON)"
@@ -1674,7 +1756,9 @@ func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice stri
 			"• 📏 MTU DNS : <b>%d B</b> <i>(saran ideal: 1000–1232)</i>\n"+
 			"• 🪟 KCP Window : <b>%d</b> <i>(saran ideal: 2048–4096)</i>\n"+
 			"• 📦 Record Queue : <b>%d</b> <i>(saran ideal: 2048–4096)</i>\n"+
-			"• 🔁 KCP Interval : <b>%d ms</b>\n"+
+			"• 🔁 KCP Interval : <b>%d ms</b> <i>(saran ideal: 10 ms)</i>\n"+
+			"• ⚡ ACK NoDelay : <b>%s</b>\n"+
+			"• 📶 UDP RcvBuf : <b>%s</b> <i>(saran ideal: 2–4 MB)</i>\n"+
 			"• 🔒 App Lock : <b>%s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
 			"<i>🔒 Isolasi Penuh: Perubahan di sini hanya me-restart <code>dns-vless-1ft</code> (±1 detik) dan <b>tidak pernah mengganggu Server Utama maupun HTTP Custom</b>.</i>",
@@ -1685,6 +1769,8 @@ func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice stri
 		t.KCPWindow,
 		t.RecordQueue,
 		t.KCPInterval,
+		ackText,
+		format1FTUDPRcvBufDetail(t.UDPRcvBuf),
 		lockText,
 	)
 
@@ -1701,14 +1787,46 @@ func (b *Bot) showAdmin1FTTuning(chatID, msgID int64, adminID int64, notice stri
 			},
 			{
 				{Text: fmt.Sprintf("📦 Queue (%d)", t.RecordQueue), CallbackData: "a:tune:1ft:e:recordQueue"},
-				{Text: "♻️ Reset Default", CallbackData: "a:tune:1ft:reset"},
+				{Text: fmt.Sprintf("🔁 Interval (%dms)", t.KCPInterval), CallbackData: "a:tune:1ft:e:kcpInterval"},
+			},
+			{
+				{Text: fmt.Sprintf("📶 RcvBuf (%s)", format1FTUDPRcvBufShort(t.UDPRcvBuf)), CallbackData: "a:tune:1ft:e:udpRcvBuf"},
+				{Text: ackBtn, CallbackData: ackCB},
 			},
 			{
 				{Text: lockBtn, CallbackData: lockCB},
 			},
 			{
+				{Text: "♻️ Reset Default", CallbackData: "a:tune:1ft:reset"},
+			},
+			{
 				{Text: "🔙 Kembali ke Tuning", CallbackData: "a:tune"},
 				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) confirmAdmin1FTTuningReset(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	text := "♻️ <b>KONFIRMASI RESET DEFAULT 1FTUNNEL</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Seluruh parameter <b>1FTunnel (sc-fast22)</b> akan dikembalikan ke <b>Default Resmi</b>:\n\n" +
+		"• 📏 MTU DNS : <b>1232 B</b>\n" +
+		"• 🪟 KCP Window : <b>2048</b>\n" +
+		"• 📦 Record Queue : <b>2048</b>\n" +
+		"• 🔁 KCP Interval : <b>10 ms</b>\n" +
+		"• ⚡ ACK NoDelay : <b>AKTIF (1)</b>\n" +
+		"• 📶 UDP RcvBuf : <b>2 MB (2097152 B)</b>\n" +
+		"• 🔒 App Lock : <b>MATI (off)</b>\n\n" +
+		"<i>Server Utama, HTTP Custom, Kernel Sysctl, dan RAM &amp; CPU tidak akan diubah atau di-restart.</i>\n" +
+		"Lanjutkan reset 1FTunnel ke Default?"
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "✅ Ya, Reset Default", CallbackData: "a:tune:1ft:reset:yes"},
+				{Text: "❌ Batal", CallbackData: "a:tune:1ft"},
 			},
 		},
 	}
@@ -1725,9 +1843,20 @@ func (b *Bot) applyAdmin1FTTuning(chatID, msgID int64, adminID int64, payload ma
 		b.showAdmin1FTTuning(chatID, msgID, adminID, "❌ Gagal mengubah setelan 1FTunnel: <code>"+html.EscapeString(err.Error())+"</code>")
 		return
 	}
+	_, isReset := payload["reset"]
 	var notice string
 	if !res.ReloadTriggered {
-		notice = "ℹ️ <b>Setelan 1FTunnel sudah pada nilai yang sama</b> (service tidak di-restart)."
+		if isReset {
+			notice = "ℹ️ <b>Setelan 1FTunnel sudah pada nilai Default sc-fast22</b> (service tidak di-restart)."
+		} else {
+			notice = "ℹ️ <b>Setelan 1FTunnel sudah pada nilai yang sama</b> (service tidak di-restart)."
+		}
+	} else if isReset {
+		if res.FTEnabled {
+			notice = "♻️ <b>1FTunnel berhasil direset ke Default sc-fast22!</b> Auto-reload <code>dns-vless-1ft</code> ±1 detik (Utama &amp; HC tidak terganggu)."
+		} else {
+			notice = "♻️ <b>1FTunnel berhasil direset ke Default sc-fast22</b> di <code>1ft.env</code>."
+		}
 	} else if res.FTEnabled {
 		notice = "✅ <b>Setelan 1FTunnel disimpan ke <code>1ft.env</code>!</b> Auto-reload <code>dns-vless-1ft</code> ±1 detik (Utama &amp; HC tidak terganggu)."
 	} else {
@@ -1785,6 +1914,48 @@ func (b *Bot) promptAdmin1FTTuningField(chatID, msgID int64, adminID int64, fiel
 				{Text: "1024", CallbackData: "a:tune:1ft:set:recordQueue:1024"},
 				{Text: "2048 ⭐", CallbackData: "a:tune:1ft:set:recordQueue:2048"},
 				{Text: "4096", CallbackData: "a:tune:1ft:set:recordQueue:4096"},
+			},
+		}
+	case "kcpInterval":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_kcpInterval"})
+		title = "🔁 UBAH KCP INTERVAL 1FTUNNEL (MS)"
+		desc = "Bebas masukkan angka bulat positif (<b>≥ 1 ms</b>) untuk <code>SLOWDNS_KCP_INTERVAL</code>.\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>10 ms</code> ⭐ : Default resmi sc-fast22 (respons cepat &amp; ping paling rendah).\n" +
+			"• <code>15–20 ms</code> : Moderat.\n" +
+			"• <code>30–50 ms</code> : Hemat CPU di VPS padat.\n" +
+			"<i>(Catatan: rentang native binary sc-fast22 adalah 10–50 ms.)</i>"
+		rows = [][]tgButton{
+			{
+				{Text: "10 ms ⭐", CallbackData: "a:tune:1ft:set:kcpInterval:10"},
+				{Text: "15 ms", CallbackData: "a:tune:1ft:set:kcpInterval:15"},
+				{Text: "20 ms", CallbackData: "a:tune:1ft:set:kcpInterval:20"},
+			},
+			{
+				{Text: "30 ms", CallbackData: "a:tune:1ft:set:kcpInterval:30"},
+				{Text: "40 ms", CallbackData: "a:tune:1ft:set:kcpInterval:40"},
+				{Text: "50 ms", CallbackData: "a:tune:1ft:set:kcpInterval:50"},
+			},
+		}
+	case "udpRcvBuf":
+		b.setPending(adminID, PendingAction{Kind: "admin_tune_1ft_udpRcvBuf"})
+		title = "📶 UBAH UDP RCVBUF 1FTUNNEL"
+		desc = "Bebas masukkan ukuran buffer <code>SLOWDNS_UDP_RCVBUF</code> dalam <b>byte</b> (<code>≥ 0</code>) atau satuan <code>KB</code>/<code>MB</code> (contoh: <code>2097152</code>, <code>4MB</code>, <code>512KB</code>, atau <code>0</code>).\n\n" +
+			"💡 <b>Saran Ideal:</b>\n" +
+			"• <code>2 MB</code> ⭐ : Default resmi sc-fast22 (ideal dengan Kernel <i>Setelan Ideal</i>).\n" +
+			"• <code>4 MB</code> : Preset Max Speed / trafik 100+ user.\n" +
+			"• <code>8 MB</code> : Plafon maksimal Kernel <i>Setelan Ideal</i>.\n" +
+			"• <code>0</code> : Ikut <code>rmem_default</code> OS (208 KB di Default/Ideal).\n" +
+			"<i>(Catatan: ukuran aktif dibatasi plafon <code>rmem_max</code> Kernel Sysctl.)</i>"
+		rows = [][]tgButton{
+			{
+				{Text: "0 (Ikut OS)", CallbackData: "a:tune:1ft:set:udpRcvBuf:0"},
+				{Text: "2 MB ⭐", CallbackData: "a:tune:1ft:set:udpRcvBuf:2097152"},
+			},
+			{
+				{Text: "4 MB", CallbackData: "a:tune:1ft:set:udpRcvBuf:4194304"},
+				{Text: "8 MB", CallbackData: "a:tune:1ft:set:udpRcvBuf:8388608"},
+				{Text: "16 MB", CallbackData: "a:tune:1ft:set:udpRcvBuf:16777216"},
 			},
 		}
 	default:
@@ -1999,8 +2170,9 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 		"• ⚡ <b>Path Default Link Bot:</b> <code>/vless?ed=2048</code> (HC &amp; 1FTunnel).\n\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"🚀 <b>3. 1FTUNNEL STANDALONE (<code>dnstt sc-fast22</code>)</b>\n" +
-		"• ⚖️ <b>Balanced (Default ⭐):</b> <code>MTU 1232, Window 2048, Queue 2048, Interval 10ms</code>.\n" +
+		"• ⚖️ <b>Balanced (Default ⭐):</b> <code>MTU 1232, Window 2048, Queue 2048, Interval 10ms, ACK NoDelay ON, RcvBuf 2 MB</code>.\n" +
 		"• 🛡️ <b>Stabil Seluler:</b> <code>MTU 1000, Window 1024</code> bila resolver memotong paket &gt;1050 B.\n" +
+		"• 📶 <b>UDP RcvBuf:</b> Saran <code>2–4 MB</code> (mengikuti plafon <code>rmem_max</code> Kernel Sysctl).\n" +
 		"• 🔒 <b>App Lock:</b> Aktifkan (ON) jika semua user memakai 1FTunnel <code>0.7.22+</code> agar menolak klien lain.\n\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"🧬 <b>4. KERNEL SYSCTL VPS (LIVE TANPA RESTART)</b>\n" +
@@ -2024,7 +2196,7 @@ func (b *Bot) showAdminTuningGuide(chatID, msgID int64, adminID int64) {
 
 func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
 	b.clearPending(adminID)
-	text := "♻️ <b>KONFIRMASI RESET SERVER UTAMA KE DEFAULT</b>\n" +
+	text := "♻️ <b>KONFIRMASI RESET DEFAULT (SERVER UTAMA)</b>\n" +
 		"━━━━━━━━━━━━━━━━━━━━\n" +
 		"Parameter <b>Server Utama</b> akan dikembalikan ke <b>Default v4.1-strict</b>:\n\n" +
 		"• 📡 Batas UDP Utama : <b>1232 B</b>\n" +
@@ -2033,12 +2205,12 @@ func (b *Bot) confirmAdminTuningReset(chatID, msgID int64, adminID int64) {
 		"• 🔁 KCP Interval : <b>10 ms</b>\n" +
 		"• 🚦 Congestion Ctrl : <b>Mati (nc=1)</b>\n" +
 		"• 📦 smux Frame : <b>2048 B (2 KB)</b>\n\n" +
-		"<i>Mode &amp; MTU HTTP Custom tidak akan diubah atau di-restart.</i>\n" +
-		"Lanjutkan reset Server Utama?"
+		"<i>HTTP Custom, 1FTunnel, Kernel Sysctl, dan RAM &amp; CPU tidak akan diubah atau di-restart.</i>\n" +
+		"Lanjutkan Reset Default?"
 	kb := &tgInlineKeyboard{
 		InlineKeyboard: [][]tgButton{
 			{
-				{Text: "✅ Ya, Reset Utama", CallbackData: "a:tune:reset:yes"},
+				{Text: "✅ Ya, Reset Default", CallbackData: "a:tune:reset:yes"},
 				{Text: "❌ Batal", CallbackData: "a:tune"},
 			},
 		},
@@ -2059,9 +2231,9 @@ func (b *Bot) applyAdminTuning(chatID, msgID int64, adminID int64, payload map[s
 	_, isReset := payload["reset"]
 	var notice string
 	if isReset {
-		notice = fmt.Sprintf("♻️ <b>Parameter Server Utama direset ke Default!</b> (%d sesi KCP diperbarui • HC tidak terganggu)", res.LiveKCPSessions)
+		notice = fmt.Sprintf("♻️ <b>Server Utama direset ke Default v4.1!</b> (%d sesi KCP diperbarui • HC &amp; 1FTunnel tidak terganggu)", res.LiveKCPSessions)
 	} else {
-		notice = fmt.Sprintf("✅ <b>Tuning Server Utama diterapkan live!</b> (%d sesi KCP diperbarui • HC tidak terganggu)", res.LiveKCPSessions)
+		notice = fmt.Sprintf("✅ <b>Tuning Server Utama diterapkan live!</b> (%d sesi KCP diperbarui • HC &amp; 1FTunnel tidak terganggu)", res.LiveKCPSessions)
 	}
 	b.showAdminTuning(chatID, msgID, adminID, notice)
 }
@@ -3705,7 +3877,7 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		b.clearPending(user.ID)
 		b.applyAdminResources(chatID, 0, user.ID, map[string]any{field: val}, true)
 
-	case "admin_tune_1ft_mtu", "admin_tune_1ft_kcpWindow", "admin_tune_1ft_recordQueue":
+	case "admin_tune_1ft_mtu", "admin_tune_1ft_kcpWindow", "admin_tune_1ft_recordQueue", "admin_tune_1ft_kcpInterval":
 		field := strings.TrimPrefix(act.Kind, "admin_tune_1ft_")
 		val, err := strconv.Atoi(strings.TrimSpace(text))
 		if err != nil || val < 1 {
@@ -3716,6 +3888,17 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.clearPending(user.ID)
 		b.applyAdmin1FTTuning(chatID, 0, user.ID, map[string]any{field: val})
+
+	case "admin_tune_1ft_udpRcvBuf":
+		val, err := parse1FTUDPRcvBufInput(text)
+		if err != nil {
+			b.sendMessage(chatID,
+				"⚠️ Nilai UDP RcvBuf tidak valid ("+html.EscapeString(err.Error())+"). Contoh: <code>0</code>, <code>2097152</code>, <code>4MB</code>, atau <code>512KB</code>.",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:tune:1ft"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdmin1FTTuning(chatID, 0, user.ID, map[string]any{"udpRcvBuf": val})
 
 	case "admin_tune_hcMTU":
 		val, err := strconv.Atoi(strings.TrimSpace(text))

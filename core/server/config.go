@@ -265,10 +265,10 @@ func (c Config) Validate() error {
 		return errors.New("maxUDP must be 1232..4096")
 	}
 	if c.Window < 64 || c.Window > 16384 ||
-		c.MaxSessions < 1 || c.MaxSessions > 65535 ||
-		c.MaxStreams < 1 || c.MaxStreams > 65535 ||
+		c.MaxSessions < 1 || c.MaxSessions > 1000000 ||
+		c.MaxStreams < 1 || c.MaxStreams > 1000000 ||
 		c.Workers < 1 || c.Workers > 256 ||
-		c.MaxQPS < 100 || c.MaxQPS > 10000000 {
+		c.MaxQPS < 100 || c.MaxQPS > 100000000 {
 		return errors.New("tuning values exceed supported resource bounds")
 	}
 	return nil

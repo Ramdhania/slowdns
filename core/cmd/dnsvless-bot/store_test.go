@@ -271,3 +271,31 @@ func TestParseAdminContactInput(t *testing.T) {
 		}
 	}
 }
+
+func TestParse1FTUDPRcvBufInput(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"0", 0},
+		{"2097152", 2097152},
+		{"2097152B", 2097152},
+		{"512KB", 524288},
+		{"512 k", 524288},
+		{"2MB", 2097152},
+		{"4 m", 4194304},
+		{"1.5MB", 1572864},
+		{"2,5MB", 2621440},
+	}
+	for _, tc := range cases {
+		got, err := parse1FTUDPRcvBufInput(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("parse1FTUDPRcvBufInput(%q) = (%d, %v), want (%d, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "-1", "-2MB", "abc", "10GB"} {
+		if _, err := parse1FTUDPRcvBufInput(bad); err == nil {
+			t.Fatalf("expected error for invalid udpRcvBuf input %q", bad)
+		}
+	}
+}

@@ -3,7 +3,7 @@
 Server **SlowDNS / DNSTT Multi-Akun & Multi-Server** berbasis Go dengan **3 jalur terisolasi penuh** dalam satu port (`UDP/TCP 53` & `5300`):
 1. **Server Utama (`v4.1-strict`):** App **MaxDNS** (`mx.`) + App **DeemXray & DnsVlessL** (`dx.`, mendukung versi lama `probe 01` & terbaru `probe 02` serta penuh **42 QTYPE**).
 2. **HTTP Custom Standalone (`v4.7` murni):** Relay loopback `127.0.0.1:5353 -> 127.0.0.1:10080` (`hc.`).
-3. **1FTunnel v2 Native (`dns-vless-1ft-bin`):** Server Go native terisolasi di loopback `127.0.0.1:5354 -> 127.0.0.1:10081` (`1ft.`), mendukung penuh **1FTunnel terbaru & lama (`Noise_KK`)**, **ENGINE 2 (`XQ`)** + **ENGINE 1 (`KCP`)**, serta seluruh **14 QTYPE** (`1FT4`, `1FT3`, `FORCR`, `AMY`, `1FT6`, `1FT5`, `1F`, `1FT2`, `1FT7`–`1FT12`).
+3. **1FTunnel Standalone (`dnstt sc-fast22`):** Relay loopback `127.0.0.1:5354 -> 127.0.0.1:10081` (`1ft.`).
 
 Dilengkapi **Bot Telegram Controller (1 Master + Banyak VPS Node)**, **Generator Perintah Node Otomatis**, **Subdomain Pendek (`mx`/`dx`/`hc`/`1ft`) + Host `A` Bebas**, **HTTPS + SHA-256 Pinning + Firewall Whitelist IP Master**, **`My VPS` (`htop` real-time + `vnStat` + `RAM & CPU` Default/Max CpRm/Custom)**, **`Tuning Performa` bebas angka + saran ideal + 3 Profil Kernel Sysctl**, serta **Statistik Permanen**.
 

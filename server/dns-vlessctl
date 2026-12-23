@@ -378,13 +378,115 @@ PY
   echo "=== JOIN CODE NODE (tempel di Bot Master -> Kelola Server -> Tambah Server) ==="
   "$0" join-code
   ;;
+ set-domain)
+  [[ ${EUID} == 0 ]] || { echo "Jalankan sebagai root: sudo dns-vlessctl set-domain [domain_utama] [host_a|-] [slot]" >&2; exit 1; }
+  [[ -f "$CONFIG" ]] || { echo "File $CONFIG tidak ditemukan." >&2; exit 1; }
+  shift || true
+  ARG_ROOT="${1:-}"
+  ARG_NS="${2:-}"
+  ARG_SLOT="${3:-}"
+  if [[ -z "$ARG_ROOT" ]]; then
+    echo "=== MIGRASI / UBAH SUBDOMAIN PENDEK (mx/dx/hc/1ft) ==="
+    echo "Akun VPN, Public Key, Bot, Statistik, Tuning, dan SSL tidak akan dihapus."
+    read -r -p "Domain utama (contoh: budistoremail.my.id): " ARG_ROOT
+    read -r -p "Nomor slot [Enter = 0 tanpa angka (mx/dx/hc/1ft) | ketik 1 / 2 ...]: " ARG_SLOT
+    read -r -p "Subdomain Host A bebas (contoh: sg / id / - untuk pertahankan Host A lama | Enter = dns${ARG_SLOT#0}): " ARG_NS
+  fi
+  ARG_ROOT=$(printf '%s' "$ARG_ROOT" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
+  [[ -n "$ARG_ROOT" && "$ARG_ROOT" == *.* ]] || { echo "Domain utama tidak valid. Contoh: sudo dns-vlessctl set-domain budistoremail.my.id sg 0" >&2; exit 2; }
+  ARG_SLOT=$(printf '%s' "$ARG_SLOT" | tr -cd '0-9')
+  if [[ "$ARG_SLOT" == "0" ]]; then ARG_SLOT=""; fi
+
+  NEW_MX="mx${ARG_SLOT}.${ARG_ROOT}"
+  NEW_DX="dx${ARG_SLOT}.${ARG_ROOT}"
+  NEW_HC="hc${ARG_SLOT}.${ARG_ROOT}"
+  NEW_FT="1ft${ARG_SLOT}.${ARG_ROOT}"
+
+  CUR_NS=$(python3 - "$CONFIG" <<'PY'
+import json, sys
+print((json.load(open(sys.argv[1])).get("nameserver") or "").strip().lower().rstrip("."))
+PY
+  )
+  ARG_NS=$(printf '%s' "$ARG_NS" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
+  if [[ "$ARG_NS" == "-" && -n "$CUR_NS" ]]; then
+    NEW_NS="$CUR_NS"
+  elif [[ -z "$ARG_NS" ]]; then
+    NEW_NS="dns${ARG_SLOT}.${ARG_ROOT}"
+  elif [[ "$ARG_NS" == *.* ]]; then
+    NEW_NS="$ARG_NS"
+  else
+    NS_LBL=$(printf '%s' "$ARG_NS" | tr -cd 'a-z0-9-')
+    [[ -n "$NS_LBL" ]] || NS_LBL="dns${ARG_SLOT}"
+    NEW_NS="${NS_LBL}.${ARG_ROOT}"
+  fi
+
+  TMP_SD=$(mktemp /etc/dns-vless-server/.config-setdom.XXXXXX)
+  trap 'rm -f "${TMP_SD:-}"' EXIT
+  python3 - "$CONFIG" "$TMP_SD" "$NEW_MX" "$NEW_DX" "$NEW_HC" "$NEW_FT" "$NEW_NS" <<'PY'
+import json, sys
+src, dst, mx, dx, hc, ft, ns = sys.argv[1:]
+with open(src) as f:
+    c = json.load(f)
+c["domain"] = mx
+c["dxDomain"] = dx
+c["nameserver"] = ns
+if c.get("hcRelayTarget"):
+    c["hcDomain"] = hc
+    c.pop("hcSubdomain", None)
+if c.get("ftRelayTarget"):
+    c["ftDomain"] = ft
+    c.pop("ftSubdomain", None)
+with open(dst, "w") as f:
+    json.dump(c, f, indent=2)
+    f.write("\n")
+PY
+  "$BIN" -config "$TMP_SD" -check || { echo "GAGAL: Validasi config baru ditolak (pastikan Host A tidak sama dengan mx/dx/hc/1ft)." >&2; exit 1; }
+  BACKUP_SD="${CONFIG}.backup.setdomain.$(date +%Y%m%d%H%M%S)"
+  install -o root -g root -m 600 "$CONFIG" "$BACKUP_SD"
+  chown root:dns-vless "$TMP_SD"
+  chmod 640 "$TMP_SD"
+  mv -f "$TMP_SD" "$CONFIG"
+
+  # Sinkronkan unit systemd HC & 1FT agar binary loopback memakai hcDomain & ftDomain baru tanpa ganti kunci publik
+  if [[ -f /etc/systemd/system/dns-vless-hc.service && -x /usr/local/bin/dns-vless-hc-bin && -x /usr/local/bin/dns-vless-hc && ! -f /etc/dns-vless-server/hc/.disabled ]]; then
+    /usr/local/bin/dns-vless-hc install /usr/local/bin/dns-vless-hc-bin >/dev/null
+  fi
+  if [[ -f /etc/systemd/system/dns-vless-1ft.service && -x /usr/local/bin/dns-vless-1ft-bin && -x /usr/local/bin/dns-vless-1ft && ! -f /etc/dns-vless-server/1ft/.disabled ]]; then
+    /usr/local/bin/dns-vless-1ft install /usr/local/bin/dns-vless-1ft-bin >/dev/null
+  fi
+
+  systemctl restart "$SERVICE"
+  sleep 1
+  systemctl is-active --quiet "$SERVICE" || {
+    echo "GAGAL: $SERVICE tidak aktif, memulihkan backup $BACKUP_SD..." >&2
+    install -o root -g dns-vless -m 640 "$BACKUP_SD" "$CONFIG"
+    systemctl restart "$SERVICE" || true
+    exit 1
+  }
+  echo ""
+  echo "============================================================"
+  echo "MIGRASI SUBDOMAIN SELESAI! (Backup: $BACKUP_SD)"
+  echo "============================================================"
+  echo "Pasang 5 record DNS berikut di Cloudflare / Panel DNS Anda:"
+  echo "  A   $NEW_NS   -> <IP_VPS_INI>   (DNS Only / awan abu-abu)"
+  echo "  NS  $NEW_MX   -> $NEW_NS        (MaxDNS)"
+  echo "  NS  $NEW_DX   -> $NEW_NS        (DeemXray / DnsVlessL)"
+  echo "  NS  $NEW_HC   -> $NEW_NS        (HTTP Custom)"
+  echo "  NS  $NEW_FT   -> $NEW_NS        (1FTunnel)"
+  if [[ "$NEW_NS" != "$CUR_NS" ]]; then
+    echo ""
+    echo "CATATAN SSL: Host A berubah ($CUR_NS -> $NEW_NS)."
+    echo "Setelah record A baru aktif di Cloudflare, jalankan: sudo dns-vlessctl ssl --force"
+  fi
+  echo "============================================================"
+  ;;
  bot-status) systemctl --no-pager --full status "$BOT_SERVICE" ;;
  bot-restart) systemctl restart "$BOT_SERVICE"; sleep 1; systemctl is-active "$BOT_SERVICE" ;;
  bot-log) journalctl -u "$BOT_SERVICE" -n 60 --no-pager ;;
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | restart-all | update | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | resources [default|max] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
+  Server : status | log | restart | restart-all | update | set-domain [domain] [host_a|-] [slot] | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | resources [default|max] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>

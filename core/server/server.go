@@ -33,7 +33,7 @@ type dnsJob struct {
 
 type Server struct {
 	cfg                                 Config
-	zone, nameserver                    dns.Name
+	zone, dxZone, nameserver            dns.Name
 	accounts                            *AccountManager
 	noisePriv, noisePub                 []byte
 	pubKeyHex                           string
@@ -213,10 +213,14 @@ func New(c Config) (*Server, error) {
 		return nil, e
 	}
 	zone, _ := dns.ParseName(c.Domain)
+	var dxZone dns.Name
+	if c.DXDomain != "" {
+		dxZone, _ = dns.ParseName(c.DXDomain)
+	}
 	ns, _ := dns.ParseName(c.Nameserver)
 	var relay *hcRelay
 	if c.HCRelayTarget != "" {
-		hcZone, ze := dns.ParseName(c.HCSubdomain + "." + c.Domain)
+		hcZone, ze := dns.ParseName(c.EffectiveHCDomain())
 		if ze != nil {
 			listener.Close()
 			hub.Close()
@@ -264,7 +268,7 @@ func New(c Config) (*Server, error) {
 	}
 	var ftRel *ftRelay
 	if c.FTRelayTarget != "" {
-		ftZone, ze := dns.ParseName(c.FTSubdomain + "." + c.Domain)
+		ftZone, ze := dns.ParseName(c.EffectiveFTDomain())
 		if ze != nil {
 			if hcVlessLn != nil {
 				hcVlessLn.Close()
@@ -332,6 +336,7 @@ func New(c Config) (*Server, error) {
 	s := &Server{
 		cfg:          c,
 		zone:         zone,
+		dxZone:       dxZone,
 		nameserver:   ns,
 		accounts:     accounts,
 		noisePriv:    noisePriv,
@@ -488,11 +493,12 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 
 func (s *Server) PublicKeyHex() string { return s.pubKeyHex }
 
+func (s *Server) DXDomain() string {
+	return s.cfg.EffectiveDXDomain()
+}
+
 func (s *Server) HCDomain() string {
-	if s.cfg.HCRelayTarget == "" || s.cfg.HCSubdomain == "" || s.cfg.Domain == "" {
-		return ""
-	}
-	return s.cfg.HCSubdomain + "." + s.cfg.Domain
+	return s.cfg.EffectiveHCDomain()
 }
 
 func (s *Server) HCPublicKeyHex() string {
@@ -511,10 +517,7 @@ func (s *Server) HCPublicKeyHex() string {
 }
 
 func (s *Server) FTDomain() string {
-	if s.cfg.FTRelayTarget == "" || s.cfg.FTSubdomain == "" || s.cfg.Domain == "" {
-		return ""
-	}
-	return s.cfg.FTSubdomain + "." + s.cfg.Domain
+	return s.cfg.EffectiveFTDomain()
 }
 
 func (s *Server) FTPublicKeyHex() string {

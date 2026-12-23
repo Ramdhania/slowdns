@@ -9,10 +9,25 @@ TARBALL_URL="https://github.com/$REPO/archive/refs/heads/$BRANCH.tar.gz"
 
 NONINTERACTIVE="${SLOWDNS_NONINTERACTIVE:-0}"
 INSTALL_NODE="${SLOWDNS_NODE:-0}"
-for arg in "$@"; do
-  case "$arg" in
-    --update|-y|--yes) NONINTERACTIVE=1 ;;
-    --node|node) INSTALL_NODE=1 ;;
+CLI_DOMAIN="${SLOWDNS_DOMAIN:-}"
+CLI_NS="${SLOWDNS_NS:-}"
+CLI_SLOT="${SLOWDNS_SLOT:-}"
+CLI_SLOT_SET=0
+if [[ -n "${SLOWDNS_SLOT+x}" ]]; then CLI_SLOT_SET=1; fi
+CLI_MASTER_IP="${SLOWDNS_MASTER_IP:-}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --update|-y|--yes) NONINTERACTIVE=1; shift ;;
+    --node|node) INSTALL_NODE=1; shift ;;
+    --domain) [[ $# -ge 2 ]] || fail "--domain memerlukan nilai"; CLI_DOMAIN="$2"; shift 2 ;;
+    --domain=*) CLI_DOMAIN="${1#--domain=}"; shift ;;
+    --ns) [[ $# -ge 2 ]] || fail "--ns memerlukan nilai"; CLI_NS="$2"; shift 2 ;;
+    --ns=*) CLI_NS="${1#--ns=}"; shift ;;
+    --slot) [[ $# -ge 2 ]] || fail "--slot memerlukan nilai"; CLI_SLOT="$2"; CLI_SLOT_SET=1; shift 2 ;;
+    --slot=*) CLI_SLOT="${1#--slot=}"; CLI_SLOT_SET=1; shift ;;
+    --master-ip) [[ $# -ge 2 ]] || fail "--master-ip memerlukan nilai"; CLI_MASTER_IP="$2"; shift 2 ;;
+    --master-ip=*) CLI_MASTER_IP="${1#--master-ip=}"; shift ;;
+    *) shift ;;
   esac
 done
 
@@ -224,14 +239,21 @@ PY
   mapfile -t META < <(python3 - "$TMP/config.json" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
-print(c["domain"])
+dom = c["domain"]
+print(dom)
 print(c["nameserver"])
 print(c.get("listen", "0.0.0.0:53").split(":")[0])
+print((c.get("dxDomain") or "").strip())
+print((c.get("hcDomain") or ((c.get("hcSubdomain") or "hc") + "." + dom)).strip())
+print((c.get("ftDomain") or ((c.get("ftSubdomain") or "1ft") + "." + dom)).strip())
 PY
   )
   TUNNEL="${META[0]}"
   NAMESERVER="${META[1]}"
   LISTEN_IP="${META[2]}"
+  DX_DOMAIN="${META[3]}"
+  HC_EFF_DOMAIN="${META[4]}"
+  FT_EFF_DOMAIN="${META[5]}"
   if python3 - "$TMP/config.json" <<'PY' 2>/dev/null
 import json, sys
 c = json.load(open(sys.argv[1]))
@@ -241,42 +263,270 @@ PY
     INSTALL_NODE=1
   fi
 else
-  [[ "$NONINTERACTIVE" == "0" ]] || fail 'Instalasi baru memerlukan input domain (jangan pakai --update).'
+  if [[ "$NONINTERACTIVE" == "1" && -z "$CLI_DOMAIN" ]]; then
+    fail 'Instalasi baru memerlukan --domain (atau jalankan interaktif tanpa --update).'
+  fi
+  # Deteksi IPv4 publik lebih awal agar pengecekan DNS otomatis (Opsi A) tahu jika record sudah milik VPS ini
+  PRE_PUBLIC_IP=$(python3 - "$LOCAL_IP" <<'PY'
+import ipaddress, sys
+try:
+    a = ipaddress.IPv4Address(sys.argv[1])
+    print(a if a.is_global and not a.is_multicast and not a.is_reserved else "")
+except ValueError:
+    print("")
+PY
+  )
+  if [[ -z "$PRE_PUBLIC_IP" ]]; then
+    for ip_url in https://api.ipify.org https://ifconfig.me/ip https://ipv4.icanhazip.com; do
+      _cand=$(curl -4 -fsS --max-time 3 "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)
+      if [[ -n "$_cand" ]] && python3 - "$_cand" <<'PY' 2>/dev/null
+import ipaddress, sys
+a = ipaddress.IPv4Address(sys.argv[1])
+sys.exit(0 if a.is_global and not a.is_multicast and not a.is_reserved else 1)
+PY
+      then
+        PRE_PUBLIC_IP="$_cand"
+        break
+      fi
+    done
+  fi
   if [[ "$INSTALL_NODE" == "1" ]]; then
     printf '\n============================================================\n'
     printf 'MODE NODE MULTI-SERVER (HTTPS + FIREWALL WHITELIST IP MASTER)\n'
     printf '============================================================\n'
   fi
-  prompt_read $'\nDomain utama yang DNS-nya Anda kuasai (contoh: budistoremail.my.id): ' DOMAIN
+  if [[ -n "$CLI_DOMAIN" ]]; then
+    DOMAIN="$CLI_DOMAIN"
+  else
+    prompt_read $'\nDomain utama yang DNS-nya Anda kuasai (contoh: budistoremail.my.id): ' DOMAIN
+  fi
   DOMAIN=$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
-  [[ -n "$DOMAIN" ]] || fail 'Domain wajib diisi.'
+  [[ -n "$DOMAIN" && "$DOMAIN" == *.* ]] || fail 'Domain utama tidak valid (contoh: budistoremail.my.id).'
+
+  # Opsi A: Deteksi otomatis slot subdomain (mx/dx/hc/1ft -> mx1/dx1/hc1/1ft1 -> mx2/...) via DNS publik
+  SLOT=""
+  DETECTED_NS_HOST=""
+  if [[ "$CLI_SLOT_SET" == "1" ]]; then
+    SLOT=$(printf '%s' "$CLI_SLOT" | tr -cd '0-9')
+    if [[ "$SLOT" == "0" ]]; then SLOT=""; fi
+    echo "==> Slot subdomain dari perintah Bot/CLI: ${SLOT:-0 (utama tanpa angka)}"
+  else
+    echo "==> Mengecek DNS publik $DOMAIN untuk penomoran subdomain otomatis..."
+    mapfile -t DNS_PROBE < <(python3 - "$DOMAIN" "${PRE_PUBLIC_IP:-}" <<'PY'
+import socket, struct, sys
+domain, self_ip = sys.argv[1].strip().lower().rstrip("."), sys.argv[2].strip()
+
+def dns_query(qname, qtype, server="1.1.1.1"):
+    tid = 0x4242
+    hdr = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    q = b""
+    for lbl in qname.split("."):
+        if lbl:
+            q += bytes([len(lbl)]) + lbl.encode("ascii")
+    q += b"\x00" + struct.pack("!HH", qtype, 1)
+    pkt = hdr + q
+    for srv in (server, "8.8.8.8"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(1.5)
+            s.sendto(pkt, (srv, 53))
+            data, _ = s.recvfrom(2048)
+            s.close()
+            return parse_dns(data, qtype)
+        except Exception:
+            pass
+    return []
+
+def read_name(data, off):
+    labels = []
+    jumped = False
+    orig_off = off
+    seen = set()
+    while off < len(data):
+        if off in seen:
+            break
+        seen.add(off)
+        l = data[off]
+        if l == 0:
+            off += 1
+            break
+        if (l & 0xC0) == 0xC0 and off + 1 < len(data):
+            ptr = ((l & 0x3F) << 8) | data[off + 1]
+            if not jumped:
+                orig_off = off + 2
+                jumped = True
+            off = ptr
+            continue
+        off += 1
+        labels.append(data[off:off+l].decode("ascii", "ignore").lower())
+        off += l
+    return ".".join(labels), (orig_off if jumped else off)
+
+def parse_dns(data, want_type):
+    if len(data) < 12:
+        return []
+    qd, an = struct.unpack("!HH", data[4:8])
+    off = 12
+    for _ in range(qd):
+        _, off = read_name(data, off)
+        off += 4
+    out = []
+    for _ in range(an):
+        if off >= len(data):
+            break
+        _, off = read_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _, _, rdlen = struct.unpack("!HHIH", data[off:off+10])
+        off += 10
+        rdata_off = off
+        off += rdlen
+        if rtype == want_type:
+            if want_type == 1 and rdlen == 4:
+                out.append(".".join(str(b) for b in data[rdata_off:rdata_off+4]))
+            elif want_type == 2:
+                nm, _ = read_name(data, rdata_off)
+                if nm:
+                    out.append(nm)
+    return out
+
+chosen = ""
+reason = "free"
+matched_ns = ""
+for idx in range(0, 21):
+    suf = "" if idx == 0 else str(idx)
+    ns_hosts = dns_query(f"mx{suf}.{domain}", 2)
+    if not ns_hosts and idx == 0:
+        ns_hosts = dns_query(f"dnstt.{domain}", 2)
+    a_ips = dns_query(f"dns{suf}.{domain}", 1)
+    if ns_hosts:
+        target_ips = []
+        for h in ns_hosts:
+            target_ips.extend(dns_query(h, 1))
+        if self_ip and self_ip in target_ips:
+            chosen = suf
+            reason = "self"
+            matched_ns = ns_hosts[0]
+            break
+        continue
+    if a_ips:
+        if self_ip and self_ip in a_ips:
+            chosen = suf
+            reason = "self_a"
+            matched_ns = f"dns{suf}.{domain}"
+            break
+        continue
+    chosen = suf
+    reason = "free"
+    break
+print(chosen)
+print(reason)
+print(matched_ns)
+PY
+    )
+    SUGGEST_SLOT="${DNS_PROBE[0]:-}"
+    PROBE_REASON="${DNS_PROBE[1]:-free}"
+    DETECTED_NS_HOST="${DNS_PROBE[2]:-}"
+    if [[ "$PROBE_REASON" == "self" || "$PROBE_REASON" == "self_a" ]]; then
+      echo "    -> Record DNS untuk slot ${SUGGEST_SLOT:-utama (tanpa angka)} sudah mengarah ke IP VPS ini (${PRE_PUBLIC_IP})."
+    elif [[ -n "$SUGGEST_SLOT" ]]; then
+      echo "    -> Domain $DOMAIN sudah dipakai server lain; slot kosong otomatis berikutnya: $SUGGEST_SLOT (mx${SUGGEST_SLOT}/dx${SUGGEST_SLOT}/hc${SUGGEST_SLOT}/1ft${SUGGEST_SLOT})."
+    else
+      echo "    -> Slot utama (tanpa angka) tersedia: mx/dx/hc/1ft.${DOMAIN}"
+    fi
+    if [[ "$NONINTERACTIVE" == "1" ]]; then
+      SLOT="$SUGGEST_SLOT"
+    else
+      prompt_read "Nomor slot subdomain [Enter = ${SUGGEST_SLOT:-0 (tanpa angka)} | ketik 0 / 1 / 2 ...]: " USER_SLOT
+      USER_SLOT=$(printf '%s' "$USER_SLOT" | tr -cd '0-9')
+      if [[ -z "$USER_SLOT" ]]; then
+        SLOT="$SUGGEST_SLOT"
+      elif [[ "$USER_SLOT" == "0" ]]; then
+        SLOT=""
+      else
+        SLOT="$USER_SLOT"
+      fi
+    fi
+  fi
+
+  TUNNEL="mx${SLOT}.${DOMAIN}"
+  DX_DOMAIN="dx${SLOT}.${DOMAIN}"
+  HC_EFF_DOMAIN="hc${SLOT}.${DOMAIN}"
+  FT_EFF_DOMAIN="1ft${SLOT}.${DOMAIN}"
+
+  DEFAULT_NS_LABEL="dns${SLOT}"
+  if [[ -n "$DETECTED_NS_HOST" && "$DETECTED_NS_HOST" == *".${DOMAIN}" ]]; then
+    _cand_lbl="${DETECTED_NS_HOST%."${DOMAIN}"}"
+    if [[ "$_cand_lbl" != *.* && "$_cand_lbl" != "mx${SLOT}" && "$_cand_lbl" != "dx${SLOT}" && "$_cand_lbl" != "hc${SLOT}" && "$_cand_lbl" != "1ft${SLOT}" ]]; then
+      DEFAULT_NS_LABEL="$_cand_lbl"
+    fi
+  fi
+
+  if [[ -n "$CLI_NS" ]]; then
+    NS_INPUT="$CLI_NS"
+  elif [[ "$NONINTERACTIVE" == "1" ]]; then
+    NS_INPUT="$DEFAULT_NS_LABEL"
+  else
+    prompt_read "Subdomain Host A / Nameserver bebas (contoh: sg / id / vip | Enter = ${DEFAULT_NS_LABEL}): " NS_INPUT
+  fi
+  NS_INPUT=$(printf '%s' "${NS_INPUT:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/\.$//')
+  if [[ -z "$NS_INPUT" ]]; then
+    NAMESERVER="${DEFAULT_NS_LABEL}.${DOMAIN}"
+  elif [[ "$NS_INPUT" == *.* ]]; then
+    NAMESERVER="$NS_INPUT"
+  else
+    NS_LABEL=$(printf '%s' "$NS_INPUT" | tr -cd 'a-z0-9-')
+    [[ -n "$NS_LABEL" ]] || NS_LABEL="$DEFAULT_NS_LABEL"
+    NAMESERVER="${NS_LABEL}.${DOMAIN}"
+  fi
+  if [[ "$NAMESERVER" == "$TUNNEL" || "$NAMESERVER" == "$DX_DOMAIN" || "$NAMESERVER" == "$HC_EFF_DOMAIN" || "$NAMESERVER" == "$FT_EFF_DOMAIN" ]]; then
+    fail "Host A ($NAMESERVER) tidak boleh sama dengan subdomain tunnel (mx/dx/hc/1ft). Gunakan nama lain seperti sg, id, atau dns."
+  fi
+
+  # Peringatan keamanan jika record A Host Nameserver ternyata sudah menunjuk ke IP VPS lain
+  if [[ -n "${PRE_PUBLIC_IP:-}" ]]; then
+    EXISTING_NS_IP=$(python3 - "$NAMESERVER" <<'PY' 2>/dev/null || true
+import socket, sys
+try:
+    print(socket.gethostbyname(sys.argv[1]))
+except Exception:
+    pass
+PY
+    )
+    if [[ -n "$EXISTING_NS_IP" && "$EXISTING_NS_IP" != "$PRE_PUBLIC_IP" ]]; then
+      echo "PERINGATAN: Record A $NAMESERVER saat ini mengarah ke IP lain ($EXISTING_NS_IP), bukan IP VPS ini ($PRE_PUBLIC_IP)."
+      echo "Pastikan di Cloudflare Anda mengubah/memasang record A $NAMESERVER -> $PRE_PUBLIC_IP (DNS Only)."
+    fi
+  fi
+
+  echo "==> Konfigurasi Subdomain Terpilih:"
+  echo "    Host A (Nameserver) : $NAMESERVER"
+  echo "    NS MaxDNS           : $TUNNEL"
+  echo "    NS DeemXray/DnsVless: $DX_DOMAIN"
+  echo "    NS HTTP Custom      : $HC_EFF_DOMAIN"
+  echo "    NS 1FTunnel         : $FT_EFF_DOMAIN"
 
   NODE_MASTER_IPS=""
   if [[ "$INSTALL_NODE" == "1" ]]; then
-    prompt_read 'Prefix subdomain unik untuk VPS Node ini (contoh: sgdo / sglw / id1, kosongkan jika pakai default dnstt/dns): ' NODE_PREFIX
-    NODE_PREFIX=$(printf '%s' "$NODE_PREFIX" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')
-    if [[ -n "$NODE_PREFIX" ]]; then
-      TUNNEL="dnstt-${NODE_PREFIX}.${DOMAIN}"
-      NAMESERVER="dns-${NODE_PREFIX}.${DOMAIN}"
+    if [[ -n "$CLI_MASTER_IP" ]]; then
+      NODE_MASTER_IPS="$CLI_MASTER_IP"
     else
-      TUNNEL="dnstt.$DOMAIN"
-      NAMESERVER="dns.$DOMAIN"
+      prompt_read 'IPv4 publik VPS Master (yang menjalankan Bot Telegram, pisah koma jika >1): ' NODE_MASTER_IPS
     fi
-    prompt_read 'IPv4 publik VPS Master (yang menjalankan Bot Telegram, pisah koma jika >1): ' NODE_MASTER_IPS
     [[ -n "$NODE_MASTER_IPS" ]] || fail 'IPv4 VPS Master wajib diisi untuk whitelist firewall API Node.'
-  else
-    TUNNEL="dnstt.$DOMAIN"
-    NAMESERVER="dns.$DOMAIN"
   fi
   LISTEN_IP="${DNS_VLESS_LISTEN_IP:-$LOCAL_IP}"
 
-  python3 - "$TMP/config.json" "$TUNNEL" "$NAMESERVER" "$LISTEN_IP" "$INSTALL_NODE" "$NODE_MASTER_IPS" <<'PY'
+  python3 - "$TMP/config.json" "$TUNNEL" "$DX_DOMAIN" "$HC_EFF_DOMAIN" "$FT_EFF_DOMAIN" "$NAMESERVER" "$LISTEN_IP" "$INSTALL_NODE" "$NODE_MASTER_IPS" <<'PY'
 import ipaddress, json, secrets, sys
-path, domain, ns, ip, is_node, raw_masters = sys.argv[1:]
+path, domain, dx_dom, hc_dom, ft_dom, ns, ip, is_node, raw_masters = sys.argv[1:]
 c = {
     "listen": ip + ":53",
     "altListen": ip + ":5300",
     "domain": domain,
+    "dxDomain": dx_dom,
+    "hcDomain": hc_dom,
+    "ftDomain": ft_dom,
     "nameserver": ns,
     "accountsFile": "/etc/dns-vless-server/accounts.json",
     "privKeyFile": "/etc/dns-vless-server/server.key",
@@ -788,7 +1038,7 @@ fi
 HC_ACTIVE=0
 if [[ "$ARCH" == "amd64" && -f "$TMP/src/server/bin/hc-slowdns-amd64" && -x "$HC_BIN" && ! -f "$CONFIG_DIR/hc/.disabled" ]]; then
   echo ""
-  echo "==> Memasang & mengaktifkan HTTP Custom SlowDNS Relay (hc.$TUNNEL -> 127.0.0.1:5353 -> 127.0.0.1:10080)..."
+  echo "==> Memasang & mengaktifkan HTTP Custom SlowDNS Relay ($HC_EFF_DOMAIN -> 127.0.0.1:5353 -> 127.0.0.1:10080)..."
   if "$HC_BIN" install "$TMP/src/server/bin/hc-slowdns-amd64"; then
     HC_ACTIVE=1
   else
@@ -803,7 +1053,7 @@ FT_ACTIVE=0
 FT_SRC_BIN="$TMP/src/server/bin/1ft-slowdns-${ARCH}"
 if [[ -f "$FT_SRC_BIN" && -x "$FT_BIN" && ! -f "$CONFIG_DIR/1ft/.disabled" ]]; then
   echo ""
-  echo "==> Memasang & mengaktifkan 1FTunnel SlowDNS Relay (1ft.$TUNNEL -> 127.0.0.1:5354 -> 127.0.0.1:10081)..."
+  echo "==> Memasang & mengaktifkan 1FTunnel SlowDNS Relay ($FT_EFF_DOMAIN -> 127.0.0.1:5354 -> 127.0.0.1:10081)..."
   if "$FT_BIN" install "$FT_SRC_BIN"; then
     FT_ACTIVE=1
   else
@@ -820,9 +1070,18 @@ else
   printf 'SERVER DNS-VLESS MULTI-AKUN AKTIF!\n'
 fi
 printf '============================================================\n'
-printf 'Atur dua record DNS berikut pada domain Anda:\n'
-printf '  A   %s   -> %s   (DNS only / jangan diproxy)\n' "$NAMESERVER" "$PUBLIC_IP"
-printf '  NS  %s   -> %s\n\n' "$TUNNEL" "$NAMESERVER"
+if [[ -n "${DX_DOMAIN:-}" ]]; then
+  printf 'Atur 5 record DNS berikut di Cloudflare / panel DNS Anda:\n'
+  printf '  A   %-30s -> %s   (DNS only / awan abu-abu)\n' "$NAMESERVER" "$PUBLIC_IP"
+  printf '  NS  %-30s -> %s   (MaxDNS)\n' "$TUNNEL" "$NAMESERVER"
+  printf '  NS  %-30s -> %s   (DeemXray / DnsVlessL)\n' "$DX_DOMAIN" "$NAMESERVER"
+  printf '  NS  %-30s -> %s   (HTTP Custom)\n' "$HC_EFF_DOMAIN" "$NAMESERVER"
+  printf '  NS  %-30s -> %s   (1FTunnel)\n\n' "$FT_EFF_DOMAIN" "$NAMESERVER"
+else
+  printf 'Record DNS aktif pada VPS ini (pola lama tetap dipertahankan):\n'
+  printf '  A   %s   -> %s   (DNS only / jangan diproxy)\n' "$NAMESERVER" "$PUBLIC_IP"
+  printf '  NS  %s   -> %s\n\n' "$TUNNEL" "$NAMESERVER"
+fi
 PUBKEY=$("$BIN" -config "$CONFIG" -pubkey 2>/dev/null || true)
 if [[ -n "$PUBKEY" ]]; then
   printf 'Public Key (Noise/MaxDNS):\n  %s\n\n' "$PUBKEY"
@@ -844,7 +1103,7 @@ fi
 
 if [[ "$HC_ACTIVE" == "1" ]]; then
   HC_PUBKEY=$("$HC_BIN" pubkey 2>/dev/null || true)
-  printf 'HC Relay     : AKTIF (NS: hc.%s)\n' "$TUNNEL"
+  printf 'HC Relay     : AKTIF (NS: %s)\n' "$HC_EFF_DOMAIN"
   if [[ -n "$HC_PUBKEY" ]]; then
     printf 'HC PubKey    : %s\n' "$HC_PUBKEY"
   fi
@@ -852,7 +1111,7 @@ fi
 
 if [[ "$FT_ACTIVE" == "1" ]]; then
   FT_PUBKEY=$("$FT_BIN" pubkey 2>/dev/null || true)
-  printf '1FT Relay    : AKTIF (NS: 1ft.%s)\n' "$TUNNEL"
+  printf '1FT Relay    : AKTIF (NS: %s)\n' "$FT_EFF_DOMAIN"
   if [[ -n "$FT_PUBKEY" ]]; then
     printf '1FT PubKey   : %s\n' "$FT_PUBKEY"
   fi

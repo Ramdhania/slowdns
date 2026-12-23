@@ -29,6 +29,7 @@ c = json.load(open(sys.argv[1]))
 print(c.get("domain", ""))
 print(c.get("nameserver", ""))
 print(c.get("hcSubdomain") or "hc")
+print((c.get("hcDomain") or "").strip().lower().rstrip("."))
 print(c.get("hcRelayTarget") or "127.0.0.1:5353")
 print(c.get("hcVlessListen") or "127.0.0.1:10080")
 PY
@@ -36,8 +37,14 @@ PY
   DOMAIN="${META[0]}"
   NAMESERVER="${META[1]}"
   HC_SUB="${META[2]}"
-  HC_RELAY="${META[3]}"
-  HC_VLESS="${META[4]}"
+  HC_FULL_DOMAIN="${META[3]}"
+  HC_RELAY="${META[4]}"
+  HC_VLESS="${META[5]}"
+  if [[ -n "$HC_FULL_DOMAIN" ]]; then
+    HC_EFF_DOMAIN="$HC_FULL_DOMAIN"
+  else
+    HC_EFF_DOMAIN="${HC_SUB}.${DOMAIN}"
+  fi
   [[ -n "$DOMAIN" ]] || fail "Field domain kosong di $CONFIG."
 }
 
@@ -139,7 +146,7 @@ RUNEOF
 
   local systemctl_bin
   systemctl_bin="$(command -v systemctl || echo /bin/systemctl)"
-  local hc_domain="${HC_SUB}.${DOMAIN}"
+  local hc_domain="$HC_EFF_DOMAIN"
   echo "==> Menulis service $HC_UNIT ($hc_domain -> $HC_RELAY -> $HC_VLESS)..."
   cat > "$HC_UNIT" <<EOF
 [Unit]
@@ -190,12 +197,16 @@ EOF
   local tmp_cfg backup_cfg
   tmp_cfg=$(mktemp "$CONFIG_DIR/config.hc.XXXXXX")
   trap 'rm -f "${tmp_cfg:-}"' EXIT
-  python3 - "$CONFIG" "$tmp_cfg" "$HC_SUB" "$HC_RELAY" "$HC_VLESS" <<'PY'
+  python3 - "$CONFIG" "$tmp_cfg" "$HC_SUB" "$HC_FULL_DOMAIN" "$HC_RELAY" "$HC_VLESS" <<'PY'
 import json, sys
-src, dst, sub, relay, vless = sys.argv[1:]
+src, dst, sub, full_dom, relay, vless = sys.argv[1:]
 with open(src) as f:
     c = json.load(f)
-c["hcSubdomain"] = sub
+if full_dom:
+    c["hcDomain"] = full_dom
+    c.pop("hcSubdomain", None)
+else:
+    c["hcSubdomain"] = sub
 c["hcRelayTarget"] = relay
 c["hcVlessListen"] = vless
 with open(dst, "w") as f:
@@ -266,7 +277,7 @@ import json, sys
 src, dst = sys.argv[1:]
 with open(src) as f:
     c = json.load(f)
-for k in ("hcSubdomain", "hcRelayTarget", "hcVlessListen"):
+for k in ("hcSubdomain", "hcDomain", "hcRelayTarget", "hcVlessListen"):
     c.pop(k, None)
 with open(dst, "w") as f:
     json.dump(c, f, indent=2)
@@ -287,7 +298,7 @@ PY
 
 do_status() {
   read_cfg_meta
-  echo "HC Domain    : ${HC_SUB}.${DOMAIN}"
+  echo "HC Domain    : ${HC_EFF_DOMAIN}"
   echo "HC Relay     : ${HC_RELAY} -> VLESS ${HC_VLESS}"
   if [[ -f "$HC_ENV" ]]; then echo "HC Mode/MTU  : $(tr '\n' ' ' < "$HC_ENV")"; fi
   if [[ -f "$HC_PUB" ]]; then

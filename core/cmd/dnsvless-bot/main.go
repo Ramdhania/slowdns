@@ -203,6 +203,8 @@ type Bot struct {
 	tlsMu          sync.RWMutex
 	tlsTransports  map[string]*http.Transport
 
+	genDraftMu     sync.Mutex
+	genDraft       map[int64]nodeGenDraft
 	pendMu         sync.Mutex
 	pending        map[int64]PendingAction
 	broadcasting      atomic.Bool
@@ -258,6 +260,7 @@ func main() {
 		api:      &http.Client{Timeout: 10 * time.Second},
 		selectedServer: make(map[int64]string),
 		tlsTransports:  make(map[string]*http.Transport),
+		genDraft:       make(map[int64]nodeGenDraft),
 		pending:        make(map[int64]PendingAction),
 	}
 
@@ -267,7 +270,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.5-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel sc-fast22 + RAM&CPU Manager + Free Tuning + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.6-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel sc-fast22 + Short Subdomains + Node Generator + RAM&CPU + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
@@ -634,6 +637,27 @@ func (b *Bot) handleAdminCallback(cbID string, chatID, msgID int64, admin BotUse
 		target := strings.TrimPrefix(data, "a:srvs:pick:")
 		b.answerCallback(cbID, "Memuat daftar server...")
 		b.showAdminServerPicker(chatID, msgID, admin.ID, target)
+
+	case data == "a:srv:gen":
+		b.answerCallback(cbID, "")
+		b.promptAdminNodeGenDomain(chatID, msgID, admin.ID)
+
+	case data == "a:srv:gen:nsdef":
+		b.answerCallback(cbID, "Memakai Host A default (dns)...")
+		b.applyAdminNodeGenDefaultNS(chatID, msgID, admin.ID)
+
+	case data == "a:srv:gen:slot":
+		b.answerCallback(cbID, "")
+		b.promptAdminNodeGenSlot(chatID, msgID, admin.ID)
+
+	case data == "a:srv:gen:nsedit":
+		b.answerCallback(cbID, "")
+		b.promptAdminNodeGenNS(chatID, msgID, admin.ID)
+
+	case strings.HasPrefix(data, "a:srv:gen:dom:"):
+		rootDom := strings.TrimPrefix(data, "a:srv:gen:dom:")
+		b.answerCallback(cbID, "Menghitung slot subdomain...")
+		b.selectAdminNodeGenDomain(chatID, msgID, admin.ID, rootDom)
 
 	case data == "a:srv:add":
 		b.answerCallback(cbID, "")

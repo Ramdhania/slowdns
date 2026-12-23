@@ -2824,6 +2824,7 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 	b.clearPending(adminID)
 	var resp struct {
 		Domain      string      `json:"domain"`
+		DXDomain    string      `json:"dxDomain"`
 		Nameserver  string      `json:"nameserver"`
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
@@ -2872,9 +2873,12 @@ func (b *Bot) showAdminAccountDetail(chatID, msgID int64, adminID int64, uuid st
 		)
 	}
 
-	deemDomain := resp.Domain
-	if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
-		deemDomain = "dx." + deemDomain
+	deemDomain := strings.TrimSpace(resp.DXDomain)
+	if deemDomain == "" {
+		deemDomain = resp.Domain
+		if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
+			deemDomain = "dx." + deemDomain
+		}
 	}
 	dnsttURI := b.buildProfileURI(a, deemDomain, resp.Nameserver, b.cfg.DefaultQType)
 	hcURI := b.buildHCVlessURI(a, resp.Nameserver, 80)
@@ -3229,6 +3233,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 
 	var resp struct {
 		Domain      string      `json:"domain"`
+		DXDomain    string      `json:"dxDomain"`
 		Nameserver  string      `json:"nameserver"`
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
@@ -3273,7 +3278,7 @@ func (b *Bot) executeAdminCreateAccount(chatID, msgID int64, admin BotUser, requ
 	if resp.PublicKey == "" {
 		defaultMode = b.cfg.DefaultQType
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.DXDomain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, "✅ AKUN KHUSUS ADMIN BERHASIL DIBUAT")
 }
 
 func (b *Bot) confirmDeleteAllAccounts(chatID, msgID int64, adminID int64) {
@@ -3832,6 +3837,32 @@ func (b *Bot) handlePendingInput(msg *tgMessage, user BotUser, act PendingAction
 		}
 		b.clearPending(user.ID)
 		b.executeUserCreateAccount(chatID, 0, user, act.TargetServerID, clean)
+
+	case "admin_srv_gen_domain":
+		dom := sanitizeRootDomainInput(text)
+		if dom == "" {
+			b.sendMessage(chatID,
+				"⚠️ Format domain utama tidak valid. Contoh: <code>budistoremail.my.id</code>",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:srvs"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.selectAdminNodeGenDomain(chatID, 0, user.ID, dom)
+
+	case "admin_srv_gen_ns":
+		raw := strings.TrimSpace(text)
+		b.handleAdminNodeGenNSInput(chatID, user.ID, raw)
+
+	case "admin_srv_gen_slot":
+		val, err := strconv.Atoi(strings.TrimSpace(text))
+		if err != nil || val < 0 || val > 999 {
+			b.sendMessage(chatID,
+				"⚠️ Nomor slot tidak valid. Masukkan angka bulat <b>0 – 999</b> (<code>0</code> = tanpa angka <code>mx/dx/hc/1ft</code>, <code>1</code> = <code>mx1/dx1/hc1/1ft1</code>).",
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:srv:gen:nsedit"}}}})
+			return
+		}
+		b.clearPending(user.ID)
+		b.applyAdminNodeGenSlot(chatID, 0, user.ID, val)
 
 	case "admin_srv_add_name":
 		name := strings.TrimSpace(text)

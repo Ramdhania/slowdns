@@ -110,6 +110,10 @@ func encodeBase32DomainName(p []byte, zone dns.Name) []byte {
 }
 
 func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool) []dns.RR {
+	return s.encodeAnswersForZone(qname, q, p, deemMode, s.zone)
+}
+
+func (s *Server) encodeAnswersForZone(qname dns.Name, q uint16, p []byte, deemMode bool, zone dns.Name) []dns.RR {
 	if deemMode {
 		switch q {
 		case 10, 16, 48, 99, 256, 257:
@@ -148,10 +152,10 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool
 		return out
 
 	case 5: // CNAME: base32 labels + zone
-		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, s.zone)}}
+		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, zone)}}
 
 	case 64: // SVCB: priority(0) + target base32 labels + zone
-		data := append([]byte{0, 0}, encodeBase32DomainName(p, s.zone)...)
+		data := append([]byte{0, 0}, encodeBase32DomainName(p, zone)...)
 		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 60, Data: data}}
 
 	case 65: // HTTPS (1FT2 mode, zivpn/esqueen format): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
@@ -180,12 +184,20 @@ func wireName(n dns.Name) []byte {
 }
 
 func (s *Server) soa() dns.RR {
-	n, _ := dns.ParseName("hostmaster." + s.cfg.Domain)
+	return s.soaFor(s.zone)
+}
+
+func (s *Server) soaFor(zone dns.Name) dns.RR {
+	zoneStr := string(bytes.Join(zone, []byte{'.'}))
+	if zoneStr == "" {
+		zoneStr = s.cfg.Domain
+	}
+	n, _ := dns.ParseName("hostmaster." + zoneStr)
 	b := append(wireName(s.nameserver), wireName(n)...)
 	for _, v := range []uint32{1, 3600, 600, 86400, 0} {
 		b = binary.BigEndian.AppendUint32(b, v)
 	}
-	return dns.RR{Name: s.zone, Type: 6, Class: 1, TTL: 0, Data: b}
+	return dns.RR{Name: zone, Type: 6, Class: 1, TTL: 0, Data: b}
 }
 
 func upstream(q dns.Name, zone dns.Name) (turbotunnel.ClientID, [][]byte, bool) {
@@ -281,7 +293,19 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		return finish()
 	}
 	q := m.Question[0]
-	_, inside := q.Name.TrimSuffix(s.zone)
+	activeZone := s.zone
+	forcedDeem := false
+	inside := false
+	if len(s.dxZone) > 0 {
+		if _, okDX := q.Name.TrimSuffix(s.dxZone); okDX {
+			activeZone = s.dxZone
+			forcedDeem = true
+			inside = true
+		}
+	}
+	if !inside {
+		_, inside = q.Name.TrimSuffix(s.zone)
+	}
 	if !inside {
 		r.Flags |= 5
 		return finish()
@@ -315,13 +339,13 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if opt {
 		r.Additional = []dns.RR{{Type: 41, Class: uint16(s.cfg.MaxUDP)}}
 	}
-	if bytes.EqualFold(bytes.Join(q.Name, []byte{'.'}), bytes.Join(s.zone, []byte{'.'})) {
+	if bytes.EqualFold(bytes.Join(q.Name, []byte{'.'}), bytes.Join(activeZone, []byte{'.'})) {
 		if q.Type == 2 {
-			r.Answer = []dns.RR{{Name: s.zone, Type: 2, Class: 1, TTL: 60, Data: wireName(s.nameserver)}}
+			r.Answer = []dns.RR{{Name: activeZone, Type: 2, Class: 1, TTL: 60, Data: wireName(s.nameserver)}}
 		} else if q.Type == 6 {
-			r.Answer = []dns.RR{s.soa()}
+			r.Answer = []dns.RR{s.soaFor(activeZone)}
 		} else {
-			r.Authority = []dns.RR{s.soa()}
+			r.Authority = []dns.RR{s.soaFor(activeZone)}
 		}
 		return finish()
 	}
@@ -329,14 +353,17 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	if !supported(effType) {
 		effType = fallbackType()
 	}
-	id, packets, deemMode, ok := upstreamWithMode(q.Name, s.zone)
+	id, packets, deemMode, ok := upstreamWithMode(q.Name, activeZone)
+	if forcedDeem {
+		deemMode = true
+	}
 	if !ok {
 		r.Flags |= 3
 		return finish()
 	}
 	p := s.hub.get(id, len(packets) > 0)
 	if p == nil {
-		r.Answer = s.encodeAnswers(q.Name, effType, nil, deemMode)
+		r.Answer = s.encodeAnswersForZone(q.Name, effType, nil, deemMode, activeZone)
 		return finish()
 	}
 	for _, packet := range packets {
@@ -368,7 +395,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 			case packet = <-p.outgoing:
 			default:
 				if len(payload) > 0 {
-					r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
+					r.Answer = s.encodeAnswersForZone(q.Name, effType, payload, deemMode, activeZone)
 					return finish()
 				}
 				if len(s.jobs) < 4 {
@@ -391,7 +418,7 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		candidate := append(payload, byte(len(packet)>>8), byte(len(packet)))
 		candidate = append(candidate, packet...)
-		r.Answer = s.encodeAnswers(q.Name, effType, candidate, deemMode)
+		r.Answer = s.encodeAnswersForZone(q.Name, effType, candidate, deemMode, activeZone)
 		wire := send()
 		if len(wire) > budget {
 			p.stash = packet
@@ -402,6 +429,6 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		payload = candidate
 	}
-	r.Answer = s.encodeAnswers(q.Name, effType, payload, deemMode)
+	r.Answer = s.encodeAnswersForZone(q.Name, effType, payload, deemMode, activeZone)
 	return finish()
 }

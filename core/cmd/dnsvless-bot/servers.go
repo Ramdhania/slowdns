@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -294,6 +296,7 @@ type nodeProbeResult struct {
 	Online         bool
 	LatencyMs      int64
 	Domain         string
+	DXDomain       string
 	Nameserver     string
 	HCDomain       string
 	FTDomain       string
@@ -311,6 +314,7 @@ func (b *Bot) probeNode(node ServerNode) nodeProbeResult {
 	start := time.Now()
 	var st struct {
 		Domain         string `json:"domain"`
+		DXDomain       string `json:"dxDomain"`
 		Nameserver     string `json:"nameserver"`
 		HCDomain       string `json:"hcDomain"`
 		FTDomain       string `json:"ftDomain"`
@@ -328,6 +332,7 @@ func (b *Bot) probeNode(node ServerNode) nodeProbeResult {
 	res.Online = true
 	res.LatencyMs = time.Since(start).Milliseconds()
 	res.Domain = st.Domain
+	res.DXDomain = st.DXDomain
 	res.Nameserver = st.Nameserver
 	res.HCDomain = st.HCDomain
 	res.FTDomain = st.FTDomain
@@ -429,6 +434,9 @@ func (b *Bot) showAdminServers(chatID, msgID int64, adminID int64, notice string
 	}
 
 	rows = append(rows,
+		[]tgButton{
+			{Text: "⚡ Generator Perintah Node", CallbackData: "a:srv:gen"},
+		},
 		[]tgButton{
 			{Text: "➕ Tambah Server (Join Code)", CallbackData: "a:srv:add"},
 		},
@@ -546,6 +554,10 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 	if domLine == "" {
 		domLine = "-"
 	}
+	dxLine := p.DXDomain
+	if dxLine == "" {
+		dxLine = "-"
+	}
 	nsLine := p.Nameserver
 	if nsLine == "" {
 		nsLine = "-"
@@ -564,8 +576,9 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 			"• 🔐 Koneksi : %s\n"+
 			"• 🔗 Endpoint : <code>%s</code>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"• 🌍 Domain : <code>%s</code>\n"+
-			"• 🧭 Nameserver : <code>%s</code>\n"+
+			"• 🌍 MaxDNS : <code>%s</code>\n"+
+			"• 🔗 DeemXray : <code>%s</code>\n"+
+			"• 🧭 Host A (NS) : <code>%s</code>\n"+
 			"• 📱 HC Relay : %s\n"+
 			"• 🚀 1FT Relay : %s\n"+
 			"• 🔑 Akun VPN : <b>%d aktif</b> / %d total\n"+
@@ -577,6 +590,7 @@ func (b *Bot) showAdminServerDetail(chatID, msgID int64, adminID int64, serverID
 		secText,
 		html.EscapeString(srv.APIURL),
 		html.EscapeString(domLine),
+		html.EscapeString(dxLine),
 		html.EscapeString(nsLine),
 		hcLine,
 		ftLine,
@@ -781,24 +795,18 @@ func (b *Bot) showAdminAddServerTutorial(chatID, msgID int64, adminID int64, pag
 		text = "📖 <b>TUTORIAL TAMBAH SERVER BARU (1/2)</b>\n" +
 			"━━━━━━━━━━━━━━━━━━━━\n" +
 			"Anda bisa menambah VPS baru tanpa batas (SG DigitalOcean, SG Leaseweb, ID, JP, dll.) dan mengontrol semuanya dari <b>1 Bot Telegram ini</b>.\n\n" +
-			"<b>LANGKAH 1 — Tambah Record DNS (Cloudflare / Panel DNS)</b>\n" +
-			"Cukup pakai <b>1 domain utama</b> yang sama, bedakan prefix-nya (misal <code>sgdo</code> untuk DigitalOcean):\n" +
-			"• <code>A</code> : <code>dns-sgdo.domain.com</code> → <code>IP_VPS_BARU</code> <i>(DNS Only / Abu-abu)</i>\n" +
-			"• <code>NS</code> : <code>dnstt-sgdo.domain.com</code> → <code>dns-sgdo.domain.com</code>\n" +
-			"• <code>NS</code> : <code>hc.dnstt-sgdo.domain.com</code> → <code>dns-sgdo.domain.com</code> <i>(untuk HTTP Custom)</i>\n" +
-			"<i>Jangan pasang record AAAA (IPv6) pada host dns-sgdo.</i>\n\n" +
-			"<b>LANGKAH 2 — Cek IP Publik VPS Master (VPS Bot Ini)</b>\n" +
-			"Jalankan di SSH VPS Master:\n" +
-			"<code>curl -4 ifconfig.me</code>\n" +
-			"Catat IPv4 publik VPS Master untuk dimasukkan ke whitelist firewall Node.\n\n" +
-			"<b>LANGKAH 3 — Instal Mode Node di VPS Baru (SSH VPS Baru)</b>\n" +
-			"Jalankan 1 perintah ini sebagai root di VPS baru:\n" +
+			"<b>CARA TERCEPAT — Pakai ⚡ Generator Perintah Node</b>\n" +
+			"Tekan tombol <b>⚡ Generator Perintah Node</b> di bawah: cukup pilih/ketik domain utama &amp; Host A bebas (contoh <code>sg</code> / <code>id</code> / default <code>dns</code>). Bot otomatis menyiapkan 5 record Cloudflare &amp; 1 baris perintah install siap tempel!\n\n" +
+			"<b>LANGKAH 1 — Tambah 5 Record DNS (Cloudflare / Panel DNS)</b>\n" +
+			"• Domain utama <b>sama</b> → otomatis pakai angka <code>1</code>, <code>2</code>, dst. (misal Host A <code>sg.domain.com</code>):\n" +
+			"  – <code>A</code> : <code>sg.domain.com</code> → <code>IP_VPS_NODE</code> <i>(DNS Only / abu-abu)</i>\n" +
+			"  – <code>NS</code> : <code>mx1</code>, <code>dx1</code>, <code>hc1</code>, <code>1ft1</code> <code>.domain.com</code> → <code>sg.domain.com</code>\n" +
+			"• Domain utama <b>berbeda</b> → otomatis tanpa angka (<code>mx</code>, <code>dx</code>, <code>hc</code>, <code>1ft</code>).\n" +
+			"<i>Jangan pasang record AAAA (IPv6) pada Host A.</i>\n\n" +
+			"<b>LANGKAH 2 — Instal Mode Node di VPS Baru (SSH root)</b>\n" +
+			"Tempel perintah dari <b>⚡ Generator Perintah Node</b>, atau jalankan interaktif:\n" +
 			"<pre>bash &lt;(curl -fsSL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh) --node</pre>\n" +
-			"Saat diminta installer, isi:\n" +
-			"1. <b>Domain utama</b> (contoh: <code>budistoremail.my.id</code>)\n" +
-			"2. <b>Prefix subdomain</b> (contoh: <code>sgdo</code> / <code>sglw</code>)\n" +
-			"3. <b>IPv4 VPS Master</b> (hasil Langkah 2)\n\n" +
-			"<i>Installer otomatis memasang Server Utama, HTTP Custom v4.7 polos, vnStat, SSL, sertifikat HTTPS API, dan Firewall Whitelist IP Master tanpa bot ganda!</i>"
+			"<i>Installer otomatis memasang Server Utama, HTTP Custom v4.7, 1FTunnel sc-fast22, vnStat, SSL, HTTPS API, dan Firewall Whitelist IP Master!</i>"
 	} else {
 		btn2 = "✅ Hal 2: Firewall & Join"
 		text = "📖 <b>TUTORIAL TAMBAH SERVER BARU (2/2)</b>\n" +
@@ -831,11 +839,446 @@ func (b *Bot) showAdminAddServerTutorial(chatID, msgID int64, adminID int64, pag
 				{Text: btn2, CallbackData: "a:srv:tut:2"},
 			},
 			{
+				{Text: "⚡ Generator Perintah Node", CallbackData: "a:srv:gen"},
+			},
+			{
 				{Text: "➕ Tambah Server Sekarang", CallbackData: "a:srv:add"},
 			},
 			{
 				{Text: "🔙 Kelola Server", CallbackData: "a:srvs"},
 				{Text: "🏠 Panel Admin", CallbackData: "a:home"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+// ==============================================================================
+// Opsi B: Generator Perintah Node Otomatis (mx/dx/hc/1ft + auto slot 1, 2, ... + Host A bebas)
+// ==============================================================================
+
+type nodeGenDraft struct {
+	RootDomain string
+	Slot       int
+	UsedCount  int
+	NSLabel    string
+}
+
+func formatSlotSuffix(slot int) string {
+	if slot <= 0 {
+		return ""
+	}
+	return strconv.Itoa(slot)
+}
+
+func sanitizeRootDomainInput(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if idx := strings.Index(s, "/"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.Trim(s, ".")
+	if len(s) < 3 || len(s) > 200 || !strings.Contains(s, ".") {
+		return ""
+	}
+	for _, lbl := range strings.Split(s, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return ""
+		}
+		for _, ch := range lbl {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return ""
+			}
+		}
+	}
+	return s
+}
+
+func sanitizeNSLabelInput(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.Trim(s, ".")
+	if s == "" || len(s) > 200 {
+		return "", false
+	}
+	for _, lbl := range strings.Split(s, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", false
+		}
+		for _, ch := range lbl {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return "", false
+			}
+		}
+	}
+	return s, true
+}
+
+func extractRootDomainAndSlot(tunnelDomain string) (rootDomain string, slot int, ok bool) {
+	d := strings.ToLower(strings.Trim(strings.TrimSpace(tunnelDomain), "."))
+	parts := strings.Split(d, ".")
+	if len(parts) < 3 {
+		return "", 0, false
+	}
+	first := parts[0]
+	rest := strings.Join(parts[1:], ".")
+	for _, pref := range []string{"mx", "dx", "hc", "1ft"} {
+		if first == pref {
+			return rest, 0, true
+		}
+		if strings.HasPrefix(first, pref) {
+			tail := strings.TrimPrefix(first, pref)
+			if tail != "" {
+				if n, err := strconv.Atoi(tail); err == nil && n >= 0 {
+					return rest, n, true
+				}
+			}
+		}
+	}
+	if first == "dnstt" || strings.HasPrefix(first, "dnstt-") {
+		return rest, 0, true
+	}
+	if strings.HasPrefix(first, "dnstt") {
+		tail := strings.TrimPrefix(first, "dnstt")
+		if n, err := strconv.Atoi(tail); err == nil && n >= 0 {
+			return rest, n, true
+		}
+	}
+	return rest, 0, true
+}
+
+func suggestNextNodeSlot(existingDomains []string, targetRoot string) (slot int, usedCount int) {
+	target := strings.ToLower(strings.Trim(strings.TrimSpace(targetRoot), "."))
+	usedSlots := make(map[int]bool)
+	for _, d := range existingDomains {
+		root, s, ok := extractRootDomainAndSlot(d)
+		if !ok || root != target {
+			continue
+		}
+		usedCount++
+		usedSlots[s] = true
+	}
+	if usedCount == 0 {
+		return 0, 0
+	}
+	for cand := 1; cand < 1000; cand++ {
+		if !usedSlots[cand] {
+			return cand, usedCount
+		}
+	}
+	return usedCount, usedCount
+}
+
+func (b *Bot) collectExistingTunnelDomains() []string {
+	nodes := b.store.ListServers()
+	var doms []string
+	for _, n := range nodes {
+		d := strings.TrimSpace(n.Domain)
+		if d == "" && n.IsLocal {
+			p := b.probeNode(n)
+			if p.Domain != "" {
+				d = p.Domain
+			}
+		}
+		if d != "" {
+			doms = append(doms, d)
+		}
+	}
+	return doms
+}
+
+func (b *Bot) detectMasterPublicIPv4() string {
+	cli := &http.Client{Timeout: 2500 * time.Millisecond}
+	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip", "https://ipv4.icanhazip.com"} {
+		resp, err := cli.Get(u)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+		cand := strings.TrimSpace(string(body))
+		if ip := net.ParseIP(cand); ip != nil && ip.To4() != nil {
+			return ip.To4().String()
+		}
+	}
+	return "<IP_VPS_MASTER>"
+}
+
+func (b *Bot) getNodeGenDraft(adminID int64) (nodeGenDraft, bool) {
+	b.genDraftMu.Lock()
+	defer b.genDraftMu.Unlock()
+	if b.genDraft == nil {
+		return nodeGenDraft{}, false
+	}
+	d, ok := b.genDraft[adminID]
+	return d, ok
+}
+
+func (b *Bot) setNodeGenDraft(adminID int64, d nodeGenDraft) {
+	b.genDraftMu.Lock()
+	defer b.genDraftMu.Unlock()
+	if b.genDraft == nil {
+		b.genDraft = make(map[int64]nodeGenDraft)
+	}
+	b.genDraft[adminID] = d
+}
+
+func (b *Bot) promptAdminNodeGenDomain(chatID, msgID int64, adminID int64) {
+	b.setPending(adminID, PendingAction{Kind: "admin_srv_gen_domain"})
+	doms := b.collectExistingTunnelDomains()
+	seenRoots := make(map[string]bool)
+	var roots []string
+	for _, d := range doms {
+		if root, _, ok := extractRootDomainAndSlot(d); ok && !seenRoots[root] {
+			seenRoots[root] = true
+			roots = append(roots, root)
+		}
+	}
+
+	var rows [][]tgButton
+	for _, r := range roots {
+		if len("a:srv:gen:dom:"+r) <= 64 {
+			nextSlot, cnt := suggestNextNodeSlot(doms, r)
+			suf := formatSlotSuffix(nextSlot)
+			label := fmt.Sprintf("🌍 %s (Otomatis → mx%s • %d srv)", r, suf, cnt)
+			rows = append(rows, []tgButton{
+				{Text: label, CallbackData: "a:srv:gen:dom:" + r},
+			})
+		}
+	}
+	rows = append(rows, []tgButton{
+		{Text: "❌ Batal", CallbackData: "a:srvs"},
+	})
+
+	text := "⚡ <b>GENERATOR PERINTAH NODE OTOMATIS (1/2)</b>\n" +
+		"━━━━━━━━━━━━━━━━━━━━\n" +
+		"Bot akan otomatis menyiapkan <b>5 record Cloudflare</b> dan <b>1 baris perintah install VPS Node</b>:\n\n" +
+		"• 🌍 <b>Domain sama</b> dengan server yang sudah ada → otomatis ditambah angka (<code>mx1/dx1/hc1/1ft1</code>, <code>mx2/...</code>, dst.)\n" +
+		"• 🆕 <b>Domain baru (berbeda)</b> → otomatis tanpa angka (<code>mx/dx/hc/1ft</code>)\n\n" +
+		"Pilih domain yang sudah dipakai di tombol bawah, atau <b>ketik domain utama baru</b> (contoh: <code>domainbaru.my.id</code>):"
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
+}
+
+func (b *Bot) selectAdminNodeGenDomain(chatID, msgID int64, adminID int64, rootDomain string) {
+	doms := b.collectExistingTunnelDomains()
+	slot, usedCount := suggestNextNodeSlot(doms, rootDomain)
+	b.setNodeGenDraft(adminID, nodeGenDraft{
+		RootDomain: rootDomain,
+		Slot:       slot,
+		UsedCount:  usedCount,
+		NSLabel:    "dns" + formatSlotSuffix(slot),
+	})
+	b.promptAdminNodeGenNS(chatID, msgID, adminID)
+}
+
+func (b *Bot) promptAdminNodeGenNS(chatID, msgID int64, adminID int64) {
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.promptAdminNodeGenDomain(chatID, msgID, adminID)
+		return
+	}
+	b.setPending(adminID, PendingAction{Kind: "admin_srv_gen_ns"})
+	suf := formatSlotSuffix(d.Slot)
+	defNS := "dns" + suf
+
+	slotInfo := "🆕 Domain baru — slot <b>utama (tanpa angka)</b>"
+	if d.Slot > 0 {
+		slotInfo = fmt.Sprintf("🔁 Domain sama (%d server terdeteksi) — otomatis slot <b>%d</b>", d.UsedCount, d.Slot)
+	} else if d.UsedCount > 0 {
+		slotInfo = "⚙️ Slot dipilih manual: <b>0 (tanpa angka)</b>"
+	}
+
+	text := fmt.Sprintf(
+		"⚡ <b>GENERATOR PERINTAH NODE OTOMATIS (2/2)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🌍 Domain Utama : <code>%s</code>\n"+
+			"• 🔢 Status Slot : %s\n"+
+			"• 📡 Tunnel NS : <code>mx%s</code>, <code>dx%s</code>, <code>hc%s</code>, <code>1ft%s</code>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Sekarang ketik <b>Subdomain Host A (Nameserver)</b> yang Anda inginkan untuk VPS Node ini.\n\n"+
+			"Contoh bebas: <code>sg</code>, <code>id</code>, <code>do1</code>, <code>jp</code>, <code>vip</code>\n"+
+			"<i>(atau tekan tombol Default di bawah untuk memakai <code>%s.%s</code>)</i>",
+		html.EscapeString(d.RootDomain),
+		slotInfo,
+		suf, suf, suf, suf,
+		html.EscapeString(defNS),
+		html.EscapeString(d.RootDomain),
+	)
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: fmt.Sprintf("⚡ Pakai Default (%s)", defNS), CallbackData: "a:srv:gen:nsdef"},
+			},
+			{
+				{Text: "🔢 Ubah Nomor Slot", CallbackData: "a:srv:gen:slot"},
+				{Text: "🔙 Ganti Domain", CallbackData: "a:srv:gen"},
+			},
+			{
+				{Text: "❌ Batal", CallbackData: "a:srvs"},
+			},
+		},
+	}
+	b.renderScreen(chatID, msgID, text, kb)
+}
+
+func (b *Bot) applyAdminNodeGenDefaultNS(chatID, msgID int64, adminID int64) {
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.promptAdminNodeGenDomain(chatID, msgID, adminID)
+		return
+	}
+	d.NSLabel = "dns" + formatSlotSuffix(d.Slot)
+	b.setNodeGenDraft(adminID, d)
+	b.clearPending(adminID)
+	b.showAdminNodeGenResult(chatID, msgID, adminID)
+}
+
+func (b *Bot) handleAdminNodeGenNSInput(chatID int64, adminID int64, raw string) {
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.clearPending(adminID)
+		b.promptAdminNodeGenDomain(chatID, 0, adminID)
+		return
+	}
+	suf := formatSlotSuffix(d.Slot)
+	nsVal, valid := sanitizeNSLabelInput(raw)
+	if !valid {
+		b.sendMessage(chatID,
+			"⚠️ Subdomain Host A tidak valid. Gunakan huruf/angka/tanda hubung saja (contoh: <code>sg</code>, <code>id1</code>, <code>do</code>).",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+				{{Text: fmt.Sprintf("⚡ Pakai Default (dns%s)", suf), CallbackData: "a:srv:gen:nsdef"}},
+				{{Text: "❌ Batal", CallbackData: "a:srvs"}},
+			}})
+		return
+	}
+	fqdn := nsVal
+	if !strings.Contains(fqdn, ".") {
+		fqdn = nsVal + "." + d.RootDomain
+	}
+	for _, blocked := range []string{
+		"mx" + suf + "." + d.RootDomain,
+		"dx" + suf + "." + d.RootDomain,
+		"hc" + suf + "." + d.RootDomain,
+		"1ft" + suf + "." + d.RootDomain,
+	} {
+		if fqdn == blocked {
+			b.sendMessage(chatID,
+				fmt.Sprintf("⚠️ Host A (<code>%s</code>) tidak boleh sama dengan subdomain tunnel (<code>mx%s/dx%s/hc%s/1ft%s</code>). Pilih nama lain seperti <code>sg</code> atau <code>dns%s</code>:", html.EscapeString(fqdn), suf, suf, suf, suf, suf),
+				&tgInlineKeyboard{InlineKeyboard: [][]tgButton{
+					{{Text: fmt.Sprintf("⚡ Pakai Default (dns%s)", suf), CallbackData: "a:srv:gen:nsdef"}},
+					{{Text: "❌ Batal", CallbackData: "a:srvs"}},
+				}})
+			return
+		}
+	}
+	d.NSLabel = nsVal
+	b.setNodeGenDraft(adminID, d)
+	b.clearPending(adminID)
+	b.showAdminNodeGenResult(chatID, 0, adminID)
+}
+
+func (b *Bot) promptAdminNodeGenSlot(chatID, msgID int64, adminID int64) {
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.promptAdminNodeGenDomain(chatID, msgID, adminID)
+		return
+	}
+	b.setPending(adminID, PendingAction{Kind: "admin_srv_gen_slot"})
+	suf := formatSlotSuffix(d.Slot)
+	text := fmt.Sprintf(
+		"🔢 <b>UBAH NOMOR SLOT SUBDOMAIN</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"• 🌍 Domain : <code>%s</code>\n"+
+			"• 🔢 Slot saat ini : <b>%d</b> (<code>mx%s/dx%s/hc%s/1ft%s</code>)\n\n"+
+			"Ketik angka bulat <b>0 – 999</b>:\n"+
+			"• <code>0</code> → tanpa angka (<code>mx</code>, <code>dx</code>, <code>hc</code>, <code>1ft</code>)\n"+
+			"• <code>1</code> → <code>mx1</code>, <code>dx1</code>, <code>hc1</code>, <code>1ft1</code>\n"+
+			"• <code>2</code> → <code>mx2</code>, <code>dx2</code>, <code>hc2</code>, <code>1ft2</code>",
+		html.EscapeString(d.RootDomain),
+		d.Slot,
+		suf, suf, suf, suf,
+	)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{{{Text: "❌ Batal", CallbackData: "a:srv:gen:nsedit"}}},
+	})
+}
+
+func (b *Bot) applyAdminNodeGenSlot(chatID, msgID int64, adminID int64, newSlot int) {
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.promptAdminNodeGenDomain(chatID, msgID, adminID)
+		return
+	}
+	oldDefault := "dns" + formatSlotSuffix(d.Slot)
+	d.Slot = newSlot
+	if d.NSLabel == "" || d.NSLabel == oldDefault {
+		d.NSLabel = "dns" + formatSlotSuffix(newSlot)
+	}
+	b.setNodeGenDraft(adminID, d)
+	b.showAdminNodeGenResult(chatID, msgID, adminID)
+}
+
+func (b *Bot) showAdminNodeGenResult(chatID, msgID int64, adminID int64) {
+	b.clearPending(adminID)
+	d, ok := b.getNodeGenDraft(adminID)
+	if !ok || d.RootDomain == "" {
+		b.promptAdminNodeGenDomain(chatID, msgID, adminID)
+		return
+	}
+	suf := formatSlotSuffix(d.Slot)
+	nsLabel := d.NSLabel
+	if nsLabel == "" {
+		nsLabel = "dns" + suf
+	}
+	nsFQDN := nsLabel
+	if !strings.Contains(nsFQDN, ".") {
+		nsFQDN = nsLabel + "." + d.RootDomain
+	}
+	mxDom := "mx" + suf + "." + d.RootDomain
+	dxDom := "dx" + suf + "." + d.RootDomain
+	hcDom := "hc" + suf + "." + d.RootDomain
+	ftDom := "1ft" + suf + "." + d.RootDomain
+	masterIP := b.detectMasterPublicIPv4()
+
+	installCmd := fmt.Sprintf(
+		"bash <(curl -fsSL https://raw.githubusercontent.com/Ramdhania/slowdns/main/server/install.sh) --node --domain %s --ns %s --slot %d --master-ip %s",
+		d.RootDomain, nsLabel, d.Slot, masterIP,
+	)
+
+	text := fmt.Sprintf(
+		"✅ <b>PERINTAH NODE SIAP PAKAI</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"<b>1) Pasang 5 Record DNS di Cloudflare</b>\n"+
+			"• <code>A </code> <code>%s</code> → <code>IP_VPS_NODE</code> <i>(DNS Only / abu-abu)</i>\n"+
+			"• <code>NS</code> <code>%s</code> → <code>%s</code> <i>(MaxDNS)</i>\n"+
+			"• <code>NS</code> <code>%s</code> → <code>%s</code> <i>(DeemXray/DnsVlessL)</i>\n"+
+			"• <code>NS</code> <code>%s</code> → <code>%s</code> <i>(HTTP Custom)</i>\n"+
+			"• <code>NS</code> <code>%s</code> → <code>%s</code> <i>(1FTunnel)</i>\n"+
+			"<i>Jangan pasang record AAAA pada Host A.</i>\n\n"+
+			"<b>2) Jalankan 1 Perintah Ini di SSH VPS Node Baru (root):</b>\n"+
+			"<pre>%s</pre>\n"+
+			"<b>3) Setelah Selesai:</b>\n"+
+			"Salin 1 baris <code>DNSVLESS-NODE:...</code> yang muncul di terminal VPS Node, lalu tekan tombol <b>➕ Tempel Join Code</b> di bawah.",
+		html.EscapeString(nsFQDN),
+		html.EscapeString(mxDom), html.EscapeString(nsFQDN),
+		html.EscapeString(dxDom), html.EscapeString(nsFQDN),
+		html.EscapeString(hcDom), html.EscapeString(nsFQDN),
+		html.EscapeString(ftDom), html.EscapeString(nsFQDN),
+		html.EscapeString(installCmd),
+	)
+
+	kb := &tgInlineKeyboard{
+		InlineKeyboard: [][]tgButton{
+			{
+				{Text: "➕ Tempel Join Code", CallbackData: "a:srv:add"},
+			},
+			{
+				{Text: "✏️ Ubah Host A", CallbackData: "a:srv:gen:nsedit"},
+				{Text: "🔢 Ubah Slot", CallbackData: "a:srv:gen:slot"},
+			},
+			{
+				{Text: "🔄 Ganti Domain", CallbackData: "a:srv:gen"},
+				{Text: "🔙 Kelola Server", CallbackData: "a:srvs"},
 			},
 		},
 	}

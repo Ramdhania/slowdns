@@ -14,6 +14,7 @@ type Config struct {
 	Listen       string `json:"listen"`
 	AltListen    string `json:"altListen"`
 	Domain       string `json:"domain"`
+	DXDomain     string `json:"dxDomain,omitempty"`
 	Nameserver   string `json:"nameserver"`
 	UUID         string `json:"uuid,omitempty"`
 	AccountsFile string `json:"accountsFile,omitempty"`
@@ -27,9 +28,11 @@ type Config struct {
 	APITLSKeyFile  string   `json:"apiTlsKeyFile,omitempty"`
 	APIAllowedIPs  []string `json:"apiAllowedIps,omitempty"`
 	HCSubdomain   string `json:"hcSubdomain,omitempty"`
+	HCDomain      string `json:"hcDomain,omitempty"`
 	HCRelayTarget string `json:"hcRelayTarget,omitempty"`
 	HCVlessListen string `json:"hcVlessListen,omitempty"`
 	FTSubdomain   string `json:"ftSubdomain,omitempty"`
+	FTDomain      string `json:"ftDomain,omitempty"`
 	FTRelayTarget string `json:"ftRelayTarget,omitempty"`
 	FTVlessListen string `json:"ftVlessListen,omitempty"`
 	MaxUDP       int    `json:"maxUDP"`
@@ -65,8 +68,9 @@ func (c *Config) Defaults() {
 	if c.MaxQPS == 0 {
 		c.MaxQPS = 20000
 	}
-	c.Domain = strings.ToLower(strings.TrimSuffix(c.Domain, "."))
-	c.Nameserver = strings.ToLower(strings.TrimSuffix(c.Nameserver, "."))
+	c.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
+	c.DXDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.DXDomain), "."))
+	c.Nameserver = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Nameserver), "."))
 	c.UUID = strings.ToLower(strings.TrimSpace(c.UUID))
 	c.AccountsFile = strings.TrimSpace(c.AccountsFile)
 	c.PrivKeyFile = strings.TrimSpace(c.PrivKeyFile)
@@ -90,17 +94,93 @@ func (c *Config) Defaults() {
 		c.APIAllowedIPs = cleaned
 	}
 	c.HCSubdomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.HCSubdomain), "."))
+	c.HCDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.HCDomain), "."))
 	c.HCRelayTarget = strings.TrimSpace(c.HCRelayTarget)
 	c.HCVlessListen = strings.TrimSpace(c.HCVlessListen)
-	if c.HCRelayTarget != "" && c.HCSubdomain == "" {
+	if c.HCRelayTarget != "" && c.HCDomain == "" && c.HCSubdomain == "" {
 		c.HCSubdomain = "hc"
 	}
 	c.FTSubdomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.FTSubdomain), "."))
+	c.FTDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.FTDomain), "."))
 	c.FTRelayTarget = strings.TrimSpace(c.FTRelayTarget)
 	c.FTVlessListen = strings.TrimSpace(c.FTVlessListen)
-	if c.FTRelayTarget != "" && c.FTSubdomain == "" {
+	if c.FTRelayTarget != "" && c.FTDomain == "" && c.FTSubdomain == "" {
 		c.FTSubdomain = "1ft"
 	}
+}
+
+func (c Config) EffectiveDXDomain() string {
+	if c.DXDomain != "" {
+		return c.DXDomain
+	}
+	if c.Domain == "" {
+		return ""
+	}
+	if strings.HasPrefix(c.Domain, "dx.") {
+		return c.Domain
+	}
+	return "dx." + c.Domain
+}
+
+func (c Config) EffectiveHCDomain() string {
+	if c.HCRelayTarget == "" {
+		return ""
+	}
+	if c.HCDomain != "" {
+		return c.HCDomain
+	}
+	if c.HCSubdomain == "" || c.Domain == "" {
+		return ""
+	}
+	return c.HCSubdomain + "." + c.Domain
+}
+
+func (c Config) EffectiveFTDomain() string {
+	if c.FTRelayTarget == "" {
+		return ""
+	}
+	if c.FTDomain != "" {
+		return c.FTDomain
+	}
+	if c.FTSubdomain == "" || c.Domain == "" {
+		return ""
+	}
+	return c.FTSubdomain + "." + c.Domain
+}
+
+func validateDNSNameStrict(name string) error {
+	if len(name) > 253 || !strings.Contains(name, ".") {
+		return errors.New("invalid DNS name")
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return errors.New("invalid DNS label")
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return errors.New("use ASCII DNS names")
+			}
+		}
+	}
+	if _, e := dns.ParseName(name); e != nil {
+		return errors.New("invalid DNS name")
+	}
+	return nil
+}
+
+func validateTunnelCapacity(name string) error {
+	zone, e := dns.ParseName(name)
+	if e != nil {
+		return errors.New("invalid DNS name")
+	}
+	capacity := 254
+	for _, label := range zone {
+		capacity -= len(label) + 1
+	}
+	if (capacity*63/64)*5/8-13 < 80 {
+		return errors.New("tunnel domain is too long for client")
+	}
+	return nil
 }
 
 func (c Config) Validate() error {
@@ -108,33 +188,60 @@ func (c Config) Validate() error {
 		return errors.New("domain and nameserver are required")
 	}
 	for _, name := range []string{c.Domain, c.Nameserver} {
-		if len(name) > 253 || !strings.Contains(name, ".") {
-			return errors.New("invalid DNS name")
-		}
-		for _, label := range strings.Split(name, ".") {
-			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-				return errors.New("invalid DNS label")
-			}
-			for _, ch := range label {
-				if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
-					return errors.New("use ASCII DNS names")
-				}
-			}
-		}
-		if _, e := dns.ParseName(name); e != nil {
-			return errors.New("invalid DNS name")
+		if e := validateDNSNameStrict(name); e != nil {
+			return e
 		}
 	}
 	if c.Nameserver == c.Domain || strings.HasSuffix(c.Nameserver, "."+c.Domain) {
 		return errors.New("nameserver host must be outside the delegated tunnel subdomain")
 	}
-	zone, _ := dns.ParseName(c.Domain)
-	capacity := 254
-	for _, label := range zone {
-		capacity -= len(label) + 1
+	if e := validateTunnelCapacity(c.Domain); e != nil {
+		return e
 	}
-	if (capacity*63/64)*5/8-13 < 80 {
-		return errors.New("tunnel domain is too long for client")
+	if c.DXDomain != "" {
+		if e := validateDNSNameStrict(c.DXDomain); e != nil {
+			return errors.New("invalid dxDomain: " + e.Error())
+		}
+		if e := validateTunnelCapacity(c.DXDomain); e != nil {
+			return errors.New("dxDomain is too long for client")
+		}
+		if c.DXDomain == c.Domain {
+			return errors.New("dxDomain must differ from domain")
+		}
+		if c.Nameserver == c.DXDomain || strings.HasSuffix(c.Nameserver, "."+c.DXDomain) {
+			return errors.New("nameserver host must be outside dxDomain")
+		}
+	}
+	if c.HCDomain != "" {
+		if e := validateDNSNameStrict(c.HCDomain); e != nil {
+			return errors.New("invalid hcDomain: " + e.Error())
+		}
+		if e := validateTunnelCapacity(c.HCDomain); e != nil {
+			return errors.New("hcDomain is too long for client")
+		}
+		if c.HCDomain == c.Domain || (c.DXDomain != "" && c.HCDomain == c.DXDomain) {
+			return errors.New("hcDomain must differ from domain and dxDomain")
+		}
+		if c.Nameserver == c.HCDomain || strings.HasSuffix(c.Nameserver, "."+c.HCDomain) {
+			return errors.New("nameserver host must be outside hcDomain")
+		}
+	}
+	if c.FTDomain != "" {
+		if e := validateDNSNameStrict(c.FTDomain); e != nil {
+			return errors.New("invalid ftDomain: " + e.Error())
+		}
+		if e := validateTunnelCapacity(c.FTDomain); e != nil {
+			return errors.New("ftDomain is too long for client")
+		}
+		if c.FTDomain == c.Domain || (c.DXDomain != "" && c.FTDomain == c.DXDomain) {
+			return errors.New("ftDomain must differ from domain and dxDomain")
+		}
+		if c.HCDomain != "" && c.FTDomain == c.HCDomain {
+			return errors.New("ftDomain must differ from hcDomain")
+		}
+		if c.Nameserver == c.FTDomain || strings.HasSuffix(c.Nameserver, "."+c.FTDomain) {
+			return errors.New("nameserver host must be outside ftDomain")
+		}
 	}
 	if c.UUID == "" && c.AccountsFile == "" {
 		return errors.New("uuid or accountsFile is required")
@@ -231,7 +338,7 @@ func (c Config) Validate() error {
 		if c.FTSubdomain == "dx" {
 			return errors.New("ftSubdomain cannot be dx (reserved for DeemXray)")
 		}
-		if c.HCSubdomain != "" && c.FTSubdomain == c.HCSubdomain {
+		if c.HCDomain == "" && c.FTDomain == "" && c.HCSubdomain != "" && c.FTSubdomain == c.HCSubdomain {
 			return errors.New("ftSubdomain must differ from hcSubdomain")
 		}
 	}
@@ -314,12 +421,13 @@ func (c Config) Summary() string {
 	}
 	hc := "off"
 	if c.HCRelayTarget != "" {
-		hc = fmt.Sprintf("%s.%s->%s", c.HCSubdomain, c.Domain, c.HCRelayTarget)
+		hc = fmt.Sprintf("%s->%s", c.EffectiveHCDomain(), c.HCRelayTarget)
 	}
 	ft := "off"
 	if c.FTRelayTarget != "" {
-		ft = fmt.Sprintf("%s.%s->%s", c.FTSubdomain, c.Domain, c.FTRelayTarget)
+		ft = fmt.Sprintf("%s->%s", c.EffectiveFTDomain(), c.FTRelayTarget)
 	}
-	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), api=%s, hc=%s, 1ft=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
-		mode, pk, c.Listen, c.AltListen, api, hc, ft, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
+	dx := c.EffectiveDXDomain()
+	return fmt.Sprintf("DNS/VLESS server (%s, %s): UDP+TCP DNS (port %s + alias %s), domain=%s, dx=%s, api=%s, hc=%s, 1ft=%s, window=%d, maxUDP=%d, sessions=%d, streams=%d",
+		mode, pk, c.Listen, c.AltListen, c.Domain, dx, api, hc, ft, c.Window, c.MaxUDP, c.MaxSessions, c.MaxStreams)
 }

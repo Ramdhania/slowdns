@@ -32,6 +32,7 @@ c = json.load(open(sys.argv[1]))
 print(c.get("domain", ""))
 print(c.get("nameserver", ""))
 print(c.get("ftSubdomain") or "1ft")
+print((c.get("ftDomain") or "").strip().lower().rstrip("."))
 print(c.get("ftRelayTarget") or "127.0.0.1:5354")
 print(c.get("ftVlessListen") or "127.0.0.1:10081")
 PY
@@ -39,8 +40,14 @@ PY
   DOMAIN="${META[0]}"
   NAMESERVER="${META[1]}"
   FT_SUB="${META[2]}"
-  FT_RELAY="${META[3]}"
-  FT_VLESS="${META[4]}"
+  FT_FULL_DOMAIN="${META[3]}"
+  FT_RELAY="${META[4]}"
+  FT_VLESS="${META[5]}"
+  if [[ -n "$FT_FULL_DOMAIN" ]]; then
+    FT_EFF_DOMAIN="$FT_FULL_DOMAIN"
+  else
+    FT_EFF_DOMAIN="${FT_SUB}.${DOMAIN}"
+  fi
   [[ -n "$DOMAIN" ]] || fail "Field domain kosong di $CONFIG."
 }
 
@@ -220,7 +227,7 @@ ENVEOF
 
   local systemctl_bin
   systemctl_bin="$(command -v systemctl || echo /bin/systemctl)"
-  local ft_domain="${FT_SUB}.${DOMAIN}"
+  local ft_domain="$FT_EFF_DOMAIN"
   echo "==> Menulis service $FT_UNIT ($ft_domain -> $FT_RELAY -> $FT_VLESS)..."
   cat > "$FT_UNIT" <<EOF
 [Unit]
@@ -271,12 +278,16 @@ EOF
   local tmp_cfg backup_cfg
   tmp_cfg=$(mktemp "$CONFIG_DIR/config.1ft.XXXXXX")
   trap 'rm -f "${tmp_cfg:-}"' EXIT
-  python3 - "$CONFIG" "$tmp_cfg" "$FT_SUB" "$FT_RELAY" "$FT_VLESS" <<'PY'
+  python3 - "$CONFIG" "$tmp_cfg" "$FT_SUB" "$FT_FULL_DOMAIN" "$FT_RELAY" "$FT_VLESS" <<'PY'
 import json, sys
-src, dst, sub, relay, vless = sys.argv[1:]
+src, dst, sub, full_dom, relay, vless = sys.argv[1:]
 with open(src) as f:
     c = json.load(f)
-c["ftSubdomain"] = sub
+if full_dom:
+    c["ftDomain"] = full_dom
+    c.pop("ftSubdomain", None)
+else:
+    c["ftSubdomain"] = sub
 c["ftRelayTarget"] = relay
 c["ftVlessListen"] = vless
 with open(dst, "w") as f:
@@ -344,7 +355,7 @@ import json, sys
 src, dst = sys.argv[1:]
 with open(src) as f:
     c = json.load(f)
-for k in ("ftSubdomain", "ftRelayTarget", "ftVlessListen"):
+for k in ("ftSubdomain", "ftDomain", "ftRelayTarget", "ftVlessListen"):
     c.pop(k, None)
 with open(dst, "w") as f:
     json.dump(c, f, indent=2)
@@ -365,7 +376,7 @@ PY
 
 do_status() {
   read_cfg_meta
-  echo "1FT Domain   : ${FT_SUB}.${DOMAIN}"
+  echo "1FT Domain   : ${FT_EFF_DOMAIN}"
   echo "1FT Relay    : ${FT_RELAY} -> VLESS ${FT_VLESS}"
   if [[ -f "$FT_ENV" ]]; then echo "1FT Tuning   : $(tr '\n' ' ' < "$FT_ENV")"; fi
   if [[ -f "$FT_PUB" ]]; then

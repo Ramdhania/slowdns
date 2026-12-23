@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.6.5-hybrid-v4.1core-v4.7hc-1ft"
+const version = "0.6.6-hybrid-v4.1core-v4.7hc-1ft"
 
 func main() { os.Exit(run()) }
 
@@ -170,9 +170,13 @@ func run() int {
 			Host:     net.JoinHostPort(cfg.Nameserver, "53"),
 			Fragment: label,
 		}
+		dnsttDom := cfg.Domain
+		if cfg.DXDomain != "" {
+			dnsttDom = cfg.DXDomain
+		}
 		values := url.Values{
 			"protocol":  {"vless"},
-			"domain":    {cfg.Domain},
+			"domain":    {dnsttDom},
 			"dns":       {*resolver},
 			"qtype":     {kind},
 			"transport": {"udp"},

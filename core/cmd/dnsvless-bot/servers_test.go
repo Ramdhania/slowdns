@@ -199,3 +199,43 @@ func TestBotStoreAutoBackupSettings(t *testing.T) {
 		t.Fatal("expected auto-backup OFF after SetAutoBackupEnabled(false)")
 	}
 }
+
+func TestExtractRootDomainAndSuggestNextNodeSlot(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantRoot string
+		wantSlot int
+		wantOK   bool
+	}{
+		{"mx.budistoremail.my.id", "budistoremail.my.id", 0, true},
+		{"mx1.budistoremail.my.id", "budistoremail.my.id", 1, true},
+		{"mx12.budistoremail.my.id", "budistoremail.my.id", 12, true},
+		{"dx2.budistoremail.my.id", "budistoremail.my.id", 2, true},
+		{"hc3.budistoremail.my.id", "budistoremail.my.id", 3, true},
+		{"1ft4.budistoremail.my.id", "budistoremail.my.id", 4, true},
+		{"dnstt.budistoremail.my.id", "budistoremail.my.id", 0, true},
+		{"dnstt-sgdo.budistoremail.my.id", "budistoremail.my.id", 0, true},
+		{"example.com", "", 0, false},
+	}
+	for _, tc := range cases {
+		root, slot, ok := extractRootDomainAndSlot(tc.in)
+		if ok != tc.wantOK || root != tc.wantRoot || slot != tc.wantSlot {
+			t.Fatalf("extractRootDomainAndSlot(%q) = (%q, %d, %v), want (%q, %d, %v)",
+				tc.in, root, slot, ok, tc.wantRoot, tc.wantSlot, tc.wantOK)
+		}
+	}
+
+	existing := []string{"mx.domainA.com", "mx1.domainA.com"}
+	if slot, used := suggestNextNodeSlot(existing, "domainA.com"); slot != 2 || used != 2 {
+		t.Fatalf("same domain with 0&1 used -> got (%d,%d), want (2,2)", slot, used)
+	}
+	if slot, used := suggestNextNodeSlot(existing, "domainB.com"); slot != 0 || used != 0 {
+		t.Fatalf("different domain -> got (%d,%d), want (0,0)", slot, used)
+	}
+	if slot, used := suggestNextNodeSlot([]string{"dnstt.domainA.com"}, "domainA.com"); slot != 1 || used != 1 {
+		t.Fatalf("legacy master same domain -> got (%d,%d), want (1,1)", slot, used)
+	}
+	if slot, used := suggestNextNodeSlot([]string{"mx.domainA.com", "mx2.domainA.com"}, "domainA.com"); slot != 1 || used != 2 {
+		t.Fatalf("gap filling -> got (%d,%d), want (1,2)", slot, used)
+	}
+}

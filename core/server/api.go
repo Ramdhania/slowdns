@@ -79,6 +79,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	totalAcc, activeAcc, onlineSess := s.accounts.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"domain":         s.cfg.Domain,
+		"dxDomain":       s.DXDomain(),
 		"nameserver":     s.cfg.Nameserver,
 		"publicKey":      s.PublicKeyHex(),
 		"hcDomain":       s.HCDomain(),
@@ -360,6 +361,7 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
 			"domain":      s.cfg.Domain,
+			"dxDomain":    s.DXDomain(),
 			"nameserver":  s.cfg.Nameserver,
 			"publicKey":   s.PublicKeyHex(),
 			"hcDomain":    s.HCDomain(),
@@ -392,6 +394,7 @@ func (s *Server) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"domain":      s.cfg.Domain,
+			"dxDomain":    s.DXDomain(),
 			"nameserver":  s.cfg.Nameserver,
 			"publicKey":   s.PublicKeyHex(),
 			"hcDomain":    s.HCDomain(),
@@ -436,6 +439,7 @@ func (s *Server) handleAPIAccountItem(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"domain":      s.cfg.Domain,
+				"dxDomain":    s.DXDomain(),
 				"nameserver":  s.cfg.Nameserver,
 				"publicKey":   s.PublicKeyHex(),
 				"hcDomain":    s.HCDomain(),

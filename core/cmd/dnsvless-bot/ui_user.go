@@ -349,6 +349,7 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, server
 
 	var resp struct {
 		Domain      string      `json:"domain"`
+		DXDomain    string      `json:"dxDomain"`
 		Nameserver  string      `json:"nameserver"`
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
@@ -399,12 +400,13 @@ func (b *Bot) executeUserCreateAccount(chatID, msgID int64, user BotUser, server
 	if len(b.store.ListServers()) > 1 {
 		title = "✅ AKUN DIBUAT — " + srv.Name
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, title)
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.DXDomain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, defaultMode, title)
 }
 
 type userAccountItem struct {
 	Server      ServerNode
 	Domain      string
+	DXDomain    string
 	Nameserver  string
 	PublicKey   string
 	HCDomain    string
@@ -434,6 +436,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 			defer wg.Done()
 			var resp struct {
 				Domain      string        `json:"domain"`
+				DXDomain    string        `json:"dxDomain"`
 				Nameserver  string        `json:"nameserver"`
 				PublicKey   string        `json:"publicKey"`
 				HCDomain    string        `json:"hcDomain"`
@@ -451,6 +454,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 					fetches[idx].items = append(fetches[idx].items, userAccountItem{
 						Server:      node,
 						Domain:      resp.Domain,
+						DXDomain:    resp.DXDomain,
 						Nameserver:  resp.Nameserver,
 						PublicKey:   resp.PublicKey,
 						HCDomain:    resp.HCDomain,
@@ -510,7 +514,7 @@ func (b *Bot) showUserDetailList(chatID, msgID int64, user BotUser) {
 		if multi {
 			title = "📋 DETAIL AKUN — " + it.Server.Name
 		}
-		b.renderUserAccountDetail(chatID, msgID, it.Account, it.Domain, it.Nameserver, it.PublicKey, it.HCDomain, it.HCPublicKey, it.FTDomain, it.FTPublicKey, defaultMode, title)
+		b.renderUserAccountDetail(chatID, msgID, it.Account, it.Domain, it.DXDomain, it.Nameserver, it.PublicKey, it.HCDomain, it.HCPublicKey, it.FTDomain, it.FTPublicKey, defaultMode, title)
 		return
 	}
 
@@ -581,6 +585,7 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 
 	var resp struct {
 		Domain      string      `json:"domain"`
+		DXDomain    string      `json:"dxDomain"`
 		Nameserver  string      `json:"nameserver"`
 		PublicKey   string      `json:"publicKey"`
 		HCDomain    string      `json:"hcDomain"`
@@ -600,10 +605,10 @@ func (b *Bot) showUserAccountByUUID(chatID, msgID int64, user BotUser, uuid, mod
 	if len(b.store.ListServers()) > 1 {
 		title = "📋 DETAIL AKUN — " + srv.Name
 	}
-	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, modeOrQType, title)
+	b.renderUserAccountDetail(chatID, msgID, resp.Account, resp.Domain, resp.DXDomain, resp.Nameserver, resp.PublicKey, resp.HCDomain, resp.HCPublicKey, resp.FTDomain, resp.FTPublicKey, modeOrQType, title)
 }
 
-func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, ns, pubKey, hcDomain, hcPubKey, ftDomain, ftPubKey, modeOrQType, title string) {
+func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain, dxDomain, ns, pubKey, hcDomain, hcPubKey, ftDomain, ftPubKey, modeOrQType, title string) {
 	mode := strings.ToUpper(strings.TrimSpace(modeOrQType))
 	if mode == "" {
 		if pubKey != "" {
@@ -747,9 +752,12 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		}
 
 	default: // DeemXray & DnsVlessL
-		deemDomain := domain
-		if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
-			deemDomain = "dx." + deemDomain
+		deemDomain := strings.TrimSpace(dxDomain)
+		if deemDomain == "" {
+			deemDomain = domain
+			if deemDomain != "" && !strings.HasPrefix(strings.ToLower(deemDomain), "dx.") {
+				deemDomain = "dx." + deemDomain
+			}
 		}
 		displayDomain = deemDomain
 		if pubKey != "" {

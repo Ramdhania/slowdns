@@ -181,9 +181,10 @@ echo "==> Mengompilasi dns-vless-server dan dns-vless-bot (butuh 20-60 detik)...
   mkdir -p "$HOME"
   "$GO_BIN" build -trimpath -o "$TMP/dns-vless-server" ./cmd/dnsvless-server
   "$GO_BIN" build -trimpath -o "$TMP/dns-vless-bot" ./cmd/dnsvless-bot
+  "$GO_BIN" build -trimpath -o "$TMP/dns-vless-1ft-bin" ./cmd/dnsvless-1ft
 ) || fail 'Proses compile gagal. Pastikan RAM VPS cukup (>= 512 MB / aktifkan swap) dan koneksi internet stabil.'
 
-chmod 700 "$TMP/dns-vless-server" "$TMP/dns-vless-bot"
+chmod 700 "$TMP/dns-vless-server" "$TMP/dns-vless-bot" "$TMP/dns-vless-1ft-bin"
 SRV_VER=$("$TMP/dns-vless-server" -version 2>/dev/null || true)
 [[ "$SRV_VER" == DNS\ VLESS\ Server* ]] || fail "Binary server tidak valid ($SRV_VER)."
 echo "==> Build sukses: $SRV_VER"
@@ -1056,12 +1057,12 @@ elif systemctl is-active --quiet dns-vless-hc.service 2>/dev/null; then
   HC_ACTIVE=1
 fi
 
-# Pemasangan otomatis 1FTunnel SlowDNS Relay standalone (sc-fast22, loopback terisolasi) untuk amd64 & arm64
+# Pemasangan otomatis 1FTunnel v2 Native Relay standalone (ENGINE 1 KCP + ENGINE 2 XQ + 14 QTYPE, loopback terisolasi)
 FT_ACTIVE=0
-FT_SRC_BIN="$TMP/src/server/bin/1ft-slowdns-${ARCH}"
+FT_SRC_BIN="$TMP/dns-vless-1ft-bin"
 if [[ -f "$FT_SRC_BIN" && -x "$FT_BIN" && ! -f "$CONFIG_DIR/1ft/.disabled" ]]; then
   echo ""
-  echo "==> Memasang & mengaktifkan 1FTunnel SlowDNS Relay ($FT_EFF_DOMAIN -> 127.0.0.1:5354 -> 127.0.0.1:10081)..."
+  echo "==> Memasang & mengaktifkan 1FTunnel v2 Native Relay ($FT_EFF_DOMAIN -> 127.0.0.1:5354 -> 127.0.0.1:10081)..."
   if "$FT_BIN" install "$FT_SRC_BIN"; then
     FT_ACTIVE=1
   else

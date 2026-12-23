@@ -226,16 +226,30 @@ func TestDeemAll42QTypesRoundTripAndOverflow(t *testing.T) {
 		}
 	}
 
-	// Overflow guards: oversized payloads must return nil instead of corrupt RDATA
+	// Overflow guards: oversized payloads on hard-capped extra QTYPEs must return nil
 	big := bytes.Repeat([]byte{0xab}, 400)
-	for _, qt := range []uint16{5, 6, 13, 14, 15, 26, 33, 35, 47, 55, 256} {
+	for _, qt := range []uint16{5, 6, 13, 14, 15, 26, 33, 35, 47, 55} {
 		if got := encodeRDataDeem(qt, big); got != nil {
 			t.Fatalf("expected nil overflow for QTYPE %d with 400B payload, got %dB", qt, len(got))
 		}
 	}
-	// Per-QTYPE safe KCP MTU checks
-	if deemSafeKCPMTU(480, 5) != 148 || deemSafeKCPMTU(480, 256) != 150 || deemSafeKCPMTU(480, 55) != 244 || deemSafeKCPMTU(480, 14) != 300 || deemSafeKCPMTU(480, 99) != 480 {
-		t.Fatal("deemSafeKCPMTU returned unexpected bounds")
+	// All 6 main QTYPEs (SPF, TXT, NULL, DNSKEY, CAA, URI) must keep full 480B MTU and encode 400B cleanly (100% v6.6)
+	for _, qt := range []uint16{99, 16, 10, 48, 257, 256} {
+		if deemSafeKCPMTU(480, qt) != 480 {
+			t.Fatalf("main QTYPE %d unexpectedly reduced MTU to %d", qt, deemSafeKCPMTU(480, qt))
+		}
+		if got := encodeRDataDeem(qt, big); got == nil {
+			t.Fatalf("main QTYPE %d unexpectedly returned nil for 400B payload", qt)
+		}
+	}
+	// Verify NULL (10) zero-copy behavior (same backing array, identical to v6.6)
+	nullOut := encodeRDataDeem(10, sample)
+	if len(nullOut) != len(sample) || &nullOut[0] != &sample[0] {
+		t.Fatal("expected NULL (10) encodeRDataDeem to be zero-copy")
+	}
+	// Extra QTYPE safe KCP MTU checks
+	if deemSafeKCPMTU(480, 5) != 148 || deemSafeKCPMTU(480, 55) != 244 || deemSafeKCPMTU(480, 14) != 300 {
+		t.Fatal("deemSafeKCPMTU returned unexpected bounds for extra QTYPEs")
 	}
 }
 
@@ -285,6 +299,7 @@ func TestDeemProbe02AndLegacyProbe01VLESSSession(t *testing.T) {
 	}
 	defer srvSess.Close()
 
+	peerObj := s.hub.get([8]byte{1, 2, 3, 4, 5, 6, 7, 8}, true)
 	vs := newVLESSSessionState()
 	defer vs.Close()
 	go func() {
@@ -293,11 +308,11 @@ func TestDeemProbe02AndLegacyProbe01VLESSSession(t *testing.T) {
 			if err != nil {
 				return
 			}
-			go s.handleStreamWithSession(st, srvSess, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil, nil, vs)
+			go s.handleStreamWithSession(st, srvSess, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, peerObj, nil, vs)
 		}
 	}()
 
-	// 1. Probe 02
+	// 1. Probe 02 must echo 0x02 AND immediately lift the 512B budget cap via p.authenticated
 	probeSt, err := cliSess.OpenStream()
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +326,9 @@ func TestDeemProbe02AndLegacyProbe01VLESSSession(t *testing.T) {
 		t.Fatalf("probe 02 failed: reply=%x err=%v", pReply, err)
 	}
 	_ = probeSt.Close()
+	if !peerObj.authenticated.Load() {
+		t.Fatal("expected probe 02 to lift p.authenticated early so initial budget is not capped at 512B")
+	}
 
 	// 2. First data stream: Full header (0x00 + 16B UUID + tail) -> expects 1B ACK (0x01) + 2B VLESS resp (0x00 0x00)
 	st1, err := cliSess.OpenStream()

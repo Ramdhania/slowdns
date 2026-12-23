@@ -494,6 +494,35 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 	return len(list)
 }
 
+
+// syncDeemPeerMTU updates an active plain DeemXray KCP session's MTU when the peer
+// switches QTYPE (e.g. from a capped single-name QTYPE back to full-capacity SPF/TXT/URI).
+// Noise (MaxDNS), HC, and 1FTunnel peers are never touched.
+func (s *Server) syncDeemPeerMTU(p *peer, qtype uint16) {
+	if p == nil || p.isNoise.Load() {
+		return
+	}
+	s.kcpSessionsMu.Lock()
+	var targetConn *kcp.UDPSession
+	for kc, kp := range s.kcpSessions {
+		if kp == p {
+			targetConn = kc
+			break
+		}
+	}
+	s.kcpSessionsMu.Unlock()
+	if targetConn == nil {
+		return
+	}
+	rt := s.CurrentTuning()
+	pb := int(p.budget.Load())
+	targetMTU := deemSafeKCPMTU(safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU()), qtype)
+	curMTU := int(p.kcpMTU.Load())
+	if targetMTU != curMTU && targetConn.SetMtu(targetMTU) {
+		p.kcpMTU.Store(int32(targetMTU))
+	}
+}
+
 func (s *Server) PublicKeyHex() string { return s.pubKeyHex }
 
 func (s *Server) DXDomain() string {
@@ -1087,7 +1116,7 @@ func (s *Server) acceptKCP() {
 			if !isNoise && p.deemMode.Load() {
 				targetMTU = deemSafeKCPMTU(targetMTU, uint16(p.deemQType.Load()))
 			}
-			if targetMTU < initMTU && conn.SetMtu(targetMTU) {
+			if targetMTU != initMTU && conn.SetMtu(targetMTU) {
 				p.kcpMTU.Store(int32(targetMTU))
 			}
 

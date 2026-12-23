@@ -737,7 +737,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		}
 		extraInfo = ftKeyLine +
 			fmt.Sprintf("• 📡 DNS Resolver : <code>%s</code>\n", html.EscapeString(resHost)) +
-			"• ⚙️ Mode 1FTunnel : <b>1FT2 Recomend</b>, • Suport 1F A AAAA\n"
+			"• ⚙️ Mode 1FTunnel : <b>1FT4 / 1FT3 / FORCR / AMY / 1FT6</b> (ENGINE 2 XQ) • Suport semua 14 QTYPE (<code>1FT2</code>–<code>1FT12</code>, <code>1F</code>)\n"
 		if mode == "1FT_RAW443" {
 			mode = "1FT_WS443"
 		} else if mode != "1FT_WS443" {
@@ -969,7 +969,7 @@ func (b *Bot) showUserTutorial(chatID, msgID int64) {
 		"• Buka menu <b>➕ Buat Akun</b> atau <b>📋 Detail Akun</b>.\n" +
 		"• <b>⚡ App MaxDNS:</b> Default <b>SPF :80</b> (<code>maxdns://...</code>), tinggal salin &amp; impor (tersedia juga SPF :443, MAX, 1FT2, CAA).\n" +
 		"• <b>📱 HTTP Custom:</b> Impor link <code>vless://</code> (WS :80 atau :443), lalu aktifkan metode <b>SlowDNS</b> dengan NS <code>hc....</code>, Kunci Publik HC, dan Type <b>RX / VX</b>.\n" +
-		"• <b>🚀 1FTunnel:</b> Impor link <code>vless://</code> khusus 1FTunnel (WS :80 / :443, sudah berisi NS <code>1ft....</code> &amp; Public Key 1FT otomatis, butuh 1FTunnel 0.7.22+).\n" +
+		"• <b>🚀 1FTunnel:</b> Impor link <code>vless://</code> khusus 1FTunnel (WS :80 / :443, sudah berisi NS <code>1ft....</code> &amp; Public Key 1FT otomatis, mendukung <b>1FTunnel versi terbaru &amp; lama</b>, ENGINE 2 XQ + semua 14 QTYPE: <code>1FT4</code>, <code>1FT3</code>, <code>FORCR</code>, <code>AMY</code>, <code>1FT2</code>–<code>1FT12</code>, <code>1F</code>).\n" +
 		"• <b>🔗 DeemXray:</b> Impor link <code>dnstt://...</code> (mendukung versi lama &amp; terbaru <code>probe 02</code> + semua <b>42 QTYPE</b>: SPF, TXT, NULL, URI, CAA, DNSKEY, CNAME, MX, SRV, SOA, NSEC, RRSIG, dll.).\n\n" +
 		"<b>2. Optimasi Koneksi</b>\n" +
 		"• Port <b>80 (No-TLS)</b> umumnya lebih cepat &amp; ringan; gunakan Port <b>443 (TLS)</b> jika operator membatasi port 80.\n" +

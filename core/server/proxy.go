@@ -226,9 +226,14 @@ func (s *Server) handleVLESSConnWithSession(stream net.Conn, sess *smux.Session,
 	if err != nil {
 		return
 	}
-	// DeemXray latest probe 02 handshake on plain smux session
+	// DeemXray latest probe 02 handshake on plain smux session.
+	// Lift the 512B anti-amplification budget early (same as Noise) while authTimeout
+	// still enforces valid UUID authentication on the first data stream.
 	if firstByte == 2 && vlessSess != nil && !vlessSess.IsEnabled() {
 		vlessSess.Enable()
+		if p != nil {
+			p.authenticated.Store(true)
+		}
 		_, _ = rw.Write([]byte{2})
 		return
 	}
@@ -288,6 +293,9 @@ func (s *Server) handleVLESSConnWithSession(stream net.Conn, sess *smux.Session,
 			}
 		}
 		return
+	}
+	if p != nil {
+		p.authenticated.Store(true)
 	}
 
 	if addonsLen > 0 {

@@ -21,13 +21,14 @@ echo "==> Menjalankan go vet & go test..."
   go test -race -count=1 -timeout 90s ./...
 )
 
-echo "==> Membangun binary dns-vless-server dan dns-vless-bot..."
+echo "==> Membangun binary dns-vless-server, dns-vless-bot, dan dns-vless-1ft-bin (1FTunnel v2 Native)..."
 (
   cd "$ROOT_DIR/core"
   CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/dns-vless-server.new ./cmd/dnsvless-server
   CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/dns-vless-bot.new ./cmd/dnsvless-bot
+  CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/dns-vless-1ft-bin.new ./cmd/dnsvless-1ft
 )
-chmod 755 /usr/local/bin/dns-vless-server.new /usr/local/bin/dns-vless-bot.new
+chmod 755 /usr/local/bin/dns-vless-server.new /usr/local/bin/dns-vless-bot.new /usr/local/bin/dns-vless-1ft-bin.new
 mv -f /usr/local/bin/dns-vless-server.new /usr/local/bin/dns-vless-server
 mv -f /usr/local/bin/dns-vless-bot.new /usr/local/bin/dns-vless-bot
 
@@ -324,15 +325,11 @@ if [[ "$(uname -m)" == "x86_64" && -f "$SCRIPT_DIR/bin/hc-slowdns-amd64" && ! -f
   echo "==> Memasang binary HTTP Custom SlowDNS Relay..."
   /usr/local/bin/dns-vless-hc install "$SCRIPT_DIR/bin/hc-slowdns-amd64" || echo "HC Relay dilewati (server utama tetap aman)."
 fi
-FT_ARCH=""
-case "$(uname -m)" in
-  x86_64) FT_ARCH="amd64" ;;
-  aarch64|arm64) FT_ARCH="arm64" ;;
-esac
-if [[ -n "$FT_ARCH" && -f "$SCRIPT_DIR/bin/1ft-slowdns-${FT_ARCH}" && -x /usr/local/bin/dns-vless-1ft && ! -f /etc/dns-vless-server/1ft/.disabled && -f "$CONFIG" ]]; then
-  echo "==> Memasang binary 1FTunnel SlowDNS Relay (sc-fast22)..."
-  /usr/local/bin/dns-vless-1ft install "$SCRIPT_DIR/bin/1ft-slowdns-${FT_ARCH}" || echo "1FTunnel Relay dilewati (server utama & HC tetap aman)."
+if [[ -f /usr/local/bin/dns-vless-1ft-bin.new && -x /usr/local/bin/dns-vless-1ft && ! -f /etc/dns-vless-server/1ft/.disabled && -f "$CONFIG" ]]; then
+  echo "==> Memasang binary 1FTunnel v2 Native (ENGINE 1 KCP + ENGINE 2 XQ + 14 QTYPE + Noise_KK)..."
+  /usr/local/bin/dns-vless-1ft install /usr/local/bin/dns-vless-1ft-bin.new || echo "1FTunnel Relay dilewati (server utama & HC tetap aman)."
 fi
+rm -f /usr/local/bin/dns-vless-1ft-bin.new
 echo ""
 echo "Selesai! Langkah selanjutnya:"
 echo "1. Cek/edit /etc/dns-vless-server/config.json lalu jalankan:"

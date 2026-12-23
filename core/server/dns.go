@@ -34,16 +34,14 @@ func isDeemSingleRR(q uint16) bool {
 	return false
 }
 
-// deemSafeKCPMTU caps the KCP MTU for DeemXray QTYPEs that have a hard per-answer
-// RDATA capacity (single-name 156B, URI 159B, HIP 255B, two-name/dual-string 312B).
-// High-capacity QTYPEs (SPF, TXT, NULL, DNSKEY, CAA, etc.) keep the full MTU untouched.
+// deemSafeKCPMTU caps the KCP MTU ONLY for additional DeemXray QTYPEs that have a hard
+// per-answer RDATA limit (single-name 156B, HIP 255B, two-name/dual-string 312B).
+// All 6 main QTYPEs (SPF, TXT, NULL, DNSKEY, CAA, URI) and high-capacity types keep full MTU untouched (100% v6.6).
 func deemSafeKCPMTU(mtu int, q uint16) int {
 	capMTU := mtu
 	switch q {
 	case 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 18, 21, 33, 36, 39, 47:
 		capMTU = 148
-	case 256:
-		capMTU = 150
 	case 55:
 		capMTU = 244
 	case 13, 14, 17, 26, 35:
@@ -151,10 +149,8 @@ func encodeTwoNameRDataDeem(prefix, p []byte) []byte {
 // for all 40 single-RR QTYPEs on the dx.<domain> zone.
 func encodeRDataDeem(q uint16, p []byte) []byte {
 	switch q {
-	case 10, 49, 61: // NULL, DHCID, OPENPGPKEY: raw binary payload
-		out := make([]byte, len(p))
-		copy(out, p)
-		return out
+	case 10, 49, 61: // NULL, DHCID, OPENPGPKEY: raw binary payload (zero-copy, exact v6.6)
+		return p
 	case 16, 99: // TXT, SPF: length-prefixed raw binary chunks
 		return dns.EncodeRDataTXT(p)
 	case 2, 3, 4, 5, 7, 8, 9, 12, 39: // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
@@ -277,18 +273,14 @@ func encodeRDataDeem(q uint16, p []byte) []byte {
 		out[0] = byte(len(p))
 		copy(out[4:], p)
 		return out
-	case 256: // URI: priority=10(0x000a), weight=1(0x0001) + 1B len + UPPERCASE base32 (max 255 chars)
-		enc := b32.EncodeToString(p)
-		if len(enc) > 255 {
-			return nil
-		}
-		out := make([]byte, 5+len(enc))
+	case 256: // URI (exact v6.6): priority=10(0x000a), weight=1(0x0001) + TXT-framed UPPERCASE base32
+		txt := dns.EncodeRDataTXT([]byte(b32.EncodeToString(p)))
+		out := make([]byte, 4+len(txt))
 		out[0] = 0x00
 		out[1] = 0x0a
 		out[2] = 0x00
 		out[3] = 0x01
-		out[4] = byte(len(enc))
-		copy(out[5:], enc)
+		copy(out[4:], txt)
 		return out
 	case 257: // CAA: flags=0, taglen=5, tag="issue" + UPPERCASE base32
 		enc := b32.EncodeToString(p)
@@ -580,15 +572,23 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		r.Answer = s.encodeAnswersForZone(q.Name, effType, nil, deemMode, activeZone)
 		return finish()
 	}
-	for _, packet := range packets {
-		s.hub.feed(p, packet)
-	}
-	if deemMode {
-		p.deemMode.Store(true)
-		p.deemQType.Store(uint32(effType))
-	}
 	if !tcp && budget > 0 {
 		p.budget.Store(int32(budget))
+	}
+	if deemMode {
+		if !p.deemMode.Load() {
+			p.deemMode.Store(true)
+		}
+		prevQT := p.deemQType.Load()
+		if prevQT != uint32(effType) {
+			p.deemQType.Store(uint32(effType))
+			if prevQT != 0 {
+				s.syncDeemPeerMTU(p, effType)
+			}
+		}
+	}
+	for _, packet := range packets {
+		s.hub.feed(p, packet)
 	}
 	rt := s.CurrentTuning()
 	// At default v4.1-strict (udpCap == 1232), keep full EDNS0 budget untouched.

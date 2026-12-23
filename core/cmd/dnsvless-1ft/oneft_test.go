@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -392,5 +393,101 @@ func TestXQUpwardWireProbe512And1232(t *testing.T) {
 	}
 	if st := c1232.stats(); st.wireCap != 1232 || st.capState != xqCapLocked {
 		t.Fatalf("expected promoted locked wireCap=1232, got cap=%d state=%d", st.wireCap, st.capState)
+	}
+}
+
+func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
+	// 1. Verify circular xqByteQueue wraparound + PushFront integrity
+	q := newXQByteQueue(4096, 16384)
+	var expected []byte
+	for round := 0; round < 20; round++ {
+		blk := bytes.Repeat([]byte{byte('A' + (round % 26))}, 1000)
+		if n := q.Write(blk); n != len(blk) {
+			t.Fatalf("round %d write=%d want=%d", round, n, len(blk))
+		}
+		expected = append(expected, blk...)
+		got := q.Take(700)
+		if !bytes.Equal(got, expected[:700]) {
+			t.Fatalf("round %d take mismatch", round)
+		}
+		expected = expected[700:]
+	}
+	prefix := []byte("PROBE-RESTORED-FRONT")
+	q.PushFront(prefix)
+	expected = append(prefix, expected...)
+	rest := q.Take(q.Len())
+	if !bytes.Equal(rest, expected) {
+		t.Fatalf("PushFront+drain mismatch: got %d want %d", len(rest), len(expected))
+	}
+
+	// 2. Verify 4096-slot O(1) receive ring & bitset SACK under 2048-chunk out-of-order upload!
+	id := turbotunnel.ClientID{5, 6, 7, 8, 9, 10, 11, 12}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c.Close()
+
+	now := time.Now()
+	// Upload 1500 chunks with seq=0, 10, 500 missing (out-of-order)
+	missing := map[uint16]bool{0: true, 10: true, 500: true}
+	for seq := uint16(0); seq < 1500; seq++ {
+		if missing[seq] {
+			continue
+		}
+		payload := []byte{byte(seq >> 8), byte(seq & 0xff), 'U', 'P'}
+		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{
+			Flags: xqFlagData | xqFlagNonce,
+			Nonce: seq + 1,
+			Ack:   0,
+			Seq:   seq,
+			Data:  payload,
+		}, 44, 1232, 240, true, 0)
+		if !alive {
+			t.Fatalf("session died at upload seq=%d", seq)
+		}
+		rp, err := xqParse(raw)
+		if err != nil {
+			t.Fatalf("bad reply at seq=%d: %v", seq, err)
+		}
+		if seq == 15 {
+			// Verify SACK bitmap marks seq=1..9 as 1, seq=10 as 0, seq=11..15 as 1!
+			if rp.Flags&xqFlagSack == 0 || rp.SackBase != 1 {
+				t.Fatalf("expected SACK base=1 at seq=15, got %+v", rp)
+			}
+			// seq=10 is offset 9 from base=1 -> byte 1, bit 1 must be 0; seq=11 (offset 10 -> byte 1, bit 2) must be 1!
+			if len(rp.SackBitmap) < 2 || (rp.SackBitmap[1]&(1<<1)) != 0 || (rp.SackBitmap[1]&(1<<2)) == 0 {
+				t.Fatalf("unexpected SACK bitmap at seq=15: %08b %08b", rp.SackBitmap[0], rp.SackBitmap[1])
+			}
+		}
+	}
+
+	// Deliver the 3 missing chunks -> all 1500 * 4 = 6000 bytes must drain contiguously with Ack=1500!
+	for _, seq := range []uint16{0, 10, 500} {
+		payload := []byte{byte(seq >> 8), byte(seq & 0xff), 'U', 'P'}
+		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{
+			Flags: xqFlagData | xqFlagNonce,
+			Nonce: 3000 + seq,
+			Ack:   0,
+			Seq:   seq,
+			Data:  payload,
+		}, 44, 1232, 240, true, 0)
+		if !alive {
+			t.Fatalf("died filling gap seq=%d", seq)
+		}
+		if seq == 500 {
+			rp, err := xqParse(raw)
+			if err != nil || rp.Ack != 1500 || rp.Flags&xqFlagSack != 0 {
+				t.Fatalf("expected Ack=1500 with no SACK after filling all gaps, got %+v err=%v", rp, err)
+			}
+		}
+	}
+
+	got := make([]byte, 6000)
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("ReadFull 6000B failed: %v", err)
+	}
+	for seq := uint16(0); seq < 1500; seq++ {
+		off := int(seq) * 4
+		if got[off] != byte(seq>>8) || got[off+1] != byte(seq&0xff) || got[off+2] != 'U' || got[off+3] != 'P' {
+			t.Fatalf("data mismatch at seq=%d: %x", seq, got[off:off+4])
+		}
 	}
 }

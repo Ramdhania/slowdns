@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	dupShardCount = 16
-	dupShardCap   = 256 // 16 * 256 = 4096 cached queries
+	dupShardCount = 32
+	dupShardCap   = 256 // 32 * 256 = 8192 cached queries
 	dupEntryTTL   = 3 * time.Second
 )
 

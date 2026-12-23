@@ -25,7 +25,7 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.10-native-1ft-e2-xq-v66core-14qtype"
+const version = "0.6.11-native-1ft-e2-xq-stable-14qtype"
 
 const (
 	defaultMaxUDP      = 1232
@@ -241,16 +241,16 @@ type udpJob struct {
 }
 
 func (s *ftServer) serveUDP(recordQueue int) {
-	workers := runtime.GOMAXPROCS(0) * 4
-	if workers < 8 {
-		workers = 8
+	workers := runtime.GOMAXPROCS(0) * 8
+	if workers < 16 {
+		workers = 16
 	}
-	if workers > 32 {
-		workers = 32
+	if workers > 64 {
+		workers = 64
 	}
-	qCap := recordQueue
-	if qCap < 512 {
-		qCap = 512
+	qCap := recordQueue * 4
+	if qCap < 8192 {
+		qCap = 8192
 	}
 	jobs := make(chan udpJob, qCap)
 	var wwg sync.WaitGroup
@@ -443,8 +443,8 @@ func (s *ftServer) handleXQQuery(query *dns.Message, dataLabels dns.Name, q dns.
 
 	qnameWireLen := qnameWireLength(q.Name)
 	var piggyWait time.Duration
-	if pkt.Flags&xqFlagData != 0 && queuedJobs < 4 {
-		piggyWait = 400 * time.Microsecond
+	if pkt.Flags&xqFlagData != 0 && queuedJobs < 2 {
+		piggyWait = 200 * time.Microsecond
 	}
 	now := time.Now()
 	replyBytes, wireLimit, alive := sess.onPacketAndBuildReply(now, pkt, q.Type, budget, qnameWireLen, hasOPT, piggyWait)
@@ -777,8 +777,8 @@ func (s *ftServer) serveSessionConn(raw net.Conn, id turbotunnel.ClientID, engin
 		rem := s.activeSess.Add(-1)
 		if xc, ok := raw.(*xqConn); ok {
 			st := xc.stats()
-			log.Printf("1FTunnel session %s ended: engine=XQ qtype=%d wireCap=%d srtt=%dms tx=%d retrans=%d ack=%d dupHit=%d down=%dKB up=%dKB active=%d",
-				id.String(), qtype, st.wireCap, st.srtt.Milliseconds(), st.txChunks, st.retrans, st.acked, s.dupCache.hits.Load(), st.downBytes/1024, st.upBytes/1024, rem)
+			log.Printf("1FTunnel session %s ended: engine=XQ qtype=%d wireCap=%d cwnd=%d minRTT=%dms srtt=%dms tx=%d retrans=%d ack=%d dupHit=%d down=%dKB up=%dKB active=%d",
+				id.String(), qtype, st.wireCap, st.cwnd, st.minRTT.Milliseconds(), st.srtt.Milliseconds(), st.txChunks, st.retrans, st.acked, s.dupCache.hits.Load(), st.downBytes/1024, st.upBytes/1024, rem)
 		}
 	}()
 	log.Printf("1FTunnel session %s started: engine=%s noise=%s qtype=%d active=%d", id.String(), engine, mode, qtype, active)

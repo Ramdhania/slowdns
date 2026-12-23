@@ -270,7 +270,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.10-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel v2 ENGINE2-XQ 14-QTYPE + v6.6 Core + DeemXray v2 42-QTYPE + Short Subdomains + Node Generator + RAM&CPU + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.11-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel v2 ENGINE2-XQ Stable 14-QTYPE + DeemXray v2 42-QTYPE + Short Subdomains + Node Generator + RAM&CPU + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }

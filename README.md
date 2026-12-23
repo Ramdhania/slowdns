@@ -1,7 +1,7 @@
 # SlowDNS Multi-Account & Multi-Server (DNS-VLESS + HTTP Custom v4.7 + 1FTunnel sc-fast22 + Bot Telegram)
 
 Server **SlowDNS / DNSTT Multi-Akun & Multi-Server** berbasis Go dengan **3 jalur terisolasi penuh** dalam satu port (`UDP/TCP 53` & `5300`):
-1. **Server Utama (`v4.1-strict`):** App **MaxDNS** (`mx.`) + App **DeemXray & DnsVlessL** (`dx.`).
+1. **Server Utama (`v4.1-strict`):** App **MaxDNS** (`mx.`) + App **DeemXray & DnsVlessL** (`dx.`, mendukung versi lama `probe 01` & terbaru `probe 02` serta penuh **42 QTYPE**).
 2. **HTTP Custom Standalone (`v4.7` murni):** Relay loopback `127.0.0.1:5353 -> 127.0.0.1:10080` (`hc.`).
 3. **1FTunnel Standalone (`dnstt sc-fast22`):** Relay loopback `127.0.0.1:5354 -> 127.0.0.1:10081` (`1ft.`).
 

@@ -16,6 +16,8 @@ type peer struct {
 	last          atomic.Int64
 	authenticated atomic.Bool
 	isNoise       atomic.Bool
+	deemMode      atomic.Bool
+	deemQType     atomic.Uint32
 	budget        atomic.Int32
 	kcpMTU        atomic.Int32
 	outgoing      chan []byte

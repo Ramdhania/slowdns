@@ -270,7 +270,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("DNS-VLESS Telegram Bot v6.6-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel sc-fast22 + Short Subdomains + Node Generator + RAM&CPU + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
+	log.Printf("DNS-VLESS Telegram Bot v6.7-hybrid (v4.1 Stable Core + HC v4.7 + 1FTunnel sc-fast22 + DeemXray v2 42-QTYPE + Short Subdomains + Node Generator + RAM&CPU + Multi-Server HTTPS) aktif (API: %s, State: %s, Admin: %d)", cfg.APIURL, cfg.StateFile, len(admins))
 	go bot.autoBackupLoop(ctx)
 	bot.pollLoop(ctx)
 }
@@ -549,6 +549,16 @@ func (b *Bot) handleUserCallback(cbID string, chatID, msgID int64, user BotUser,
 
 	case data == "u:chatadmin":
 		b.answerCallback(cbID, "ℹ️ Kontak Admin belum diatur oleh Admin.")
+
+	case strings.HasPrefix(data, "u:accqt:"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "u:accqt:"), ":", 2)
+		uuid := parts[0]
+		page := 0
+		if len(parts) == 2 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.answerCallback(cbID, "")
+		b.showUserDeemQTypePicker(chatID, msgID, user, uuid, page)
 
 	case strings.HasPrefix(data, "u:acc:"):
 		parts := strings.SplitN(strings.TrimPrefix(data, "u:acc:"), ":", 2)

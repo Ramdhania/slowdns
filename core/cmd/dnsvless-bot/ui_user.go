@@ -920,6 +920,10 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		})
 
 	default:
+		moreLabel := "📋 Semua 42 QTYPE DeemXray"
+		if mode != "SPF" && mode != "TXT" && mode != "NULL" && mode != "URI" && mode != "CAA" && mode != "DNSKEY" {
+			moreLabel = fmt.Sprintf("✅ %s • Semua 42 QTYPE", mode)
+		}
 		rows = append(rows,
 			[]tgButton{
 				{Text: qtypeBtnLabel("SPF", mode), CallbackData: "u:acc:" + a.UUID + ":SPF"},
@@ -930,6 +934,9 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				{Text: qtypeBtnLabel("URI", mode), CallbackData: "u:acc:" + a.UUID + ":URI"},
 				{Text: qtypeBtnLabel("CAA", mode), CallbackData: "u:acc:" + a.UUID + ":CAA"},
 				{Text: qtypeBtnLabel("DNSKEY", mode), CallbackData: "u:acc:" + a.UUID + ":DNSKEY"},
+			},
+			[]tgButton{
+				{Text: moreLabel, CallbackData: "u:accqt:" + a.UUID + ":0"},
 			},
 		)
 	}
@@ -963,7 +970,7 @@ func (b *Bot) showUserTutorial(chatID, msgID int64) {
 		"• <b>⚡ App MaxDNS:</b> Default <b>SPF :80</b> (<code>maxdns://...</code>), tinggal salin &amp; impor (tersedia juga SPF :443, MAX, 1FT2, CAA).\n" +
 		"• <b>📱 HTTP Custom:</b> Impor link <code>vless://</code> (WS :80 atau :443), lalu aktifkan metode <b>SlowDNS</b> dengan NS <code>hc....</code>, Kunci Publik HC, dan Type <b>RX / VX</b>.\n" +
 		"• <b>🚀 1FTunnel:</b> Impor link <code>vless://</code> khusus 1FTunnel (WS :80 / :443, sudah berisi NS <code>1ft....</code> &amp; Public Key 1FT otomatis, butuh 1FTunnel 0.7.22+).\n" +
-		"• <b>🔗 DeemXray:</b> Impor link <code>dnstt://...</code> (tersedia SPF / TXT / NULL / URI / CAA / DNSKEY).\n\n" +
+		"• <b>🔗 DeemXray:</b> Impor link <code>dnstt://...</code> (mendukung versi lama &amp; terbaru <code>probe 02</code> + semua <b>42 QTYPE</b>: SPF, TXT, NULL, URI, CAA, DNSKEY, CNAME, MX, SRV, SOA, NSEC, RRSIG, dll.).\n\n" +
 		"<b>2. Optimasi Koneksi</b>\n" +
 		"• Port <b>80 (No-TLS)</b> umumnya lebih cepat &amp; ringan; gunakan Port <b>443 (TLS)</b> jika operator membatasi port 80.\n" +
 		"• Resolver default seluler: <code>112.215.198.248</code> (alternatif: <code>1.1.1.1</code> / <code>8.8.8.8</code>).\n\n" +
@@ -991,4 +998,83 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+var deemAllQTypes = []string{
+	"SPF", "TXT", "NULL", "URI", "CAA", "DNSKEY",
+	"CNAME", "MX", "SRV", "SOA", "NS", "PTR",
+	"DNAME", "NSEC", "RRSIG", "DS", "TLSA", "CERT",
+	"SSHFP", "DHCID", "OPENPGPKEY", "HINFO", "NAPTR", "AFSDB",
+	"RT", "KX", "MINFO", "RP", "PX", "WKS",
+	"IPSECKEY", "SMIMEA", "HIP", "CDS", "CDNSKEY", "MD",
+	"MF", "MB", "MG", "MR", "A", "AAAA",
+}
+
+func (b *Bot) showUserDeemQTypePicker(chatID, msgID int64, user BotUser, uuid string, page int) {
+	ow, ok := b.store.GetOwner(uuid)
+	if !b.isAdmin(user.ID) && (!ok || ow.OwnerID != user.ID) {
+		b.renderScreen(chatID, msgID,
+			"🚫 Akun tidak ditemukan atau bukan milik Anda.",
+			&tgInlineKeyboard{InlineKeyboard: [][]tgButton{{{Text: "🔙 Kembali", CallbackData: "u:detail"}}}},
+		)
+		return
+	}
+	const perPage = 21
+	totalPages := (len(deemAllQTypes) + perPage - 1) / perPage
+	if page < 0 {
+		page = 0
+	}
+	if page >= totalPages {
+		page = totalPages - 1
+	}
+	start := page * perPage
+	end := start + perPage
+	if end > len(deemAllQTypes) {
+		end = len(deemAllQTypes)
+	}
+	slice := deemAllQTypes[start:end]
+
+	var rows [][]tgButton
+	for i := 0; i < len(slice); i += 3 {
+		var row []tgButton
+		for j := i; j < i+3 && j < len(slice); j++ {
+			qt := slice[j]
+			row = append(row, tgButton{
+				Text:         qt,
+				CallbackData: "u:acc:" + uuid + ":" + qt,
+			})
+		}
+		rows = append(rows, row)
+	}
+
+	var nav []tgButton
+	if page > 0 {
+		nav = append(nav, tgButton{
+			Text:         "⬅️ Halaman Sebelumnya",
+			CallbackData: fmt.Sprintf("u:accqt:%s:%d", uuid, page-1),
+		})
+	}
+	if page+1 < totalPages {
+		nav = append(nav, tgButton{
+			Text:         "Halaman Berikutnya ➡️",
+			CallbackData: fmt.Sprintf("u:accqt:%s:%d", uuid, page+1),
+		})
+	}
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []tgButton{
+		{Text: "🔙 Kembali ke Detail Akun", CallbackData: "u:acc:" + uuid + ":" + b.cfg.DefaultQType},
+	})
+
+	text := fmt.Sprintf(
+		"🔗 <b>PILIH QTYPE DEEMXRAY &amp; DNSVLESSL (%d/%d)</b>\n"+
+			"━━━━━━━━━━━━━━━━━━━━\n"+
+			"Mendukung penuh <b>42 QTYPE</b> serta <b>DeemXray Versi Terbaru (<code>probe 02</code>)</b> &amp; versi lama.\n\n"+
+			"• ⚡ <b>Speed Terkencang (MTU Penuh):</b> <code>SPF</code>, <code>TXT</code>, <code>NULL</code>, <code>DNSKEY</code>, <code>CAA</code>, <code>DS</code>, <code>TLSA</code>, <code>CERT</code>, <code>RRSIG</code>, <code>DHCID</code>, <code>OPENPGPKEY</code>\n"+
+			"• 🛡️ <b>Alternatif Bypass Resolver:</b> <code>URI</code>, <code>CNAME</code>, <code>MX</code>, <code>SRV</code>, <code>SOA</code>, <code>NSEC</code>, <code>HINFO</code>, <code>NAPTR</code>, dll.\n\n"+
+			"Ketuk salah satu QTYPE di bawah untuk langsung membuat link <code>dnstt://</code>:",
+		page+1, totalPages,
+	)
+	b.renderScreen(chatID, msgID, text, &tgInlineKeyboard{InlineKeyboard: rows})
 }

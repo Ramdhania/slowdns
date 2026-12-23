@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -95,15 +96,126 @@ func (s *Server) dialPublic(ctx context.Context, network, address string) (net.C
 	return nil, errors.New("target policy: " + address)
 }
 
+
+// vlessSessionState implements DeemXray latest probe 02 VLESSSession per plain smux.Session.
+// MaxDNS (Noise), HTTP Custom, and 1FTunnel pass nil so their behavior stays 100% identical to v6.4.
+type vlessSessionState struct {
+	mu      sync.Mutex
+	enabled bool
+	bound   bool
+	closed  bool
+	uuid    [16]byte
+	ready   chan struct{}
+}
+
+func newVLESSSessionState() *vlessSessionState {
+	return &vlessSessionState{ready: make(chan struct{})}
+}
+
+func (v *vlessSessionState) Enable() {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	v.enabled = true
+	v.mu.Unlock()
+}
+
+func (v *vlessSessionState) IsEnabled() bool {
+	if v == nil {
+		return false
+	}
+	v.mu.Lock()
+	en := v.enabled
+	v.mu.Unlock()
+	return en
+}
+
+func (v *vlessSessionState) Bind(id [16]byte) error {
+	if v == nil {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return errors.New("vless session closed")
+	}
+	if v.bound {
+		if v.uuid != id {
+			return errors.New("vless session identity mismatch")
+		}
+		return nil
+	}
+	v.uuid = id
+	v.bound = true
+	close(v.ready)
+	return nil
+}
+
+func (v *vlessSessionState) WaitIdentity(timeout time.Duration) ([16]byte, bool) {
+	var zero [16]byte
+	if v == nil {
+		return zero, false
+	}
+	v.mu.Lock()
+	if v.bound {
+		id := v.uuid
+		v.mu.Unlock()
+		return id, true
+	}
+	if v.closed {
+		v.mu.Unlock()
+		return zero, false
+	}
+	ch := v.ready
+	v.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.bound {
+			return v.uuid, true
+		}
+		return zero, false
+	case <-timer.C:
+		return zero, false
+	}
+}
+
+func (v *vlessSessionState) Close() {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	if !v.closed {
+		v.closed = true
+		if !v.bound {
+			close(v.ready)
+		}
+	}
+	v.mu.Unlock()
+}
+
 func (s *Server) handleStream(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
-	s.handleVLESSConn(stream, sess, clientID, p, authenticate)
+	s.handleVLESSConnWithSession(stream, sess, clientID, p, authenticate, &s.stats.hcLocalOK, nil)
+}
+
+func (s *Server) handleStreamWithSession(stream *smux.Stream, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func(), vlessSess *vlessSessionState) {
+	s.handleVLESSConnWithSession(stream, sess, clientID, p, authenticate, &s.stats.hcLocalOK, vlessSess)
 }
 
 func (s *Server) handleVLESSConn(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func()) {
-	s.handleVLESSConnWithCounter(stream, sess, clientID, p, authenticate, &s.stats.hcLocalOK)
+	s.handleVLESSConnWithSession(stream, sess, clientID, p, authenticate, &s.stats.hcLocalOK, nil)
 }
 
 func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func(), localCounter *atomic.Int64) {
+	s.handleVLESSConnWithSession(stream, sess, clientID, p, authenticate, localCounter, nil)
+}
+
+func (s *Server) handleVLESSConnWithSession(stream net.Conn, sess *smux.Session, clientID turbotunnel.ClientID, p *peer, authenticate func(), localCounter *atomic.Int64, vlessSess *vlessSessionState) {
 	defer stream.Close()
 	if sess == nil {
 		defer s.accounts.ReleaseLocalConn(stream)
@@ -114,22 +226,48 @@ func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session,
 	if err != nil {
 		return
 	}
-	if firstByte == 1 {
+	// DeemXray latest probe 02 handshake on plain smux session
+	if firstByte == 2 && vlessSess != nil && !vlessSess.IsEnabled() {
+		vlessSess.Enable()
+		_, _ = rw.Write([]byte{2})
+		return
+	}
+	// Legacy probe 01 handshake (when probe 02 is NOT active on this session)
+	if firstByte == 1 && !vlessSess.IsEnabled() {
 		_, _ = rw.Write([]byte{1})
 		return
 	}
-	if firstByte != 0 {
+	shortHeader := (firstByte == 1 && vlessSess.IsEnabled())
+	if firstByte != 0 && !shortHeader {
 		s.stats.authFail.Add(1)
 		s.setLastAuthErr(fmt.Errorf("unexpected first byte 0x%02x", firstByte))
 		return
 	}
-	header := make([]byte, 17)
-	if _, e := io.ReadFull(rw, header); e != nil {
-		return
-	}
 
 	var rawUUID [16]byte
-	copy(rawUUID[:], header[:16])
+	var addonsLen byte
+	if shortHeader {
+		idBound, ok := vlessSess.WaitIdentity(3 * time.Second)
+		if !ok {
+			s.stats.authFail.Add(1)
+			s.setLastAuthErr(errors.New("vless session short header before authentication"))
+			return
+		}
+		rawUUID = idBound
+		var aBuf [1]byte
+		if _, e := io.ReadFull(rw, aBuf[:]); e != nil {
+			return
+		}
+		addonsLen = aBuf[0]
+	} else {
+		header := make([]byte, 17)
+		if _, e := io.ReadFull(rw, header); e != nil {
+			return
+		}
+		copy(rawUUID[:], header[:16])
+		addonsLen = header[16]
+	}
+
 	var acc *liveAccount
 	var authErr error
 	if sess != nil {
@@ -152,8 +290,8 @@ func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session,
 		return
 	}
 
-	if header[16] > 0 {
-		if _, e := io.CopyN(io.Discard, rw, int64(header[16])); e != nil {
+	if addonsLen > 0 {
+		if _, e := io.CopyN(io.Discard, rw, int64(addonsLen)); e != nil {
 			return
 		}
 	}
@@ -164,8 +302,29 @@ func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session,
 	}
 	command := cmdBuf[0]
 
+	needSessionAck := vlessSess.IsEnabled() && firstByte == 0
+	bindAndAckSession := func() bool {
+		if !vlessSess.IsEnabled() {
+			return true
+		}
+		if err := vlessSess.Bind(rawUUID); err != nil {
+			s.stats.authFail.Add(1)
+			s.setLastAuthErr(err)
+			return false
+		}
+		if needSessionAck {
+			if _, err := rw.Write([]byte{1}); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+
 	// Command 3: Xray/sing-box VLESS Mux / XUDP (used for UDP DNS & multiplexed traffic)
 	if command == 3 {
+		if !bindAndAckSession() {
+			return
+		}
 		if p != nil {
 			p.authenticated.Store(true)
 		}
@@ -238,6 +397,9 @@ func (s *Server) handleVLESSConnWithCounter(stream net.Conn, sess *smux.Session,
 		host = "1.1.1.1"
 	}
 	if strings.ContainsAny(host, "\x00\r\n") || len(host) > 253 {
+		return
+	}
+	if !bindAndAckSession() {
 		return
 	}
 	if p != nil {

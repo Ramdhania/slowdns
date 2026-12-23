@@ -14,10 +14,45 @@ var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 func supported(q uint16) bool {
 	switch q {
-	case 1, 5, 10, 16, 28, 48, 64, 65, 99, 256, 257:
+	case 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 26,
+		28, 33, 35, 36, 37, 39, 43, 44, 45, 46, 47, 48, 49, 52, 53, 55, 59, 60,
+		61, 64, 65, 99, 256, 257:
 		return true
 	}
 	return false
+}
+
+// isDeemSingleRR reports whether qtype q uses DeemXray single-RR RDATA encoding
+// matching xray-core transport/internet/dnstt encodeDownstreamRData.
+func isDeemSingleRR(q uint16) bool {
+	switch q {
+	case 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 26,
+		33, 35, 36, 37, 39, 43, 44, 45, 46, 47, 48, 49, 52, 53, 55, 59, 60,
+		61, 99, 256, 257:
+		return true
+	}
+	return false
+}
+
+// deemSafeKCPMTU caps the KCP MTU for DeemXray QTYPEs that have a hard per-answer
+// RDATA capacity (single-name 156B, URI 159B, HIP 255B, two-name/dual-string 312B).
+// High-capacity QTYPEs (SPF, TXT, NULL, DNSKEY, CAA, etc.) keep the full MTU untouched.
+func deemSafeKCPMTU(mtu int, q uint16) int {
+	capMTU := mtu
+	switch q {
+	case 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 18, 21, 33, 36, 39, 47:
+		capMTU = 148
+	case 256:
+		capMTU = 150
+	case 55:
+		capMTU = 244
+	case 13, 14, 17, 26, 35:
+		capMTU = 300
+	}
+	if capMTU < mtu {
+		return capMTU
+	}
+	return mtu
 }
 
 // fallbackType picks a qtype the server can always encode when the requested
@@ -55,41 +90,214 @@ func encodeRData(q uint16, p []byte) []byte {
 		copy(data[3:], p)
 		return data
 	}
+	if isDeemSingleRR(q) {
+		return encodeRDataDeem(q, p)
+	}
 	return nil
 }
 
-// encodeRDataDeem encodes DNS RDATA matching nus.hackdeem.biz.id for App DeemXray & DnsVlessL (dx.<domain>).
+// encodeNameRDataDeem encodes p as UPPERCASE base32 labels (max 63 bytes each) terminated by 0x00.
+// Matches xray-core transport/internet/dnstt.encodeNameRData (returns nil if wire length > 255).
+func encodeNameRDataDeem(p []byte) []byte {
+	enc := b32.EncodeToString(p)
+	if len(enc) == 0 {
+		return []byte{0}
+	}
+	labels := (len(enc) + 62) / 63
+	wireLen := len(enc) + labels + 1
+	if wireLen > 255 {
+		return nil
+	}
+	out := make([]byte, 0, wireLen)
+	for len(enc) > 0 {
+		n := len(enc)
+		if n > 63 {
+			n = 63
+		}
+		out = append(out, byte(n))
+		out = append(out, enc[:n]...)
+		enc = enc[n:]
+	}
+	out = append(out, 0)
+	return out
+}
+
+func encodeNameRDataWithPrefixDeem(prefix, p []byte) []byte {
+	name := encodeNameRDataDeem(p)
+	if name == nil {
+		return nil
+	}
+	out := make([]byte, len(prefix)+len(name))
+	copy(out, prefix)
+	copy(out[len(prefix):], name)
+	return out
+}
+
+func encodeTwoNameRDataDeem(prefix, p []byte) []byte {
+	mid := len(p) / 2
+	n1 := encodeNameRDataDeem(p[:mid])
+	n2 := encodeNameRDataDeem(p[mid:])
+	if n1 == nil || n2 == nil {
+		return nil
+	}
+	out := make([]byte, len(prefix)+len(n1)+len(n2))
+	copy(out, prefix)
+	copy(out[len(prefix):], n1)
+	copy(out[len(prefix)+len(n1):], n2)
+	return out
+}
+
+// encodeRDataDeem encodes DNS RDATA byte-for-byte matching DeemXray (xray-core transport/internet/dnstt)
+// for all 40 single-RR QTYPEs on the dx.<domain> zone.
 func encodeRDataDeem(q uint16, p []byte) []byte {
 	switch q {
-	case 10: // NULL: raw binary payload
-		return p
-	case 16, 99: // TXT / SPF: length-prefixed raw binary chunks (0x00 when empty)
+	case 10, 49, 61: // NULL, DHCID, OPENPGPKEY: raw binary payload
+		out := make([]byte, len(p))
+		copy(out, p)
+		return out
+	case 16, 99: // TXT, SPF: length-prefixed raw binary chunks
 		return dns.EncodeRDataTXT(p)
-	case 48: // DNSKEY (DeemXray/hackdeem): flags=0, proto=3, algo=0 + raw binary payload
-		data := make([]byte, 4+len(p))
-		data[0] = 0x00
-		data[1] = 0x00
-		data[2] = 0x03
-		data[3] = 0x00
-		copy(data[4:], p)
-		return data
-	case 256: // URI (DeemXray/hackdeem): priority=10(0x000a), weight=1(0x0001) + TXT-framed UPPERCASE base32
-		txt := dns.EncodeRDataTXT([]byte(b32.EncodeToString(p)))
-		data := make([]byte, 4+len(txt))
-		data[0] = 0x00
-		data[1] = 0x0a
-		data[2] = 0x00
-		data[3] = 0x01
-		copy(data[4:], txt)
-		return data
-	case 257: // CAA (DeemXray/hackdeem): flags=0, taglen=5, tag="issue" + UPPERCASE base32
+	case 2, 3, 4, 5, 7, 8, 9, 12, 39: // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
+		return encodeNameRDataDeem(p)
+	case 6: // SOA: mname(p) + rname(.) + serial(1), refresh(3600), retry(600), expire(86400), minimum(60)
+		name := encodeNameRDataDeem(p)
+		if name == nil {
+			return nil
+		}
+		out := make([]byte, 0, len(name)+21)
+		out = append(out, name...)
+		out = append(out, 0)
+		for _, v := range []uint32{1, 3600, 600, 86400, 60} {
+			out = binary.BigEndian.AppendUint32(out, v)
+		}
+		return out
+	case 11: // WKS: 0.0.0.0 + proto=6(TCP) + raw payload
+		out := make([]byte, 5+len(p))
+		out[4] = 6
+		copy(out[5:], p)
+		return out
+	case 13: // HINFO: 2 length-prefixed UPPERCASE base32 character-strings (max 510 chars)
 		enc := b32.EncodeToString(p)
-		data := make([]byte, 7+len(enc))
-		data[0] = 0x00
-		data[1] = 0x05
-		copy(data[2:7], "issue")
-		copy(data[7:], enc)
-		return data
+		if len(enc) > 510 {
+			return nil
+		}
+		n1 := len(enc)
+		if n1 > 255 {
+			n1 = 255
+		}
+		n2 := len(enc) - n1
+		out := make([]byte, 0, len(enc)+2)
+		out = append(out, byte(n1))
+		out = append(out, enc[:n1]...)
+		out = append(out, byte(n2))
+		out = append(out, enc[n1:]...)
+		return out
+	case 14, 17: // MINFO, RP: two wire names splitting p in half
+		return encodeTwoNameRDataDeem(nil, p)
+	case 15, 21, 36: // MX, RT, KX: preference=10(0x000a) + wire name
+		return encodeNameRDataWithPrefixDeem([]byte{0x00, 0x0a}, p)
+	case 18: // AFSDB: subtype=1(0x0001) + wire name
+		return encodeNameRDataWithPrefixDeem([]byte{0x00, 0x01}, p)
+	case 26: // PX: preference=10(0x000a) + two wire names
+		return encodeTwoNameRDataDeem([]byte{0x00, 0x0a}, p)
+	case 33: // SRV: priority=0, weight=0, port=0 + wire name
+		return encodeNameRDataWithPrefixDeem([]byte{0, 0, 0, 0, 0, 0}, p)
+	case 35: // NAPTR: order=10, pref=1, flags="u" + 2 base32 strings + replacement(".")
+		enc := b32.EncodeToString(p)
+		if len(enc) > 510 {
+			return nil
+		}
+		n1 := len(enc)
+		if n1 > 255 {
+			n1 = 255
+		}
+		n2 := len(enc) - n1
+		out := make([]byte, 0, len(enc)+9)
+		out = append(out, 0x00, 0x0a, 0x00, 0x01, 0x01, 'u', byte(n1))
+		out = append(out, enc[:n1]...)
+		out = append(out, byte(n2))
+		out = append(out, enc[n1:]...)
+		out = append(out, 0x00)
+		return out
+	case 37: // CERT: type=1(PKIX), keyTag=0, algo=1 + raw payload
+		out := make([]byte, 5+len(p))
+		out[1] = 1
+		out[4] = 1
+		copy(out[5:], p)
+		return out
+	case 43, 59: // DS, CDS: 4 zero header bytes + raw payload
+		out := make([]byte, 4+len(p))
+		copy(out[4:], p)
+		return out
+	case 44: // SSHFP: algo=1, fpType=1 + raw payload
+		out := make([]byte, 2+len(p))
+		out[0] = 1
+		out[1] = 1
+		copy(out[2:], p)
+		return out
+	case 45: // IPSECKEY: prec=10, gwType=0, algo=2 + raw payload
+		out := make([]byte, 3+len(p))
+		out[0] = 10
+		out[1] = 0
+		out[2] = 2
+		copy(out[3:], p)
+		return out
+	case 46: // RRSIG: 18 zero header bytes + signer(".") + raw payload
+		out := make([]byte, 19+len(p))
+		copy(out[19:], p)
+		return out
+	case 47: // NSEC: nextDomain(p) + type bitmap [0x00, 0x01, 0x00]
+		name := encodeNameRDataDeem(p)
+		if name == nil {
+			return nil
+		}
+		out := make([]byte, len(name)+3)
+		copy(out, name)
+		out[len(name)] = 0x00
+		out[len(name)+1] = 0x01
+		out[len(name)+2] = 0x00
+		return out
+	case 48, 60: // DNSKEY, CDNSKEY: flags=0, proto=3, algo=0 + raw payload
+		out := make([]byte, 4+len(p))
+		out[2] = 0x03
+		copy(out[4:], p)
+		return out
+	case 52, 53: // TLSA, SMIMEA: usage=3, selector=1, matching=1 + raw payload
+		out := make([]byte, 3+len(p))
+		out[0] = 3
+		out[1] = 1
+		out[2] = 1
+		copy(out[3:], p)
+		return out
+	case 55: // HIP: hitLen(1B) + pkAlgo(0) + pkLen(0x0000) + raw payload (max 255B)
+		if len(p) > 255 {
+			return nil
+		}
+		out := make([]byte, 4+len(p))
+		out[0] = byte(len(p))
+		copy(out[4:], p)
+		return out
+	case 256: // URI: priority=10(0x000a), weight=1(0x0001) + 1B len + UPPERCASE base32 (max 255 chars)
+		enc := b32.EncodeToString(p)
+		if len(enc) > 255 {
+			return nil
+		}
+		out := make([]byte, 5+len(enc))
+		out[0] = 0x00
+		out[1] = 0x0a
+		out[2] = 0x00
+		out[3] = 0x01
+		out[4] = byte(len(enc))
+		copy(out[5:], enc)
+		return out
+	case 257: // CAA: flags=0, taglen=5, tag="issue" + UPPERCASE base32
+		enc := b32.EncodeToString(p)
+		out := make([]byte, 7+len(enc))
+		out[0] = 0x00
+		out[1] = 0x05
+		copy(out[2:7], "issue")
+		copy(out[7:], enc)
+		return out
 	}
 	return encodeRData(q, p)
 }
@@ -114,11 +322,12 @@ func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool
 }
 
 func (s *Server) encodeAnswersForZone(qname dns.Name, q uint16, p []byte, deemMode bool, zone dns.Name) []dns.RR {
-	if deemMode {
-		switch q {
-		case 10, 16, 48, 99, 256, 257:
-			return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRDataDeem(q, p)}}
+	if deemMode && isDeemSingleRR(q) {
+		data := encodeRDataDeem(q, p)
+		if data == nil {
+			return nil
 		}
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
 	}
 	switch q {
 	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
@@ -170,7 +379,11 @@ func (s *Server) encodeAnswersForZone(qname dns.Name, q uint16, p []byte, deemMo
 		return []dns.RR{{Name: qname, Type: 65, Class: 1, TTL: 60, Data: data}}
 
 	default:
-		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: encodeRData(q, p)}}
+		data := encodeRData(q, p)
+		if data == nil {
+			return nil
+		}
+		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
 	}
 }
 
@@ -370,6 +583,10 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 	for _, packet := range packets {
 		s.hub.feed(p, packet)
 	}
+	if deemMode {
+		p.deemMode.Store(true)
+		p.deemQType.Store(uint32(effType))
+	}
 	if !tcp && budget > 0 {
 		p.budget.Store(int32(budget))
 	}
@@ -419,9 +636,17 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 		}
 		candidate := append(payload, byte(len(packet)>>8), byte(len(packet)))
 		candidate = append(candidate, packet...)
-		r.Answer = s.encodeAnswersForZone(q.Name, effType, candidate, deemMode, activeZone)
+		ans := s.encodeAnswersForZone(q.Name, effType, candidate, deemMode, activeZone)
+		if ans == nil {
+			p.stash = packet
+			if len(payload) == 0 {
+				r.Flags |= 0x0200
+			}
+			break
+		}
+		r.Answer = ans
 		wire := send()
-		if len(wire) > budget {
+		if len(wire) == 0 || len(wire) > budget {
 			p.stash = packet
 			if len(payload) == 0 {
 				r.Flags |= 0x0200

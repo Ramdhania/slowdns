@@ -481,6 +481,9 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 		if item.peer != nil && item.peer.authenticated.Load() {
 			pb := int(item.peer.budget.Load())
 			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
+			if !item.peer.isNoise.Load() && item.peer.deemMode.Load() {
+				targetMTU = deemSafeKCPMTU(targetMTU, uint16(item.peer.deemQType.Load()))
+			}
 			curMTU := int(item.peer.kcpMTU.Load())
 			// Only grow MTU live on active KCP sessions; reduced MTU applies cleanly on new sessions.
 			if targetMTU > curMTU && item.conn.SetMtu(targetMTU) {
@@ -999,6 +1002,9 @@ func (s *Server) acceptKCP() {
 		conn.SetWindowSize(initWin, initWin)
 		conn.SetACKNoDelay(true)
 		initMTU := s.cfg.MTU()
+		if p.deemMode.Load() {
+			initMTU = deemSafeKCPMTU(initMTU, uint16(p.deemQType.Load()))
+		}
 		if !conn.SetMtu(initMTU) {
 			conn.Close()
 			<-s.sessionSlots
@@ -1078,6 +1084,9 @@ func (s *Server) acceptKCP() {
 			// Exact v4.1-strict MTU logic: keep full 480B MTU on 1232B resolvers; only reduce
 			// if resolver EDNS0 budget or admin UDP Cap forces safeMTU < cfg.MTU().
 			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
+			if !isNoise && p.deemMode.Load() {
+				targetMTU = deemSafeKCPMTU(targetMTU, uint16(p.deemQType.Load()))
+			}
 			if targetMTU < initMTU && conn.SetMtu(targetMTU) {
 				p.kcpMTU.Store(int32(targetMTU))
 			}
@@ -1116,11 +1125,16 @@ func (s *Server) acceptKCP() {
 			s.sessions[session] = true
 			s.sessionsMu.Unlock()
 
+			var vlessSess *vlessSessionState
+			if !isNoise {
+				vlessSess = newVLESSSessionState()
+			}
 			authenticated := make(chan struct{})
 			var once sync.Once
 			authenticate := func() { once.Do(func() { close(authenticated) }) }
 			sessionDone := make(chan struct{})
 			defer func() {
+				vlessSess.Close()
 				close(sessionDone)
 				authenticate()
 				s.accounts.ReleaseSession(session)
@@ -1183,7 +1197,7 @@ func (s *Server) acceptKCP() {
 				go func() {
 					defer s.wg.Done()
 					defer func() { <-s.streamSlots }()
-					s.handleStream(stream, session, id, p, authenticate)
+					s.handleStreamWithSession(stream, session, id, p, authenticate, vlessSess)
 				}()
 			}
 		}()

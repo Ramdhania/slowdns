@@ -644,3 +644,57 @@ func TestXQCWNDBoundAndSpanCapNoBufferbloat(t *testing.T) {
 		t.Fatalf("expected severe bloat floor %d, got %d", xqMinCWND, afterSevere)
 	}
 }
+
+func TestXQRRLAdaptiveCWNDLimit(t *testing.T) {
+	cases := []struct {
+		rtt  time.Duration
+		want int
+	}{
+		{0, xqMaxCWND},
+		{10 * time.Millisecond, xqRRLMinCWND},
+		{20 * time.Millisecond, 72},
+		{21 * time.Millisecond, 74},
+		{36 * time.Millisecond, 110},
+		{84 * time.Millisecond, xqMaxCWND},
+		{120 * time.Millisecond, xqMaxCWND},
+		{2 * time.Second, xqMaxCWND},
+	}
+	for _, tc := range cases {
+		if got := rrlCWNDLimit(tc.rtt); got != tc.want {
+			t.Fatalf("rrlCWNDLimit(%v)=%d want %d", tc.rtt, got, tc.want)
+		}
+	}
+
+	// Healthy 21ms path must cap cwnd at 74 (anti-RRL), while healthy 100ms path reaches full 224.
+	id := turbotunnel.ClientID{21, 22, 23, 24, 25, 26, 27, 28}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c.Close()
+	now := time.Now()
+	c.mu.Lock()
+	c.hasRTT = true
+	c.minRTT = 21 * time.Millisecond
+	c.srtt = 25 * time.Millisecond
+	for i := 0; i < 30; i++ {
+		c.epochAcked = 32
+		c.epochRetran = 0
+		c.cwndEpochAt = now.Add(-time.Second)
+		c.updateCWNDLocked(now)
+	}
+	lowRTTCap := c.cwnd
+	c.minRTT = 100 * time.Millisecond
+	c.srtt = 110 * time.Millisecond
+	for i := 0; i < 30; i++ {
+		c.epochAcked = 32
+		c.epochRetran = 0
+		c.cwndEpochAt = now.Add(-time.Second)
+		c.updateCWNDLocked(now)
+	}
+	normRTTCap := c.cwnd
+	c.mu.Unlock()
+	if lowRTTCap != 74 {
+		t.Fatalf("expected 21ms anti-RRL cwnd=74, got %d", lowRTTCap)
+	}
+	if normRTTCap != xqMaxCWND {
+		t.Fatalf("expected 100ms full cwnd=%d, got %d", xqMaxCWND, normRTTCap)
+	}
+}

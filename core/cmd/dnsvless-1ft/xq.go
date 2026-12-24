@@ -28,9 +28,12 @@ const (
 	xqMaxSackUploadOnly  = 255               // Full 2040-bit SACK (covers entire SC_XQ_WINDOW=2048 in 1 reply!)
 
 	xqInitCWND       = 24
-	xqMinCWND        = 20  // Prevent low-RTT VPS speed collapse on normal mobile jitter
-	xqMaxCWND        = 224 // Sweet spot: saturates multi-Mbps download without overflowing ISP DNS resolver
-	xqMaxSpanChunks  = 208 // <=237 KiB at 1232B wireCap: stays safely below Android 256 KiB MaxRecvBuf
+	xqMinCWND        = 20   // Prevent low-RTT VPS speed collapse on normal mobile jitter
+	xqRRLMinCWND     = 64   // Anti-RRL floor for ultra-low-RTT VPS (~20ms -> 72 chunks, ~15-25 Mbps)
+	xqRRLBasePad     = 24   // Pipeline jitter headroom chunks added to QPS*minRTT
+	xqRRLQPSCap      = 2400 // Soft per-session QPS budget to avoid ISP DNS resolver RRL
+	xqMaxCWND        = 224  // Full speed for normal-RTT paths (>=84ms)
+	xqMaxSpanChunks  = 208  // <=237 KiB at 1232B wireCap: stays safely below Android 256 KiB MaxRecvBuf
 	xqDefaultInitRTO = 300 * time.Millisecond
 	xqMinHeadRTO     = 150 * time.Millisecond
 	xqMaxHeadRTO     = 2000 * time.Millisecond
@@ -478,6 +481,24 @@ func (c *xqConn) stats() xqStats {
 	}
 }
 
+// rrlCWNDLimit caps per-session cwnd based on measured minRTT so ultra-low-RTT VPS
+// paths (~15-30ms) do not fire 5,000-10,000 QPS bursts into a single ISP DNS resolver
+// and trigger Response Rate Limiting (RRL / "WARN: DNS belum merespon").
+// Normal-RTT paths (>=84ms) keep the full xqMaxCWND (224) with zero speed reduction.
+func rrlCWNDLimit(minRTT time.Duration) int {
+	if minRTT <= 0 || minRTT >= time.Second {
+		return xqMaxCWND
+	}
+	lim := int((minRTT*xqRRLQPSCap)/time.Second) + xqRRLBasePad
+	if lim < xqRRLMinCWND {
+		lim = xqRRLMinCWND
+	}
+	if lim > xqMaxCWND {
+		lim = xqMaxCWND
+	}
+	return lim
+}
+
 func (c *xqConn) updateCWNDLocked(now time.Time) {
 	if !c.hasRTT {
 		return
@@ -528,6 +549,9 @@ func (c *xqConn) updateCWNDLocked(now time.Time) {
 		c.cwnd = xqMinCWND
 	}
 	maxCap := xqMaxCWND
+	if rrlCap := rrlCWNDLimit(c.minRTT); rrlCap < maxCap {
+		maxCap = rrlCap
+	}
 	if c.maxWin < maxCap {
 		maxCap = c.maxWin
 	}
@@ -877,6 +901,10 @@ func (c *xqConn) nextProbeTargetLocked(budget int) (int, bool) {
 }
 
 func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWireLen int, hasOPT bool) ([]byte, int) {
+	effCWND := c.cwnd
+	if rrlCap := rrlCWNDLimit(c.minRTT); rrlCap < effCWND {
+		effCWND = rrlCap
+	}
 	pkt := xqPacket{
 		Ack: c.rcvNext,
 	}
@@ -943,7 +971,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				c.retrans++
 				c.epochRetran++
 				outSeq, outData, hasData = ch.seq, ch.data, true
-				wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+				wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 			} else {
 				// Needs shorter empty poll QNAME to fit inside effWire.
 				wantMore = true
@@ -988,7 +1016,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			c.retrans++
 			c.epochRetran++
 			outSeq, outData, hasData = chosenSeq, chosen.data, true
-			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 
@@ -1045,7 +1073,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 	if spanCap > xqMaxSpanChunks {
 		spanCap = xqMaxSpanChunks
 	}
-	if !hasData && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < c.cwnd && c.inFlightCnt < c.maxWin && inFlightSpan < spanCap {
+	if !hasData && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < effCWND && c.inFlightCnt < c.maxWin && inFlightSpan < spanCap {
 		startedProbe := false
 		if c.capState == xqCapWarmup && c.ackedCnt >= 4 && qnameWireLen <= 90 && c.oooCount == 0 {
 			if targetWire, ok := c.nextProbeTargetLocked(budget); ok {
@@ -1098,8 +1126,8 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			outSeq, outData, hasData = seq, chunkData, true
 			// BBR/Vegas FlagMore pacing:
 			//   - FlagData + FlagMore (+2 credits): grow pipeline while inFlightCnt < cwnd
-			//   - FlagData alone      (+1 credit) : hold exact steady pipeline at cwnd (NO ISP resolver flood!)
-			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			//   - FlagData alone      (+1 credit) : hold exact steady pipeline at effCWND (NO ISP resolver flood!)
+			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 

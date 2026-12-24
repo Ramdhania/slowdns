@@ -25,7 +25,7 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.12.5-native-1ft-e2-xq0726-14qtype"
+const version = "0.6.12-native-1ft-e2-xq-uploadfix-14qtype"
 
 const (
 	defaultMaxUDP      = 1232

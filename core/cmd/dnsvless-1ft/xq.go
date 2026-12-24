@@ -18,21 +18,21 @@ const (
 	xqFlagMore  byte = 1 << 3 // 0x08
 	xqFlagNonce byte = 1 << 4 // 0x10
 
-	xqMaxWindowChunks = 2048 // Exact 1FTunnel 0.7.26 libdnstt.so SC_XQ_WINDOW default (2048)
-	xqMaxSpanChunks   = 4095 // Exact 1FTunnel 0.7.26 xq.Config.norm() Span-1 (4096-1)
+	xqMaxWindowChunks = 512
 	xqMaxSendBuffer   = 4 * 1024 * 1024
 	xqMaxRecvBuffer   = 4 * 1024 * 1024
-	xqRcvRingSize     = 4096 // Power-of-2 ring matching libdnstt.so (SC_XQ_WINDOW=2048 -> Span=4096)
+	xqRcvRingSize     = 4096 // Power-of-2 ring matching libdnstt.so (SC_XQ_WINDOW=2048 -> RingSize=4096)
 	xqRcvRingMask     = xqRcvRingSize - 1
-	xqRcvBitmapBytes  = xqRcvRingSize / 8 // 512 bytes
-	xqMaxSackBytes    = 255               // Exact Endpoint.Build: full 2040-bit SACK even when piggybacking on FlagData
+	xqRcvBitmapBytes     = xqRcvRingSize / 8 // 512 bytes
+	xqMaxSackWithData    = 32                // 256 bits when piggybacking on downstream DATA
+	xqMaxSackUploadOnly  = 255               // Full 2040-bit SACK (covers entire SC_XQ_WINDOW=2048 in 1 reply!)
 
-	xqInitCWND       = 32   // Fast FlagMore ramp-up for 20+ Mbps download
-	xqMinCWND        = 24   // Smooth congestion floor without stalling
-	xqMaxCWND        = 224  // Full multi-Mbps self-clocked pipeline target
-	xqDefaultInitRTO = 1000 * time.Millisecond // Exact 1FTunnel 0.7.26 xq.Config.norm() InitRTO (1000ms)
-	xqMinHeadRTO     = 300 * time.Millisecond  // Exact 1FTunnel 0.7.26 xq.Config.norm() MinRTO (300ms, prevents spurious retrans)
-	xqMaxHeadRTO     = 3000 * time.Millisecond // Exact 1FTunnel 0.7.26 xq.Config.norm() MaxRTO (3000ms)
+	xqInitCWND       = 24
+	xqMinCWND        = 12
+	xqMaxCWND        = 224 // Sweet spot: saturates multi-Mbps download without overflowing ISP DNS resolver
+	xqDefaultInitRTO = 300 * time.Millisecond
+	xqMinHeadRTO     = 150 * time.Millisecond
+	xqMaxHeadRTO     = 2000 * time.Millisecond
 	xqBaseWireCap    = 512 // Exact v6.6 sc-fast22 scSizeAttach starting wire cap
 )
 
@@ -358,16 +358,14 @@ type xqConn struct {
 	hasMaxDeliv  bool
 	maxDelivSent time.Time
 	maxDelivSeq  uint16
-	lastSendAt        time.Time
-	lastKeepAliveMore time.Time
-	tailProbed        bool
+	lastSendAt   time.Time
+	tailProbed   bool
 
-	// Adaptive concurrency target (self-clocked via FlagMore bit matching libdnstt.so 0.7.26)
+	// Adaptive concurrency target (paced via FlagMore bit!)
 	cwnd        int
 	cwndEpochAt time.Time
 	epochAcked  int
 	epochRetran int
-	drainTick   uint32
 
 	// Exact v6.6 sc-fast22 upward DNS wire-size probing: 512 -> 768 -> 1024 -> 1232
 	wireCap         int
@@ -504,23 +502,23 @@ func (c *xqConn) updateCWNDLocked(now time.Time) {
 		return
 	}
 
-	// Detect genuine resolver congestion (calibrated for 1FTunnel 0.7.26 20+ Mbps paths).
-	highRTT := c.minRTT > 0 && c.srtt > (c.minRTT*5)/2+120*time.Millisecond
-	severeRTT := c.minRTT > 0 && c.srtt > c.minRTT*4+220*time.Millisecond
-	highLoss := acked > 16 && retr*100 > (acked+retr)*8
+	// Detect resolver congestion: either RTT inflated > 2.2x minRTT + 70ms, OR high loss (>8%).
+	highRTT := c.minRTT > 0 && c.srtt > (c.minRTT*11)/5+70*time.Millisecond
+	severeRTT := c.minRTT > 0 && c.srtt > c.minRTT*3+150*time.Millisecond
+	highLoss := acked > 8 && retr*100 > (acked+retr)*8
 
 	if severeRTT {
-		c.cwnd = (c.cwnd * 3) / 4
+		c.cwnd = (c.cwnd * 2) / 3
 	} else if highRTT || highLoss {
 		c.cwnd = (c.cwnd * 7) / 8
 	} else if acked >= 4 {
 		// Healthy path: grow smoothly to fill BDP.
 		step := c.cwnd / 4
-		if step < 6 {
-			step = 6
+		if step < 4 {
+			step = 4
 		}
-		if step > 32 {
-			step = 32
+		if step > 24 {
+			step = 24
 		}
 		c.cwnd += step
 	}
@@ -762,7 +760,6 @@ func (c *xqConn) onChunkLocked(seq uint16, data []byte) {
 	if diff == 0 {
 		if c.oooRing[slot] != nil {
 			c.drainOOOLocked()
-			c.signalRead()
 			return
 		}
 		if len(data) > c.recvBuf.Space() {
@@ -813,8 +810,8 @@ func (c *xqConn) buildSackLocked(maxBytes int) (uint16, []byte) {
 	if c.oooCount == 0 || maxBytes <= 0 {
 		return 0, nil
 	}
-	if maxBytes > xqMaxSackBytes {
-		maxBytes = xqMaxSackBytes
+	if maxBytes > xqMaxSackUploadOnly {
+		maxBytes = xqMaxSackUploadOnly
 	}
 	span := int(int16(c.oooMaxSeq - c.rcvNext))
 	if span <= 0 {
@@ -879,7 +876,6 @@ func (c *xqConn) nextProbeTargetLocked(budget int) (int, bool) {
 }
 
 func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWireLen int, hasOPT bool) ([]byte, int) {
-	effCWND := c.cwnd
 	pkt := xqPacket{
 		Ack: c.rcvNext,
 	}
@@ -896,28 +892,19 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 		return pkt.appendTo(make([]byte, 0, 3)), effWire
 	}
 
-	// Exact 1FTunnel 0.7.26 xq.(*Endpoint).Build reserve: maxPayload/10 when OOO upload SACK is active.
 	sackReserve := 0
 	if c.oooCount > 0 && maxPayload > 32 {
 		sackReserve = maxPayload / 10
-		if sackReserve < 3 {
-			sackReserve = 0
+		if sackReserve < 6 {
+			sackReserve = 6
+		}
+		if sackReserve > xqMaxSackWithData+3 {
+			sackReserve = xqMaxSackWithData + 3
 		}
 	}
-	maxRetransData := maxPayload - 5
-	maxData := maxRetransData - sackReserve
+	maxData := maxPayload - 5 - sackReserve
 	if maxData < 1 && maxPayload >= 6 {
-		maxData = maxRetransData
-	}
-	// Cap newly created chunks so every in-flight chunk remains retransmittable
-	// even when the client switches immediately from short download polls (41B QNAME)
-	// to full-length upload queries (255B QNAME) — prevents post-download upload deadlock!
-	safeChunkData := maxData
-	if uploadSafePay := maxRawPayload1FT(qtype, effWire, 255, hasOPT); uploadSafePay > 5 {
-		uploadSafeData := uploadSafePay - 5
-		if uploadSafeData >= 64 && uploadSafeData < safeChunkData {
-			safeChunkData = uploadSafeData
-		}
+		maxData = maxPayload - 5
 	}
 
 	var outSeq uint16
@@ -943,13 +930,10 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				if nextW < xqBaseWireCap {
 					nextW = xqBaseWireCap
 				}
-				// Only shrink wireCap if the pending head chunk still fits at nextW (avoid self-deadlock).
-				if nextMax := maxRawPayload1FT(qtype, nextW, 45, hasOPT) - 5; len(ch.data) <= nextMax {
-					c.wireCap = nextW
-					c.capState = xqCapLocked
-				}
+				c.wireCap = nextW
+				c.capState = xqCapLocked
 			}
-			if len(ch.data) <= maxRetransData {
+			if len(ch.data) <= maxData {
 				ch.sentAt = now
 				ch.sends++
 				ch.queued = false
@@ -958,7 +942,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				c.retrans++
 				c.epochRetran++
 				outSeq, outData, hasData = ch.seq, ch.data, true
-				wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+				wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 			} else {
 				// Needs shorter empty poll QNAME to fit inside effWire.
 				wantMore = true
@@ -981,7 +965,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			if ch == nil || ch.delivered || !ch.queued {
 				continue
 			}
-			if chosen == nil && len(ch.data) <= maxRetransData && now.Sub(ch.sentAt) >= rackThresh {
+			if chosen == nil && len(ch.data) <= maxData && now.Sub(ch.sentAt) >= rackThresh {
 				rackEligible := c.hasMaxDeliv &&
 					(ch.sentAt.Before(c.maxDelivSent) ||
 						(ch.sentAt.Equal(c.maxDelivSent) && int16(seq-c.maxDelivSeq) < 0))
@@ -1003,7 +987,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			c.retrans++
 			c.epochRetran++
 			outSeq, outData, hasData = chosenSeq, chosen.data, true
-			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 
@@ -1054,25 +1038,9 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 		}
 	}
 
-	// 4. Priority 4: Send new chunk matching 1FTunnel 0.7.26 xq.(*Sender).nextWithLimit.
-	// Never hard-block at effCWND (blocking sends ACK-only -> client debt=0 -> 500ms-1s download stutter).
-	// Self-clock steadily via FlagData (+1 credit) / FlagData|FlagMore (+2 credits), and gently drain
-	// only 1-in-8 replies if pipe overshoots effCWND+16.
+	// 4. Priority 4: Send new chunk (or initiate 1-RTT upward wire-size probe).
 	inFlightSpan := int(uint16(c.sndNext - c.sndUna))
-	spanCap := xqMaxSpanChunks
-	if c.maxWin*2-1 > 0 && c.maxWin*2-1 < spanCap {
-		spanCap = c.maxWin*2 - 1
-	}
-	gentleDrain := false
-	if c.inFlightCnt > effCWND+16 && c.inFlightCnt > 32 {
-		c.drainTick++
-		if (c.drainTick & 7) == 0 {
-			gentleDrain = true
-		}
-	} else {
-		c.drainTick = 0
-	}
-	if !hasData && !gentleDrain && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < c.maxWin && inFlightSpan < spanCap {
+	if !hasData && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < c.maxWin && inFlightSpan < c.maxWin-1 {
 		startedProbe := false
 		if c.capState == xqCapWarmup && c.ackedCnt >= 4 && qnameWireLen <= 90 && c.oooCount == 0 {
 			if targetWire, ok := c.nextProbeTargetLocked(budget); ok {
@@ -1107,8 +1075,8 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			}
 		}
 
-		if !startedProbe && safeChunkData >= 1 {
-			chunkData := c.sendBuf.Take(safeChunkData)
+		if !startedProbe && maxData >= 1 {
+			chunkData := c.sendBuf.Take(maxData)
 			seq := c.sndNext
 			c.sndNext++
 			c.inFlightCnt++
@@ -1125,8 +1093,8 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			outSeq, outData, hasData = seq, chunkData, true
 			// BBR/Vegas FlagMore pacing:
 			//   - FlagData + FlagMore (+2 credits): grow pipeline while inFlightCnt < cwnd
-			//   - FlagData alone      (+1 credit) : hold exact steady pipeline at effCWND (NO ISP resolver flood!)
-			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			//   - FlagData alone      (+1 credit) : hold exact steady pipeline at cwnd (NO ISP resolver flood!)
+			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 
@@ -1138,7 +1106,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			if ch == nil || ch.delivered {
 				continue
 			}
-			if len(ch.data) <= maxRetransData {
+			if len(ch.data) <= maxData {
 				c.tailProbed = true
 				ch.sentAt = now
 				ch.sends++
@@ -1152,42 +1120,22 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 		}
 	}
 
-	// Paced poll keep-alive when cwnd/span-limited with pending work:
-	// Prevents the client from draining its poll pipeline to 0 and entering
-	// 200ms-1s idle backoff sleep (the download "stop-and-resume" stall).
-	if !hasData && !gentleDrain && !wantMore && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0 || c.inFlightCnt > 0) {
-		keepGap := 15 * time.Millisecond
-		if c.hasRTT && c.minRTT > 0 {
-			keepGap = c.minRTT / 4
-			if keepGap < 8*time.Millisecond {
-				keepGap = 8 * time.Millisecond
-			}
-			if keepGap > 25*time.Millisecond {
-				keepGap = 25 * time.Millisecond
-			}
-		}
-		if c.lastKeepAliveMore.IsZero() || now.Sub(c.lastKeepAliveMore) >= keepGap {
-			wantMore = true
-			c.lastKeepAliveMore = now
-		}
-	}
-
 	if hasData {
 		pkt.Flags |= xqFlagData
 		pkt.Seq = outSeq
 		pkt.Data = outData
 	}
 
-	// Exact 1FTunnel 0.7.26 xq.(*Endpoint).Build: allow up to full 255-byte (2040-bit) SACK
-	// even when piggybacking on small FlagData control frames during 10+ Mbps uploads.
 	if c.oooCount > 0 {
 		used := 3
+		sackCap := xqMaxSackUploadOnly
 		if pkt.Flags&xqFlagData != 0 {
 			used += 2 + len(pkt.Data)
+			sackCap = xqMaxSackWithData
 		}
 		remForSack := maxPayload - used - 3
-		if remForSack > xqMaxSackBytes {
-			remForSack = xqMaxSackBytes
+		if remForSack > sackCap {
+			remForSack = sackCap
 		}
 		if remForSack > 0 {
 			if base, bm := c.buildSackLocked(remForSack); len(bm) > 0 {

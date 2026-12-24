@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	dupShardCount = 32
-	dupShardCap   = 256 // 32 * 256 = 8192 cached queries
+	dupShardCount = 64
+	dupShardCap   = 512 // 64 * 512 = 32768 cached queries (100+ users ready)
 	dupEntryTTL   = 1500 * time.Millisecond
 )
 
@@ -156,4 +156,25 @@ func (c *dupQueryCache) Store(qtype uint16, name dns.Name, wire []byte, nowNano 
 	}
 	sh.byKey[key] = slot
 	sh.mu.Unlock()
+}
+
+// PurgeExpired clears expired wire slices from all shards so RAM returns to baseline after busy bursts.
+func (c *dupQueryCache) PurgeExpired(nowNano int64) {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for idx := range sh.ring {
+			ent := &sh.ring[idx]
+			if ent.wire != nil && ent.expNano < nowNano {
+				if curIdx, ok := sh.byKey[ent.qname]; ok && curIdx == idx {
+					delete(sh.byKey, ent.qname)
+				}
+				*ent = dupEntry{}
+			}
+		}
+		sh.mu.Unlock()
+	}
 }

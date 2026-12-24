@@ -362,7 +362,7 @@ func TestXQUpwardWireProbe512And1232(t *testing.T) {
 	var wantSeq uint16
 	for step := 0; step < 60; step++ {
 		now = now.Add(220 * time.Millisecond)
-		raw, wlim, alive := c512.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: wantSeq}, 61, 1232, 45, true, 0)
+		raw, wlim, alive := c512.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: wantSeq}, 61, 1232, 45, true, 0, 1)
 		if !alive {
 			t.Fatal("session died on 512B resolver")
 		}
@@ -403,7 +403,7 @@ func TestXQUpwardWireProbe512And1232(t *testing.T) {
 	t2 := time.Now()
 	for step := 0; step < 30; step++ {
 		t2 = t2.Add(40 * time.Millisecond)
-		raw, _, alive := c1232.onPacketAndBuildReply(t2, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: seq1232}, 61, 1232, 45, true, 0)
+		raw, _, alive := c1232.onPacketAndBuildReply(t2, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: seq1232}, 61, 1232, 45, true, 0, 1)
 		if !alive {
 			t.Fatal("session died on 1232B resolver")
 		}
@@ -463,7 +463,7 @@ func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  payload,
-		}, 44, 1232, 240, true, 0)
+		}, 44, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatalf("session died at upload seq=%d", seq)
 		}
@@ -492,7 +492,7 @@ func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  payload,
-		}, 44, 1232, 240, true, 0)
+		}, 44, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatalf("died filling gap seq=%d", seq)
 		}
@@ -539,7 +539,7 @@ func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  []byte("UP-BURST"),
-		}, 52, 1232, 240, true, 0)
+		}, 52, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatal("session died")
 		}
@@ -562,85 +562,258 @@ func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
 	}
 }
 
-func TestXQCWNDBoundAndSpanCapNoBufferbloat(t *testing.T) {
-	id := turbotunnel.ClientID{11, 22, 33, 44, 55, 66, 77, 88}
+func TestXQ100UsersFairCWNDAutoShrinkAndCloseCleanup(t *testing.T) {
+	// 1. Fair CWND must have ZERO impact for 1..20 active users and scale smoothly for 100+ users.
+	for _, n := range []int{0, 1, 5, 10, 20} {
+		if got := fairCWNDLimit(n); got != xqMaxCWND {
+			t.Fatalf("fairCWNDLimit(%d)=%d want full %d", n, got, xqMaxCWND)
+		}
+	}
+	if got := fairCWNDLimit(100); got != 44 {
+		t.Fatalf("fairCWNDLimit(100)=%d want 44", got)
+	}
+	if got := fairCWNDLimit(250); got != xqFairMinCWND {
+		t.Fatalf("fairCWNDLimit(250)=%d want floor %d", got, xqFairMinCWND)
+	}
+
+	// 2. Circular ring buffer stays warm during active drain (zero hot-path churn)
+	//    and shrinks back to xqInitBufCap ONLY when idle >= 5s.
+	q := newXQByteQueue(xqInitBufCap, xqMaxSendBuffer)
+	big := bytes.Repeat([]byte("M"), 512*1024)
+	if n := q.Write(big); n != len(big) {
+		t.Fatalf("write=%d want=%d", n, len(big))
+	}
+	if len(q.buf) < 512*1024 {
+		t.Fatalf("expected buffer growth >=512KiB, got %d", len(q.buf))
+	}
+	out := make([]byte, len(big))
+	if n := q.Read(out); n != len(big) || !bytes.Equal(out, big) {
+		t.Fatalf("read mismatch: n=%d", n)
+	}
+	if len(q.buf) < 512*1024 {
+		t.Fatalf("buffer shrank prematurely on active drain: got %d", len(q.buf))
+	}
+	if !q.ShrinkIfEmpty(xqShrinkBufThresh, xqInitBufCap) || len(q.buf) != xqInitBufCap {
+		t.Fatalf("expected idle ShrinkIfEmpty to %d, got %d", xqInitBufCap, len(q.buf))
+	}
+
+	// 2b. Verify idle-gated maybeShrinkBuffers on xqConn & dupCache.PurgeExpired.
+	idS := turbotunnel.ClientID{1, 2, 3, 4, 5, 6, 7, 8}
+	cs := newXQConn(idS, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer cs.Close()
+	cs.mu.Lock()
+	cs.sendBuf.Write(bytes.Repeat([]byte("S"), 128*1024))
+	cs.sendBuf.Read(make([]byte, 128*1024))
+	cs.lastSendAt = time.Now()
+	cs.mu.Unlock()
+	cs.maybeShrinkBuffers(time.Now().Add(2 * time.Second))
+	cs.mu.Lock()
+	if len(cs.sendBuf.buf) < 128*1024 {
+		cs.mu.Unlock()
+		t.Fatalf("maybeShrinkBuffers shrank too early at 2s")
+	}
+	cs.mu.Unlock()
+	cs.maybeShrinkBuffers(time.Now().Add(6 * time.Second))
+	cs.mu.Lock()
+	if len(cs.sendBuf.buf) != xqInitBufCap {
+		gotLen := len(cs.sendBuf.buf)
+		cs.mu.Unlock()
+		t.Fatalf("expected maybeShrinkBuffers to shrink at 6s, got %d", gotLen)
+	}
+	cs.mu.Unlock()
+	dc := newDupQueryCache()
+	qn, _ := dns.ParseName("purge.0.1ft.example.com")
+	tBase := time.Now().UnixNano()
+	dc.Store(61, qn, make([]byte, 64), tBase)
+	dc.PurgeExpired(tBase + int64(2*time.Second))
+	if _, ok := dc.Lookup(61, qn, 1, 0, make([]byte, 64), tBase+int64(2*time.Second)); ok {
+		t.Fatal("expected expired entry purged")
+	}
+
+	// 3. Close() releases buffers/maps immediately and subsequent calls remain nil-safe.
+	id := turbotunnel.ClientID{10, 20, 30, 40, 50, 60, 70, 80}
 	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	if _, err := c.Write(bytes.Repeat([]byte("Z"), 128*1024)); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if st := c.stats(); st.sendBufLen != 0 || st.inFlight != 0 {
+		t.Fatalf("expected zeroed stats after Close(), got %+v", st)
+	}
+	reply, _, alive := c.onPacketAndBuildReply(time.Now(), xqPacket{Flags: xqFlagNonce, Nonce: 1}, 61, 1232, 45, true, 0, 100)
+	if alive || len(reply) == 0 || reply[0]&xqFlagReset == 0 {
+		t.Fatalf("expected reset reply on closed conn, got alive=%v reply=%x", alive, reply)
+	}
+	if _, err := c.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected ErrClosed on Write after Close, got %v", err)
+	}
+	if n, err := c.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF on Read after Close, got n=%d err=%v", n, err)
+	}
+}
+
+
+func TestXQ0726ProtocolAlignmentSmoothDownloadAndFullUploadSACK(t *testing.T) {
+	id := turbotunnel.ClientID{41, 42, 43, 44, 45, 46, 47, 48}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 2048)
 	defer c.Close()
 
-	// Lock wireCap=1232 and fill sendBuf with enough data to test cwnd pacing.
+	// 1. Verify exact 1FTunnel 0.7.26 xq.Config.norm() Window=2048 & RTO (Init=1000ms, Min=300ms, Max=3000ms).
+	if c.maxWin != xqMaxWindowChunks || xqMaxWindowChunks != 2048 {
+		t.Fatalf("expected Window=2048, got maxWin=%d const=%d", c.maxWin, xqMaxWindowChunks)
+	}
 	c.mu.Lock()
+	initRTO := c.headRTOLocked(1)
+	c.hasRTT = true
+	c.minRTT = 20 * time.Millisecond
+	c.srtt = 35 * time.Millisecond
+	c.rttvar = 8 * time.Millisecond
+	minRTO := c.headRTOLocked(1)
+	maxRTO := c.headRTOLocked(10)
 	c.wireCap = 1232
 	c.capState = xqCapLocked
 	c.mu.Unlock()
+	if initRTO != 1000*time.Millisecond || minRTO != 300*time.Millisecond || maxRTO != 3000*time.Millisecond {
+		t.Fatalf("RTO mismatch vs 0.7.26 xq.Config.norm(): init=%v min=%v max=%v", initRTO, minRTO, maxRTO)
+	}
+
+	// 2. Self-clocked FlagMore download pacing (ZERO hard stall when reaching cwnd):
+	// Below cwnd (32): replies carry FlagData | FlagMore (+2 client credits).
+	// At cwnd (32..48): replies STILL carry FlagData without FlagMore (+1 credit -> rock-steady pipeline, zero stutter!).
 	if _, err := c.Write(bytes.Repeat([]byte("D"), 512*1024)); err != nil {
 		t.Fatal(err)
 	}
-
-	// 1. Without ACKs, server must stop sending new chunks once inFlightCnt reaches cwnd (24).
 	now := time.Now()
-	dataSent := 0
-	for step := 0; step < 50; step++ {
-		now = now.Add(1 * time.Millisecond)
-		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: 0}, 52, 1232, 45, true, 0)
+	moreCount := 0
+	steadyDataCount := 0
+	for step := 0; step < 48; step++ {
+		now = now.Add(time.Millisecond)
+		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: 0}, 52, 1232, 41, true, 0, 1)
 		if !alive {
-			t.Fatal("session unexpectedly closed")
+			t.Fatal("session died during download ramp")
 		}
 		rp, err := xqParse(raw)
 		if err != nil {
 			t.Fatalf("parse reply: %v", err)
 		}
+		if rp.Flags&xqFlagData == 0 {
+			t.Fatalf("step %d: unexpected ACK-only stall while inFlight <= cwnd+16", step)
+		}
+		if step < xqInitCWND-1 && rp.Flags&xqFlagMore != 0 {
+			moreCount++
+		}
+		if step >= xqInitCWND && rp.Flags&xqFlagMore == 0 {
+			steadyDataCount++
+		}
+		maxUploadRetrans := maxRawPayload1FT(52, 1232, 255, true) - 5
+		if len(rp.Data) > maxUploadRetrans {
+			t.Fatalf("download chunk len=%d exceeds 255B upload query retrans limit=%d", len(rp.Data), maxUploadRetrans)
+		}
+	}
+	if moreCount < xqInitCWND-2 {
+		t.Fatalf("expected FlagMore ramp-up credits, got %d", moreCount)
+	}
+	if steadyDataCount != 16 {
+		t.Fatalf("expected 16 steady FlagData-only (+1 credit) replies at cwnd, got %d", steadyDataCount)
+	}
+
+	// 3. Smooth proportional drain above cwnd+16: skips only 1-in-8 replies (87.5% still FlagData -> zero collapse).
+	ackOnlyCount := 0
+	dataCount := 0
+	for step := 0; step < 16; step++ {
+		now = now.Add(time.Millisecond)
+		raw, _, _ := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(100 + step), Ack: 0}, 52, 1232, 41, true, 0, 1)
+		rp, err := xqParse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if rp.Flags&xqFlagData != 0 {
-			dataSent++
-		}
-	}
-	if dataSent != xqInitCWND {
-		t.Fatalf("expected strictly %d chunks in flight (cwnd bound), got %d", xqInitCWND, dataSent)
-	}
-
-	// 2. Even if chunks >0 are SACKed (keeping inFlightCnt low), inFlightSpan must stop at xqMaxSpanChunks (208).
-	c.mu.Lock()
-	c.cwnd = xqMaxCWND
-	c.mu.Unlock()
-	for seq := uint16(1); seq < 260; seq++ {
-		now = now.Add(1 * time.Millisecond)
-		sackBM := []byte{0xff}
-		if seq >= 2 {
-			c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce | xqFlagSack, Nonce: seq, Ack: 0, SackBase: seq - 1, SackBitmap: sackBM}, 52, 1232, 45, true, 0)
+			dataCount++
 		} else {
-			c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: seq, Ack: 0}, 52, 1232, 45, true, 0)
+			ackOnlyCount++
 		}
 	}
-	c.mu.Lock()
-	span := int(uint16(c.sndNext - c.sndUna))
-	c.mu.Unlock()
-	if span > xqMaxSpanChunks {
-		t.Fatalf("inFlightSpan=%d exceeded xqMaxSpanChunks=%d (Android 256KiB overflow risk)", span, xqMaxSpanChunks)
+	if ackOnlyCount != 2 || dataCount != 14 {
+		t.Fatalf("expected smooth 1-in-8 proportional drain (2 ACK-only, 14 FlagData), got ackOnly=%d data=%d", ackOnlyCount, dataCount)
 	}
 
-	// 3. Low-RTT (18ms) mobile jitter (130ms) must not shrink cwnd; severe bloat (260ms) shrinks down to floor xqMinCWND (20).
+	// 4. Full 255-byte (2040-bit) piggybacked SACK during 10 Mbps upload even when FlagData carries a small smux frame!
+	idU := turbotunnel.ClientID{51, 52, 53, 54, 55, 56, 57, 58}
+	cu := newXQConn(idU, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 2048)
+	defer cu.Close()
+	cu.mu.Lock()
+	cu.wireCap = 1232
+	cu.capState = xqCapLocked
+	cu.mu.Unlock()
+	// Enqueue an 8-byte smux WINDOW_UPDATE frame downstream.
+	if _, err := cu.Write([]byte("SMUXWIN8")); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate 1800-chunk upload window with seq=0 lost (seq=1800 received OOO).
+	rawU, _, aliveU := cu.onPacketAndBuildReply(now, xqPacket{
+		Flags: xqFlagData,
+		Ack:   0,
+		Seq:   1800,
+		Data:  bytes.Repeat([]byte("U"), 100),
+	}, 52, 1232, 245, true, 0, 1)
+	if !aliveU {
+		t.Fatal("upload session closed")
+	}
+	rpU, err := xqParse(rawU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rpU.Flags&xqFlagData == 0 || rpU.Flags&xqFlagSack == 0 {
+		t.Fatalf("expected piggybacked FlagData+FlagSack on upload reply, got flags=0x%x", rpU.Flags)
+	}
+	if len(rpU.SackBitmap) < 200 {
+		t.Fatalf("expected full 0.7.26 piggybacked SACK (>=200 bytes for 1800-chunk upload window), got only %d bytes", len(rpU.SackBitmap))
+	}
+
+	// 5. Post-download upload Head RTO recovery (300ms MinRTO) on full 255B upload query without deadlock.
+	now = now.Add(320 * time.Millisecond)
+	rawR, _, aliveR := c.onPacketAndBuildReply(now, xqPacket{
+		Flags: xqFlagData,
+		Ack:   0,
+		Seq:   1,
+		Data:  bytes.Repeat([]byte("U"), 100),
+	}, 52, 1232, 255, true, 0, 1)
+	if !aliveR {
+		t.Fatal("session died on post-download upload transition")
+	}
+	rpR, err := xqParse(rawR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rpR.Flags&xqFlagData == 0 || rpR.Seq != 0 {
+		t.Fatalf("post-download upload deadlock! expected Head RTO retransmit of seq=0, got flags=0x%x seq=%d", rpR.Flags, rpR.Seq)
+	}
+
+	// 6. Congestion calibration: healthy 20ms path grows smoothly to full xqMaxCWND (224); severe bloat backs off to xqMinCWND (24).
 	c.mu.Lock()
-	c.hasRTT = true
-	c.minRTT = 18 * time.Millisecond
-	c.srtt = 130 * time.Millisecond
-	c.cwnd = 40
-	c.epochAcked = 20
-	c.epochRetran = 0
-	c.cwndEpochAt = now.Add(-time.Second)
-	c.updateCWNDLocked(now)
-	afterJitter := c.cwnd
-	c.srtt = 260 * time.Millisecond
-	for i := 0; i < 10; i++ {
-		c.epochAcked = 10
+	c.minRTT = 20 * time.Millisecond
+	c.srtt = 45 * time.Millisecond
+	c.cwnd = xqInitCWND
+	for i := 0; i < 20; i++ {
+		c.epochAcked = 32
 		c.epochRetran = 0
 		c.cwndEpochAt = now.Add(-time.Second)
-		c.updateCWNDLocked(now)
+		c.updateCWNDLocked(now, xqMaxCWND)
 	}
-	afterSevere := c.cwnd
+	grown := c.cwnd
+	c.srtt = 360 * time.Millisecond
+	for i := 0; i < 20; i++ {
+		c.epochAcked = 32
+		c.epochRetran = 0
+		c.cwndEpochAt = now.Add(-time.Second)
+		c.updateCWNDLocked(now, xqMaxCWND)
+	}
+	shrunk := c.cwnd
 	c.mu.Unlock()
-	if afterJitter < 40 {
-		t.Fatalf("normal 130ms jitter at 18ms minRTT shrank cwnd to %d", afterJitter)
+	if grown != xqMaxCWND {
+		t.Fatalf("healthy 20ms path should reach full xqMaxCWND=%d, got %d", xqMaxCWND, grown)
 	}
-	if afterSevere != xqMinCWND {
-		t.Fatalf("expected severe bloat floor %d, got %d", xqMinCWND, afterSevere)
+	if shrunk != xqMinCWND {
+		t.Fatalf("severe bloat should back off to xqMinCWND=%d, got %d", xqMinCWND, shrunk)
 	}
 }

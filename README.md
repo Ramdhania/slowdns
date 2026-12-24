@@ -3,9 +3,9 @@
 Server **SlowDNS / DNSTT Multi-Akun & Multi-Server** berbasis Go dengan **3 jalur terisolasi penuh** dalam satu port (`UDP/TCP 53` & `5300`):
 1. **Server Utama (`v4.1-strict`):** App **MaxDNS** (`mx.`) + App **DeemXray & DnsVlessL** (`dx.`, mendukung versi lama `probe 01` & terbaru `probe 02` serta penuh **42 QTYPE**).
 2. **HTTP Custom Standalone (`v4.7` murni):** Relay loopback `127.0.0.1:5353 -> 127.0.0.1:10080` (`hc.`).
-3. **1FTunnel v2 Native (`dns-vless-1ft-bin` `v6.12`):** Server Go native terisolasi di loopback `127.0.0.1:5354 -> 127.0.0.1:10081` (`1ft.`), mendukung penuh **1FTunnel terbaru & lama (`Noise_KK`)**, **ENGINE 2 (`XQ`)** + **ENGINE 1 (`KCP`)**, seluruh **14 QTYPE** (`1FT4`, `1FT3`, `FORCR`, `AMY`, `1FT6`, `1FT5`, `1F`, `1FT2`, `1FT7`–`1FT12`), serta perbaikan upload 0x20/SACK 255-byte.
+3. **1FTunnel Standalone (`dnstt sc-fast22`):** Relay loopback `127.0.0.1:5354 -> 127.0.0.1:10081` (`1ft.`).
 
-Dilengkapi **Bot Telegram Controller (1 Master + Banyak VPS Node)**, **Tukar Peran VPS Master ↔ Node lewat Terminal (`role` / `to-node` / `to-master`)**, **Generator Perintah Node Otomatis**, **Subdomain Pendek (`mx`/`dx`/`hc`/`1ft`) + Host `A` Bebas**, **HTTPS + SHA-256 Pinning + Firewall Whitelist IP Master**, **`My VPS` (`htop` real-time + `vnStat` + 6 Tombol `RAM & CPU` termasuk 3 Preset VPS 2 GB)**, **`Tuning Performa` bebas angka + saran ideal + 3 Profil Kernel Sysctl**, serta **Statistik Permanen**.
+Dilengkapi **Bot Telegram Controller (1 Master + Banyak VPS Node)**, **Generator Perintah Node Otomatis**, **Subdomain Pendek (`mx`/`dx`/`hc`/`1ft`) + Host `A` Bebas**, **HTTPS + SHA-256 Pinning + Firewall Whitelist IP Master**, **`My VPS` (`htop` real-time + `vnStat` + `RAM & CPU` Default/Max CpRm/Custom)**, **`Tuning Performa` bebas angka + saran ideal + 3 Profil Kernel Sysctl**, serta **Statistik Permanen**.
 
 ---
 
@@ -23,8 +23,7 @@ Dilengkapi **Bot Telegram Controller (1 Master + Banyak VPS Node)**, **Tukar Per
   * Koneksi Master ↔ Node dienkripsi **HTTPS (TLS 1.2+ ECDSA)** dengan **SHA-256 Certificate Pinning** dan **Firewall Whitelist otomatis (`iptables` chain `DNS_VLESS_API` + `apiAllowedIps`)** khusus port TCP `8089`.
   * **Kontrol ON/OFF Server di Bot Telegram:** Admin bisa meng-OFF-kan server tertentu di menu `🌐 Kelola Server` (tampil merah `🔴 Server Full` ke user sementara layanan VPN & akun aktif tetap jalan).
 * **Panel Monitoring & Tuning Terpusat (Master & Semua Node):**
-  * **🖥 My VPS:** `htop` real-time, `vnStat` (**Harian / Mingguan / Bulanan / All Trafik**), **`⚡ RAM & CPU`** (**Default** / **⚖️ 5 App (2GB)** / **🎯 HC+1FT (2GB)** / **🔥 HC+1FT Max (2GB)** / **🚀 Max CpRm (4GB)** / **Custom**), dan **`🔌 Restart VPS`**.
-  * **🔄 Tukar Peran VPS Master ↔ Node Kapan Saja:** Ubah VPS Master menjadi Node (`sudo dns-vlessctl to-node <IP_MASTER>`) atau sebaliknya Node menjadi Master (`sudo dns-vlessctl to-master`) dalam 1 perintah tanpa install ulang dan tanpa menghapus akun/domain/SSL.
+  * **🖥 My VPS:** `htop` real-time, `vnStat` (**Harian / Mingguan / Bulanan / All Trafik**), **`⚡ RAM & CPU`** (**Default** / **Max CpRm** untuk 100+ user / **Custom** bebas + saran ideal), dan **`🔌 Restart VPS`**.
   * **🛠 Tuning Performa:** Input angka bebas tanpa plafon + saran ideal untuk **Server Utama** (`v4.1-strict`), **HTTP Custom** (Polos `v4.7` / Custom `-mtu`), **1FTunnel** (`MTU`, `KCP Window`, `Record Queue`, `KCP Interval`, `ACK NoDelay`, `UDP RcvBuf`, `App Lock`, `♻️ Reset Default`), dan **`🧬 Kernel Sysctl`** (Default `Setelan Ideal`: `bbr, fq, 208 KB / 8 MB`).
   * **💾 Backup & Restore + Backup Otomatis:** Manual JSON & jadwal otomatis per jam/hari ke chat Admin.
 
@@ -182,121 +181,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Ramdhania/slowdns/main/serve
 Installer akan otomatis mengecek DNS publik (Opsi A) untuk menyarankan nomor slot kosong berikutnya, menanyakan Host `A` bebas (Enter = `dns`/`dns1`), dan menanyakan IPv4 publik VPS Master (`curl -4 ifconfig.me` di Master).
 
 ### Mengubah VPS Lama Jadi Node / Update Whitelist IP Master
-* **Gabungkan VPS lama sebagai Node (sekaligus mematikan Bot di VPS lama):**
+* **Gabungkan VPS lama sebagai Node:**
   ```bash
   sudo dns-vlessctl update
-  sudo dns-vlessctl to-node <IP_VPS_MASTER>
+  sudo dns-vlessctl node-enable <IP_VPS_MASTER>
   ```
-* **IP VPS Master berubah (tambah IP Master baru ke whitelist firewall `8089`):**
+* **IP VPS Master berubah?**
   ```bash
   sudo dns-vlessctl node-allow <IP_MASTER_BARU>
   ```
-
----
-
-## Panduan 3: Tukar Peran VPS (Master ↔ Node) Kapan Saja Lewat Terminal
-
-Karena VPS Master dan VPS Node terpasang binary dan layanan yang sama persis, Anda bisa **mengubah peran VPS kapan saja sesuka hati** langsung lewat terminal SSH menggunakan `dns-vlessctl` **tanpa install ulang** dan **tanpa menghapus akun VPN, domain, Public Key, tuning, HC, 1FTunnel, maupun SSL**.
-
-### 1. Cek Peran VPS Saat Ini
-
-```bash
-sudo dns-vlessctl role
-```
-
-Perintah ini menampilkan apakah VPS sedang berperan sebagai **MASTER**, **NODE**, atau **HYBRID**, lengkap dengan status `dns-vless-bot`, alamat `apiListen`, status token `bot.json`, dan daftar IP Master pada whitelist firewall port `8089`.
-
----
-
-### 2. Mengubah **Master → Node** (`to-node`)
-
-Gunakan perintah ini jika VPS Master lama ingin dijadikan **VPS Node (Worker)** agar dikelola oleh VPS Master lain:
-
-```bash
-sudo dns-vlessctl to-node <IP_VPS_MASTER_BARU>
-```
-
-*(Jika ingin mengizinkan lebih dari satu IP Master, pisahkan dengan spasi atau koma, contoh: `sudo dns-vlessctl to-node 103.1.2.3 103.4.5.6`.)*
-
-**Apa yang dilakukan otomatis oleh `to-node`:**
-1. Menghentikan dan menonaktifkan (`disable`) `dns-vless-bot.service` — file `/etc/dns-vless-server/bot.json` dan `bot_state.json` **tetap disimpan aman** (tidak dihapus).
-2. Mengubah `apiListen` di `config.json` menjadi `0.0.0.0:8089`, mengaktifkan HTTPS TLS API (`api-tls.crt/key`), dan menyetel `apiAllowedIps` ke IP Master baru.
-3. Menerapkan firewall `iptables` (`dns-vless-node-fw`) agar port TCP `8089` hanya bisa diakses oleh IP Master tersebut.
-4. Me-restart `dns-vless-server` lalu langsung mencetak **1 baris Join Code (`DNSVLESS-NODE:...`)**.
-5. **Langkah terakhir:** Pastikan port **`TCP 8089`** terbuka di firewall panel provider VPS ini, lalu tempel Join Code ke Bot Telegram Master baru (**Panel Admin → `🌐 Kelola Server` → `➕ Tambah Server`**).
-
----
-
-### 3. Mengubah **Node → Master** (`to-master`)
-
-Gunakan perintah ini jika VPS Node ingin diangkat menjadi **VPS Master** yang menjalankan Bot Telegram Controller:
-
-* **Cara 1 — Interaktif (otomatis memakai `bot.json` lama jika sudah ada, atau menanyakan Token & Admin ID jika masih kosong):**
-  ```bash
-  sudo dns-vlessctl to-master
-  ```
-* **Cara 2 — Langsung 1 baris (isi Token Bot & ID Admin sekaligus):**
-  ```bash
-  sudo dns-vlessctl to-master <TOKEN_BOTFATHER> <ID_ADMIN_TELEGRAM>
-  ```
-  *(Contoh multi-admin: `sudo dns-vlessctl to-master 123456:ABCdef... 11111111,22222222`)*
-
-**Apa yang dilakukan otomatis oleh `to-master`:**
-1. Mengembalikan `apiListen` ke lokal `127.0.0.1:8089` serta menghapus `apiTlsCertFile`, `apiTlsKeyFile`, dan `apiAllowedIps`.
-2. Membersihkan rule firewall publik port `8089` (`dns-vless-node-fw`) sehingga API tertutup total dari internet luar.
-3. Menyinkronkan `/etc/dns-vless-server/bot.json` (`apiUrl` dan `apiToken`) dan menyimpan Token Bot + ID Admin.
-4. Me-restart `dns-vless-server` lalu mengaktifkan (`enable --now`) `dns-vless-bot.service`.
-
----
-
-### 4. Tutorial Lengkap: Pindah Posisi Master dari **VPS A → VPS B** (Pakai Token Bot yang Sama)
-
-> **Aturan Wajib Telegram:** 1 Token `@BotFather` **tidak boleh** berjalan di 2 VPS pada waktu bersamaan (Telegram akan menolak dengan error `409 Conflict`). Selalu ubah **VPS Master lama ke Node lebih dulu** sebelum mengaktifkan Bot di VPS Master baru.
-
-1. **Backup data Bot di VPS A (Master lama):**
-   * Buka Bot Telegram → **Panel Admin → `💾 Backup & Restore` → `📤 Backup Sekarang`** → simpan file JSON backup (atau salin langsung `/etc/dns-vless-server/bot_state.json` dari VPS A).
-   * Catat IPv4 publik **VPS B** (jalakan `curl -4 ifconfig.me` di VPS B).
-2. **Ubah VPS A menjadi Node terlebih dahulu (mematikan Bot di VPS A):**
-   ```bash
-   # Jalankan di SSH VPS A
-   sudo dns-vlessctl to-node <IP_VPS_B>
-   ```
-   Salin 1 baris **`DNSVLESS-NODE:...`** yang muncul di layar VPS A, dan pastikan port **`TCP 8089`** terbuka di firewall panel provider VPS A.
-3. **Ubah VPS B menjadi Master baru:**
-   ```bash
-   # Jalankan di SSH VPS B
-   sudo dns-vlessctl to-master <TOKEN_BOTFATHER> <ID_ADMIN_TELEGRAM>
-   ```
-   Cek bot sudah berjalan mulus dengan `sudo dns-vlessctl bot-status` dan `sudo dns-vlessctl role`.
-4. **Pulihkan data Bot & hubungkan VPS A sebagai Node:**
-   * Buka Bot Telegram Anda → kirim perintah `/start` → buka **`💾 Backup & Restore`** untuk *restore* data bot dari langkah 1 *(opsional bila ingin mempertahankan daftar user/riwayat bot)*.
-   * Buka **`🌐 Kelola Server` → `➕ Tambah Server`** → tempel **Join Code VPS A** dari langkah 2.
-5. **Jika punya VPS Node lain (VPS C, VPS D, dst.):**
-   Izinkan IP Master baru (**VPS B**) masuk ke firewall port `8089` masing-masing Node lama:
-   ```bash
-   # Jalankan di SSH VPS C / VPS D
-   sudo dns-vlessctl node-allow <IP_VPS_B>
-   ```
-
-**Data yang 100% AMAN (tidak pernah terhapus saat `to-node` maupun `to-master`):**
-* Seluruh akun VPN (`accounts.json`), statistik permanen (`server_stats.json`), domain & subdomain (`mx`/`dx`/`hc`/`1ft`), Public/Private Key (Noise, HC, 1FTunnel), SSL Let's Encrypt Port 443, setelan Tuning & RAM/CPU, serta file `bot.json` / `bot_state.json`.
-
----
-
-## Panduan 4: Pengaturan RAM & CPU (`My VPS → ⚡ RAM & CPU` & CLI)
-
-Menu **`My VPS → ⚡ RAM & CPU`** menyediakan **6 tombol** (5 preset siap klik + 1 mode Custom bebas) yang otomatis mengatur `GOMEMLIMIT` & `MemoryMax` systemd serta `maxSessions`, `maxStreams`, dan `maxQPS` di `config.json` **tanpa mengganggu HTTP Custom, Kernel Sysctl, maupun kecepatan baseline**.
-
-| Tombol di Bot | Perintah CLI (`dns-vlessctl`) | Server (`GoMem / MemMax`) | 1FT (`GoMem`) | Sesi / Stream / QPS | Target Spek & Kapasitas Aman Harian (`v6.12` / `v6.13`) |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **`🛡️ Default`** | `resources default` | `384 / 512 MB` | `192 MB` | `256` / `2048` / `50k` | VPS 1 GB / ringan (**~60–80 user**): 1FT `25–35`, HC `25–35`, MaxDNS `10–15`, DX `5–10`, Lite `5`. |
-| **`⚖️ 5 App (2GB)`** | `resources bal2g` | `768 / 1024 MB` | `448 MB` | `384` / `4096` / `80k` | Seimbang semua 5 app di **2 vCPU / 2 GB** (**~100–125 user**): 1FT `25–35`, HC `20–30`, MaxDNS `25–35`, DX `15–20`, Lite `10–15`. |
-| **`🎯 HC+1FT (2GB)`** | `resources hc1ft2g` | `704 / 960 MB` | `448 MB` | `320` / `4096` / `80k` | Fokus HC+1FT + 3 app utama tetap lega di **2 GB** (**~115–125 user**): 1FT `35–40`, HC `35–40`, MaxDNS `15`, DX `15`, Lite `15`. |
-| **`🔥 HC+1FT Max (2GB)`** | `resources hc1ftmax2g` | `640 / 896 MB` | `512 MB` | `256` / `4096` / `80k` | Mayoritas penuh HC+1FT di **2 GB** (**~110–130 user**): 1FT `45–60`, HC `45–60`, MaxDNS `10–15`, DX `5–10`, Lite `5`. |
-| **`🚀 Max CpRm`** | `resources max` | `1536 / 2048 MB` | `768 MB` | `512` / `4096` / `80k` | Khusus VPS **4 vCPU / 4 GB** (**~150–250+ user** semua app). **Jangan dipakai di VPS 2 GB!** |
-| **`🎛 Custom`** | — *(via Bot)* | Bebas | Bebas | Bebas | Atur manual semua angka (saran: `GoMem` 40–50% RAM, `MemMax` +25–35%, `1FT` 20–25%). |
-
-> **Catatan:** Menaikkan batas RAM tidak membuat VPS langsung memakan RAM saat sepi (1–20 user tetap irit ~60–150 MB dan kecepatan tetap penuh), serta disarankan menyediakan **Swap `1–2 GB`** di VPS 2 GB sebagai bantalan darurat saat lonjakan trafik serentak.
 
 ---
 
@@ -310,15 +203,12 @@ Menu **`My VPS → ⚡ RAM & CPU`** menyediakan **6 tombol** (5 preset siap klik
 | `sudo dns-vlessctl ssl [--force]` | Pasang / perbarui SSL Let's Encrypt Port 443 sesuai Host `A` aktif |
 | `sudo dns-vlessctl stats` / `stats-reset` | Cek atau reset statistik permanen (`server_stats.json`) |
 | `sudo dns-vlessctl vps` | Cek data JSON real-time `htop` & `vnStat` |
-| `sudo dns-vlessctl resources [default\|bal2g\|hc1ft2g\|hc1ftmax2g\|max]` | Cek atau ubah profil RAM & CPU (termasuk 3 preset VPS 2 GB) |
+| `sudo dns-vlessctl resources [default\|max]` | Cek atau ubah profil RAM & CPU (`default` / `max` CpRm 100+ user) |
 | `sudo dns-vlessctl kernel [default\|ideal\|hard]` | Cek atau ubah profil Kernel Sysctl secara live |
 | `sudo dns-vlessctl tuning` / `tune <preset>` | Cek atau ubah preset live tuning Server Utama (`lowping` / `balanced` / `maxspeed` / `reset`) |
 | `sudo dns-vlessctl hc-status` / `hc-pubkey` | Cek status & Public Key HTTP Custom Relay (`v4.7`) |
 | `sudo dns-vlessctl 1ft-status` / `1ft-pubkey` / `1ft-tuning` | Cek status, Public Key, atau setelan tuning 1FTunnel standalone (`sc-fast22`) |
 | `sudo dns-vlessctl pubkey` | Tampilkan Public Key Server Utama (Noise/MaxDNS) |
-| `sudo dns-vlessctl role` | Cek peran VPS saat ini (`MASTER` / `NODE` / `HYBRID`), status Bot & whitelist API |
-| `sudo dns-vlessctl to-node <ip_master> [ip2...]` | Ubah VPS Master → Node (matikan Bot, aktifkan HTTPS API + firewall `8089`, cetak Join Code) |
-| `sudo dns-vlessctl to-master [token] [admin_ids]` | Ubah VPS Node → Master (tutup port `8089` publik, sinkron `bot.json`, aktifkan Bot Telegram) |
 | `sudo dns-vlessctl join-code` | Cetak 1 baris Join Code HTTPS Node (`DNSVLESS-NODE:...`) |
 | `sudo dns-vlessctl node-enable <ip_master>` / `node-allow <ip>` | Aktifkan mode Node HTTPS atau tambah IP Master ke whitelist firewall `8089` |
 | `sudo dns-vlessctl user-list` / `user-add <nama> <hari> <maxIP> <gb>` | Kelola akun manual lewat CLI |

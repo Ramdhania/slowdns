@@ -25,7 +25,7 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.12.3-native-1ft-e2-xq-antirr-14qtype"
+const version = "0.6.12.4-native-1ft-e2-xq-smooth-14qtype"
 
 const (
 	defaultMaxUDP      = 1232

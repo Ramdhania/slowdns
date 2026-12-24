@@ -35,7 +35,7 @@ const (
 	xqMaxCWND        = 224  // Full speed for normal-RTT paths (>=84ms)
 	xqMaxSpanChunks  = 208  // <=237 KiB at 1232B wireCap: stays safely below Android 256 KiB MaxRecvBuf
 	xqDefaultInitRTO = 300 * time.Millisecond
-	xqMinHeadRTO     = 150 * time.Millisecond
+	xqMinHeadRTO     = 90 * time.Millisecond // Fast head-loss recovery on 20-50ms VPS paths
 	xqMaxHeadRTO     = 2000 * time.Millisecond
 	xqBaseWireCap    = 512 // Exact v6.6 sc-fast22 scSizeAttach starting wire cap
 )
@@ -362,8 +362,9 @@ type xqConn struct {
 	hasMaxDeliv  bool
 	maxDelivSent time.Time
 	maxDelivSeq  uint16
-	lastSendAt   time.Time
-	tailProbed   bool
+	lastSendAt        time.Time
+	lastKeepAliveMore time.Time
+	tailProbed        bool
 
 	// Adaptive concurrency target (paced via FlagMore bit!)
 	cwnd        int
@@ -931,9 +932,20 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			sackReserve = xqMaxSackWithData + 3
 		}
 	}
-	maxData := maxPayload - 5 - sackReserve
+	maxRetransData := maxPayload - 5
+	maxData := maxRetransData - sackReserve
 	if maxData < 1 && maxPayload >= 6 {
-		maxData = maxPayload - 5
+		maxData = maxRetransData
+	}
+	// Cap newly created chunks so every in-flight chunk remains retransmittable
+	// even when the client switches immediately from short download polls (41B QNAME)
+	// to full-length upload queries (255B QNAME) — prevents post-download upload deadlock!
+	safeChunkData := maxData
+	if uploadSafePay := maxRawPayload1FT(qtype, effWire, 255, hasOPT); uploadSafePay > 5 {
+		uploadSafeData := uploadSafePay - 5
+		if uploadSafeData >= 64 && uploadSafeData < safeChunkData {
+			safeChunkData = uploadSafeData
+		}
 	}
 
 	var outSeq uint16
@@ -959,10 +971,13 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				if nextW < xqBaseWireCap {
 					nextW = xqBaseWireCap
 				}
-				c.wireCap = nextW
-				c.capState = xqCapLocked
+				// Only shrink wireCap if the pending head chunk still fits at nextW (avoid self-deadlock).
+				if nextMax := maxRawPayload1FT(qtype, nextW, 45, hasOPT) - 5; len(ch.data) <= nextMax {
+					c.wireCap = nextW
+					c.capState = xqCapLocked
+				}
 			}
-			if len(ch.data) <= maxData {
+			if len(ch.data) <= maxRetransData {
 				ch.sentAt = now
 				ch.sends++
 				ch.queued = false
@@ -994,7 +1009,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			if ch == nil || ch.delivered || !ch.queued {
 				continue
 			}
-			if chosen == nil && len(ch.data) <= maxData && now.Sub(ch.sentAt) >= rackThresh {
+			if chosen == nil && len(ch.data) <= maxRetransData && now.Sub(ch.sentAt) >= rackThresh {
 				rackEligible := c.hasMaxDeliv &&
 					(ch.sentAt.Before(c.maxDelivSent) ||
 						(ch.sentAt.Equal(c.maxDelivSent) && int16(seq-c.maxDelivSeq) < 0))
@@ -1108,8 +1123,8 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			}
 		}
 
-		if !startedProbe && maxData >= 1 {
-			chunkData := c.sendBuf.Take(maxData)
+		if !startedProbe && safeChunkData >= 1 {
+			chunkData := c.sendBuf.Take(safeChunkData)
 			seq := c.sndNext
 			c.sndNext++
 			c.inFlightCnt++
@@ -1139,7 +1154,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			if ch == nil || ch.delivered {
 				continue
 			}
-			if len(ch.data) <= maxData {
+			if len(ch.data) <= maxRetransData {
 				c.tailProbed = true
 				ch.sentAt = now
 				ch.sends++
@@ -1150,6 +1165,26 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				outSeq, outData, hasData = seq, ch.data, true
 			}
 			break
+		}
+	}
+
+	// Paced poll keep-alive when cwnd/span-limited with pending work:
+	// Prevents the client from draining its poll pipeline to 0 and entering
+	// 200ms-1s idle backoff sleep (the download "stop-and-resume" stall).
+	if !hasData && !wantMore && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0 || c.inFlightCnt > 0) {
+		keepGap := 15 * time.Millisecond
+		if c.hasRTT && c.minRTT > 0 {
+			keepGap = c.minRTT / 4
+			if keepGap < 8*time.Millisecond {
+				keepGap = 8 * time.Millisecond
+			}
+			if keepGap > 25*time.Millisecond {
+				keepGap = 25 * time.Millisecond
+			}
+		}
+		if c.lastKeepAliveMore.IsZero() || now.Sub(c.lastKeepAliveMore) >= keepGap {
+			wantMore = true
+			c.lastKeepAliveMore = now
 		}
 	}
 

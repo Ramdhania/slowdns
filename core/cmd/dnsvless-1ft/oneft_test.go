@@ -698,3 +698,78 @@ func TestXQRRLAdaptiveCWNDLimit(t *testing.T) {
 		t.Fatalf("expected 100ms full cwnd=%d, got %d", xqMaxCWND, normRTTCap)
 	}
 }
+
+func TestXQPostDownloadUploadNoDeadlockAndKeepAliveMore(t *testing.T) {
+	id := turbotunnel.ClientID{31, 32, 33, 34, 35, 36, 37, 38}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c.Close()
+
+	// Lock wireCap=1232 (post-download steady state) and enqueue downstream data.
+	c.mu.Lock()
+	c.wireCap = 1232
+	c.capState = xqCapLocked
+	c.hasRTT = true
+	c.minRTT = 20 * time.Millisecond
+	c.srtt = 35 * time.Millisecond
+	c.rttvar = 8 * time.Millisecond
+	c.mu.Unlock()
+	if _, err := c.Write(bytes.Repeat([]byte("X"), 256*1024)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Download phase: send full cwnd (24) chunks on short 41B empty polls.
+	now := time.Now()
+	for i := 0; i < xqInitCWND; i++ {
+		now = now.Add(time.Millisecond)
+		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(i + 1), Ack: 0}, 52, 1232, 41, true, 0)
+		if !alive {
+			t.Fatal("session died during download")
+		}
+		rp, err := xqParse(raw)
+		if err != nil || rp.Flags&xqFlagData == 0 {
+			t.Fatalf("step %d: expected download DATA chunk, err=%v flags=%x", i, err, rp.Flags)
+		}
+		// Chunk must fit inside a worst-case 255B upload query!
+		maxUploadRetrans := maxRawPayload1FT(52, 1232, 255, true) - 5
+		if len(rp.Data) > maxUploadRetrans {
+			t.Fatalf("download chunk len=%d exceeds 255B upload query retrans limit=%d", len(rp.Data), maxUploadRetrans)
+		}
+	}
+
+	// 2. While cwnd-limited (inFlightCnt == 24), paced keep-alive FlagMore must fire every ~8ms so client never stalls.
+	moreSeen := 0
+	for i := 0; i < 4; i++ {
+		now = now.Add(10 * time.Millisecond)
+		raw, _, _ := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(100 + i), Ack: 0}, 52, 1232, 41, true, 0)
+		rp, err := xqParse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rp.Flags&xqFlagData == 0 && rp.Flags&xqFlagMore != 0 {
+			moreSeen++
+		}
+	}
+	if moreSeen < 3 {
+		t.Fatalf("expected paced keep-alive FlagMore while cwnd-limited, got only %d/4", moreSeen)
+	}
+
+	// 3. Switch immediately to UPLOAD phase (255B QNAME + OOO SACK) while chunk 0 (sndUna) is lost!
+	// After headRTO (90ms), chunk 0 MUST be retransmitted directly on a full 255B upload query (zero deadlock!).
+	now = now.Add(120 * time.Millisecond)
+	raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{
+		Flags: xqFlagData,
+		Ack:   0,
+		Seq:   1, // OOO upload chunk -> activates c.oooCount > 0
+		Data:  bytes.Repeat([]byte("U"), 100),
+	}, 52, 1232, 255, true, 0)
+	if !alive {
+		t.Fatal("session died on upload transition")
+	}
+	rp, err := xqParse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rp.Flags&xqFlagData == 0 || rp.Seq != 0 {
+		t.Fatalf("post-download upload deadlock! expected Head RTO retransmit of seq=0 on 255B upload query, got flags=%x seq=%d", rp.Flags, rp.Seq)
+	}
+}

@@ -140,50 +140,26 @@ func TestAll14QTypesRoundTrip(t *testing.T) {
 
 func TestDupQueryCache(t *testing.T) {
 	c := newDupQueryCache()
-	q1Name, err := dns.ParseName("AbCdEf.0.1ft.example.com")
+	qname, err := dns.ParseName("AbCdEf.0.1ft.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	q1 := dns.Message{
-		ID:       0x1111,
-		Flags:    0x0100,
-		Question: []dns.Question{{Name: q1Name, Type: 61, Class: 1}},
-	}
-	ans := encode1FTAnswers(q1Name, 61, []byte("cached-payload"))
-	wire, err := build1FTDNSResponse(&q1, ans, dns.RcodeNoError, true, 1232)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wire := make([]byte, 32)
+	binary.BigEndian.PutUint16(wire[:2], 0x1111)
+	wire[2] = 0x85
 	now := time.Now().UnixNano()
-	c.Store(61, q1Name, wire, now)
+	c.Store(61, qname, wire, now)
 
-	// Resolver retries with 0x20-randomized case AND RD=0:
-	q2Name, _ := dns.ParseName("aBcDeF.0.1FT.ExAmPlE.cOm")
-	q2 := dns.Message{
-		ID:       0x9999,
-		Flags:    0x0000,
-		Question: []dns.Question{{Name: q2Name, Type: 61, Class: 1}},
-	}
-	q2Raw, err := q2.WireFormat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := c.Lookup(61, q2Name, 0x9999, 0x0000, q2Raw, now+int64(500*time.Millisecond))
+	qnameLower, _ := dns.ParseName("abcdef.0.1ft.example.com")
+	got, ok := c.Lookup(61, qnameLower, 0x9999, now+int64(500*time.Millisecond))
 	if !ok {
-		t.Fatal("expected cache hit for 0x20-randomized QNAME")
+		t.Fatal("expected cache hit for case-insensitive QNAME")
 	}
-	respMsg, err := dns.MessageFromWireFormat(got)
-	if err != nil {
-		t.Fatalf("parse cached resp: %v", err)
+	if binary.BigEndian.Uint16(got[:2]) != 0x9999 || got[2] != 0x85 {
+		t.Fatalf("unexpected cached wire header: %x", got[:4])
 	}
-	if respMsg.ID != 0x9999 || respMsg.Flags&0x0100 != 0 {
-		t.Fatalf("expected ID=0x9999 RD=0, got ID=0x%x flags=0x%x", respMsg.ID, respMsg.Flags)
-	}
-	if respMsg.Question[0].Name.String() != q2Name.String() {
-		t.Fatalf("0x20 case mismatch: got %q want %q", respMsg.Question[0].Name.String(), q2Name.String())
-	}
-	if _, ok := c.Lookup(61, q2Name, 0x2222, 0x0000, q2Raw, now+int64(2*time.Second)); ok {
-		t.Fatal("expected expired entry miss after 2s")
+	if _, ok := c.Lookup(61, qnameLower, 0x2222, now+int64(4*time.Second)); ok {
+		t.Fatal("expected expired entry miss after 4s")
 	}
 }
 
@@ -513,51 +489,5 @@ func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
 		if got[off] != byte(seq>>8) || got[off+1] != byte(seq&0xff) || got[off+2] != 'U' || got[off+3] != 'P' {
 			t.Fatalf("data mismatch at seq=%d: %x", seq, got[off:off+4])
 		}
-	}
-}
-
-func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
-	// Simulate 300-chunk burst drop (seq 0..299 lost, seq 300..310 received) during upload:
-	// Server MUST still emit FlagSack covering 1..310 (including all-zero bytes for 1..299!)
-	// so client xq.Sender.OnAck immediately fast-retransmits all missing chunks!
-	id := turbotunnel.ClientID{7, 7, 7, 7, 1, 2, 3, 4}
-	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
-	defer c.Close()
-
-	// Lock wireCap=1232 as in active upload session
-	c.mu.Lock()
-	c.wireCap = 1232
-	c.capState = xqCapLocked
-	c.mu.Unlock()
-
-	now := time.Now()
-	var lastReply []byte
-	for seq := uint16(300); seq <= 310; seq++ {
-		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{
-			Flags: xqFlagData | xqFlagNonce,
-			Nonce: seq,
-			Ack:   0,
-			Seq:   seq,
-			Data:  []byte("UP-BURST"),
-		}, 52, 1232, 240, true, 0)
-		if !alive {
-			t.Fatal("session died")
-		}
-		lastReply = raw
-	}
-	rp, err := xqParse(lastReply)
-	if err != nil {
-		t.Fatalf("xqParse failed: %v", err)
-	}
-	if rp.Flags&xqFlagSack == 0 || rp.Ack != 0 || rp.SackBase != 1 {
-		t.Fatalf("expected full SACK base=1 for 300-chunk burst gap, got %+v", rp)
-	}
-	// Full 255B upload-only SACK covers all 310 bits (39 bytes) in ONE reply!
-	if len(rp.SackBitmap) < 39 {
-		t.Fatalf("expected >=39 bytes SACK bitmap covering seq 1..310, got %d bytes", len(rp.SackBitmap))
-	}
-	// seq 300 is offset 299 from base=1 -> byte 37, bit 3 must be 1; byte 0 (seq 1..8) must be 0!
-	if rp.SackBitmap[0] != 0 || (rp.SackBitmap[299/8]&(1<<uint(299%8))) == 0 {
-		t.Fatalf("unexpected SACK bitmap bits: byte0=0x%02x byte37=0x%02x", rp.SackBitmap[0], rp.SackBitmap[37])
 	}
 }

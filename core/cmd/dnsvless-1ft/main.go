@@ -25,7 +25,7 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.12-native-1ft-e2-xq-uploadfix-14qtype"
+const version = "0.6.11-native-1ft-e2-xq-stable-14qtype"
 
 const (
 	defaultMaxUDP      = 1232
@@ -362,7 +362,7 @@ func (s *ftServer) handleUDPQuery(raw []byte, clientAddr *net.UDPAddr, queuedJob
 
 	// Exact v6.6 sc-fast22 duplicate query replay ("salinan query dijawab sama: true"):
 	nowNano := time.Now().UnixNano()
-	if cached, hit := s.dupCache.Lookup(q.Type, q.Name, query.ID, query.Flags, raw, nowNano); hit {
+	if cached, hit := s.dupCache.Lookup(q.Type, q.Name, query.ID, nowNano); hit {
 		_, _ = s.udpConn.WriteToUDP(cached, clientAddr)
 		return
 	}

@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	ftRelayPendingSize = 65536
+	ftRelayPendingSize = 8192
 	ftRelayPendingMask = ftRelayPendingSize - 1
-	ftRelayLockShards  = 64
-	ftRelayQueueSize   = 16384
+	ftRelayQueueSize   = 4096
 	ftRelayPendingTTL  = 4 * time.Second
 
 	DefaultFTMTU           = 1232
@@ -69,7 +68,7 @@ type ftRelay struct {
 	drops   atomic.Int64
 	limited atomic.Int64
 
-	mu    [ftRelayLockShards]sync.Mutex
+	mu    sync.Mutex
 	slots [ftRelayPendingSize]ftRelayPending
 }
 
@@ -164,17 +163,15 @@ func (r *ftRelay) Enqueue(pkt []byte, clientAddr net.Addr, replySock *net.UDPCon
 }
 
 func (r *ftRelay) Start(ctx context.Context, wg *sync.WaitGroup) {
-	wg.Add(4)
-	for i := 0; i < 2; i++ {
-		go func() {
-			defer wg.Done()
-			r.sendLoop(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			r.recvLoop(ctx)
-		}()
-	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r.sendLoop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		r.recvLoop(ctx)
+	}()
 }
 
 func (r *ftRelay) sendLoop(ctx context.Context) {
@@ -189,8 +186,7 @@ func (r *ftRelay) sendLoop(ctx context.Context) {
 			origID := binary.BigEndian.Uint16(job.data[:2])
 			relayID := uint16(r.nextID.Add(1))
 			slot := int(relayID & ftRelayPendingMask)
-			shard := slot & (ftRelayLockShards - 1)
-			r.mu[shard].Lock()
+			r.mu.Lock()
 			r.slots[slot] = ftRelayPending{
 				relayID:    relayID,
 				origID:     origID,
@@ -199,7 +195,7 @@ func (r *ftRelay) sendLoop(ctx context.Context) {
 				expires:    time.Now().Add(ftRelayPendingTTL).UnixNano(),
 				active:     true,
 			}
-			r.mu[shard].Unlock()
+			r.mu.Unlock()
 			binary.BigEndian.PutUint16(job.data[:2], relayID)
 			if _, err := r.sock.WriteToUDP(job.data, r.target); err != nil {
 				r.drops.Add(1)
@@ -224,16 +220,15 @@ func (r *ftRelay) recvLoop(ctx context.Context) {
 		}
 		relayID := binary.BigEndian.Uint16(buf[:2])
 		slot := int(relayID & ftRelayPendingMask)
-		shard := slot & (ftRelayLockShards - 1)
 		now := time.Now().UnixNano()
-		r.mu[shard].Lock()
+		r.mu.Lock()
 		p := r.slots[slot]
 		if p.active && p.relayID == relayID {
 			r.slots[slot] = ftRelayPending{}
 		} else {
 			p.active = false
 		}
-		r.mu[shard].Unlock()
+		r.mu.Unlock()
 		if !p.active || now > p.expires || p.replySock == nil || p.clientAddr == nil {
 			continue
 		}

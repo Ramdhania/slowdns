@@ -11,16 +11,15 @@ import (
 const (
 	dupShardCount = 32
 	dupShardCap   = 256 // 32 * 256 = 8192 cached queries
-	dupEntryTTL   = 1500 * time.Millisecond
+	dupEntryTTL   = 3 * time.Second
 )
 
 type dupEntry struct {
-	keyHash      uint64
-	qtype        uint16
-	qname        string
-	qnameWireLen int
-	wire         []byte
-	expNano      int64
+	keyHash uint64
+	qtype   uint16
+	qname   string
+	wire    []byte
+	expNano int64
 }
 
 type dupShard struct {
@@ -31,8 +30,8 @@ type dupShard struct {
 }
 
 // dupQueryCache caches recent DNS responses keyed by (QTYPE, lowercase QNAME)
-// so resolver retries receive the exact same answer while strictly preserving
-// the incoming query's 2-byte DNS ID, RD flag bit, AND exact 0x20 QNAME casing.
+// so resolver retries receive the exact same answer (with updated 2-byte DNS ID)
+// without consuming a new tunnel chunk, matching v6.6 sc-fast22 scDupTable.
 type dupQueryCache struct {
 	shards [dupShardCount]dupShard
 	hits   atomic.Int64
@@ -46,12 +45,10 @@ func newDupQueryCache() *dupQueryCache {
 	return c
 }
 
-func makeDupKey(qtype uint16, name dns.Name) (string, uint64, int) {
+func makeDupKey(qtype uint16, name dns.Name) (string, uint64) {
 	total := 2
-	qnameWireLen := 1 // root 0x00
 	for _, lbl := range name {
 		total += 1 + len(lbl)
-		qnameWireLen += 1 + len(lbl)
 	}
 	buf := make([]byte, total)
 	binary.BigEndian.PutUint16(buf[:2], qtype)
@@ -76,16 +73,14 @@ func makeDupKey(qtype uint16, name dns.Name) (string, uint64, int) {
 			off++
 		}
 	}
-	return string(buf), h, qnameWireLen
+	return string(buf), h
 }
 
-// Lookup returns a cached wire response updated with the incoming query's exact
-// DNS ID, RD flag (bit 8), and 0x20-randomized Question QNAME bytes.
-func (c *dupQueryCache) Lookup(qtype uint16, name dns.Name, queryID, queryFlags uint16, rawQuery []byte, nowNano int64) ([]byte, bool) {
+func (c *dupQueryCache) Lookup(qtype uint16, name dns.Name, queryID uint16, nowNano int64) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
-	key, h, qnameWireLen := makeDupKey(qtype, name)
+	key, h := makeDupKey(qtype, name)
 	sh := &c.shards[h&(dupShardCount-1)]
 	sh.mu.Lock()
 	idx, ok := sh.byKey[key]
@@ -94,7 +89,7 @@ func (c *dupQueryCache) Lookup(qtype uint16, name dns.Name, queryID, queryFlags 
 		return nil, false
 	}
 	ent := &sh.ring[idx]
-	if ent.expNano < nowNano || ent.qname != key || len(ent.wire) < 12+qnameWireLen || ent.qnameWireLen != qnameWireLen {
+	if ent.expNano < nowNano || ent.qname != key || len(ent.wire) < 12 {
 		delete(sh.byKey, key)
 		sh.mu.Unlock()
 		return nil, false
@@ -103,16 +98,7 @@ func (c *dupQueryCache) Lookup(qtype uint16, name dns.Name, queryID, queryFlags 
 	copy(out, ent.wire)
 	sh.mu.Unlock()
 
-	// Update DNS ID, sync RD bit (0x0100), and copy exact incoming 0x20 QNAME bytes!
-	// Because Answer RRs use compression pointer 0xc00c -> offset 12, this fixes BOTH
-	// Question and Answer name casing in one copy.
 	binary.BigEndian.PutUint16(out[:2], queryID)
-	flags := binary.BigEndian.Uint16(out[2:4])
-	flags = (flags &^ 0x0100) | (queryFlags & 0x0100)
-	binary.BigEndian.PutUint16(out[2:4], flags)
-	if len(rawQuery) >= 12+qnameWireLen {
-		copy(out[12:12+qnameWireLen], rawQuery[12:12+qnameWireLen])
-	}
 	c.hits.Add(1)
 	return out, true
 }
@@ -121,10 +107,7 @@ func (c *dupQueryCache) Store(qtype uint16, name dns.Name, wire []byte, nowNano 
 	if c == nil || len(wire) < 12 {
 		return
 	}
-	key, h, qnameWireLen := makeDupKey(qtype, name)
-	if len(wire) < 12+qnameWireLen {
-		return
-	}
+	key, h := makeDupKey(qtype, name)
 	cp := make([]byte, len(wire))
 	copy(cp, wire)
 	exp := nowNano + int64(dupEntryTTL)
@@ -133,7 +116,6 @@ func (c *dupQueryCache) Store(qtype uint16, name dns.Name, wire []byte, nowNano 
 	sh.mu.Lock()
 	if idx, exists := sh.byKey[key]; exists {
 		sh.ring[idx].wire = cp
-		sh.ring[idx].qnameWireLen = qnameWireLen
 		sh.ring[idx].expNano = exp
 		sh.mu.Unlock()
 		return
@@ -147,12 +129,11 @@ func (c *dupQueryCache) Store(qtype uint16, name dns.Name, wire []byte, nowNano 
 		}
 	}
 	sh.ring[slot] = dupEntry{
-		keyHash:      h,
-		qtype:        qtype,
-		qname:        key,
-		qnameWireLen: qnameWireLen,
-		wire:         cp,
-		expNano:      exp,
+		keyHash: h,
+		qtype:   qtype,
+		qname:   key,
+		wire:    cp,
+		expNano: exp,
 	}
 	sh.byKey[key] = slot
 	sh.mu.Unlock()

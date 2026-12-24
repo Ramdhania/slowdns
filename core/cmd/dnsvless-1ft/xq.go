@@ -23,9 +23,8 @@ const (
 	xqMaxRecvBuffer   = 4 * 1024 * 1024
 	xqRcvRingSize     = 4096 // Power-of-2 ring matching libdnstt.so (SC_XQ_WINDOW=2048 -> RingSize=4096)
 	xqRcvRingMask     = xqRcvRingSize - 1
-	xqRcvBitmapBytes     = xqRcvRingSize / 8 // 512 bytes
-	xqMaxSackWithData    = 32                // 256 bits when piggybacking on downstream DATA
-	xqMaxSackUploadOnly  = 255               // Full 2040-bit SACK (covers entire SC_XQ_WINDOW=2048 in 1 reply!)
+	xqRcvBitmapBytes  = xqRcvRingSize / 8 // 512 bytes
+	xqMaxSackBytes    = 32                // 256 bits per rotating SACK reply (keeps upload ACKs compact)
 
 	xqInitCWND       = 24
 	xqMinCWND        = 12
@@ -810,8 +809,8 @@ func (c *xqConn) buildSackLocked(maxBytes int) (uint16, []byte) {
 	if c.oooCount == 0 || maxBytes <= 0 {
 		return 0, nil
 	}
-	if maxBytes > xqMaxSackUploadOnly {
-		maxBytes = xqMaxSackUploadOnly
+	if maxBytes > xqMaxSackBytes {
+		maxBytes = xqMaxSackBytes
 	}
 	span := int(int16(c.oooMaxSeq - c.rcvNext))
 	if span <= 0 {
@@ -848,12 +847,14 @@ func (c *xqConn) buildSackLocked(maxBytes int) (uint16, []byte) {
 		bm[i] = lo | hi
 		byteIdx = nextIdx
 	}
-	// Exact libdnstt.so xq.(*Receiver).AppendSack behavior:
-	// Mask unused high bits in the final byte, and NEVER strip or drop zero bytes!
-	// Every 0-bit inside [start..start+nBytes*8) explicitly triggers client RACK fast-retransmit
-	// during upload burst losses.
 	if remBits := bitsNeeded & 7; remBits > 0 && bitsNeeded < nBytes*8 {
 		bm[nBytes-1] &= byte((1 << uint(remBits)) - 1)
+	}
+	for len(bm) > 1 && bm[len(bm)-1] == 0 {
+		bm = bm[:len(bm)-1]
+	}
+	if len(bm) == 1 && bm[0] == 0 {
+		return 0, nil
 	}
 	return start, bm
 }
@@ -898,8 +899,8 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 		if sackReserve < 6 {
 			sackReserve = 6
 		}
-		if sackReserve > xqMaxSackWithData+3 {
-			sackReserve = xqMaxSackWithData + 3
+		if sackReserve > xqMaxSackBytes+3 {
+			sackReserve = xqMaxSackBytes + 3
 		}
 	}
 	maxData := maxPayload - 5 - sackReserve
@@ -1128,15 +1129,10 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 
 	if c.oooCount > 0 {
 		used := 3
-		sackCap := xqMaxSackUploadOnly
 		if pkt.Flags&xqFlagData != 0 {
 			used += 2 + len(pkt.Data)
-			sackCap = xqMaxSackWithData
 		}
 		remForSack := maxPayload - used - 3
-		if remForSack > sackCap {
-			remForSack = sackCap
-		}
 		if remForSack > 0 {
 			if base, bm := c.buildSackLocked(remForSack); len(bm) > 0 {
 				pkt.Flags |= xqFlagSack

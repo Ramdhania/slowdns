@@ -362,7 +362,7 @@ func TestXQUpwardWireProbe512And1232(t *testing.T) {
 	var wantSeq uint16
 	for step := 0; step < 60; step++ {
 		now = now.Add(220 * time.Millisecond)
-		raw, wlim, alive := c512.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: wantSeq}, 61, 1232, 45, true, 0)
+		raw, wlim, alive := c512.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: wantSeq}, 61, 1232, 45, true, 0, 1)
 		if !alive {
 			t.Fatal("session died on 512B resolver")
 		}
@@ -403,7 +403,7 @@ func TestXQUpwardWireProbe512And1232(t *testing.T) {
 	t2 := time.Now()
 	for step := 0; step < 30; step++ {
 		t2 = t2.Add(40 * time.Millisecond)
-		raw, _, alive := c1232.onPacketAndBuildReply(t2, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: seq1232}, 61, 1232, 45, true, 0)
+		raw, _, alive := c1232.onPacketAndBuildReply(t2, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: seq1232}, 61, 1232, 45, true, 0, 1)
 		if !alive {
 			t.Fatal("session died on 1232B resolver")
 		}
@@ -463,7 +463,7 @@ func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  payload,
-		}, 44, 1232, 240, true, 0)
+		}, 44, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatalf("session died at upload seq=%d", seq)
 		}
@@ -492,7 +492,7 @@ func TestXQByteQueueAndHighConcurrencyUploadRing(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  payload,
-		}, 44, 1232, 240, true, 0)
+		}, 44, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatalf("died filling gap seq=%d", seq)
 		}
@@ -539,7 +539,7 @@ func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
 			Ack:   0,
 			Seq:   seq,
 			Data:  []byte("UP-BURST"),
-		}, 52, 1232, 240, true, 0)
+		}, 52, 1232, 240, true, 0, 1)
 		if !alive {
 			t.Fatal("session died")
 		}
@@ -559,5 +559,95 @@ func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
 	// seq 300 is offset 299 from base=1 -> byte 37, bit 3 must be 1; byte 0 (seq 1..8) must be 0!
 	if rp.SackBitmap[0] != 0 || (rp.SackBitmap[299/8]&(1<<uint(299%8))) == 0 {
 		t.Fatalf("unexpected SACK bitmap bits: byte0=0x%02x byte37=0x%02x", rp.SackBitmap[0], rp.SackBitmap[37])
+	}
+}
+
+func TestXQ100UsersFairCWNDAutoShrinkAndCloseCleanup(t *testing.T) {
+	// 1. Fair CWND must have ZERO impact for 1..20 active users and scale smoothly for 100+ users.
+	for _, n := range []int{0, 1, 5, 10, 20} {
+		if got := fairCWNDLimit(n); got != xqMaxCWND {
+			t.Fatalf("fairCWNDLimit(%d)=%d want full %d", n, got, xqMaxCWND)
+		}
+	}
+	if got := fairCWNDLimit(100); got != 44 {
+		t.Fatalf("fairCWNDLimit(100)=%d want 44", got)
+	}
+	if got := fairCWNDLimit(250); got != xqFairMinCWND {
+		t.Fatalf("fairCWNDLimit(250)=%d want floor %d", got, xqFairMinCWND)
+	}
+
+	// 2. Circular ring buffer stays warm during active drain (zero hot-path churn)
+	//    and shrinks back to xqInitBufCap ONLY when idle >= 5s.
+	q := newXQByteQueue(xqInitBufCap, xqMaxSendBuffer)
+	big := bytes.Repeat([]byte("M"), 512*1024)
+	if n := q.Write(big); n != len(big) {
+		t.Fatalf("write=%d want=%d", n, len(big))
+	}
+	if len(q.buf) < 512*1024 {
+		t.Fatalf("expected buffer growth >=512KiB, got %d", len(q.buf))
+	}
+	out := make([]byte, len(big))
+	if n := q.Read(out); n != len(big) || !bytes.Equal(out, big) {
+		t.Fatalf("read mismatch: n=%d", n)
+	}
+	if len(q.buf) < 512*1024 {
+		t.Fatalf("buffer shrank prematurely on active drain: got %d", len(q.buf))
+	}
+	if !q.ShrinkIfEmpty(xqShrinkBufThresh, xqInitBufCap) || len(q.buf) != xqInitBufCap {
+		t.Fatalf("expected idle ShrinkIfEmpty to %d, got %d", xqInitBufCap, len(q.buf))
+	}
+
+	// 2b. Verify idle-gated maybeShrinkBuffers on xqConn & dupCache.PurgeExpired.
+	idS := turbotunnel.ClientID{1, 2, 3, 4, 5, 6, 7, 8}
+	cs := newXQConn(idS, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer cs.Close()
+	cs.mu.Lock()
+	cs.sendBuf.Write(bytes.Repeat([]byte("S"), 128*1024))
+	cs.sendBuf.Read(make([]byte, 128*1024))
+	cs.lastSendAt = time.Now()
+	cs.mu.Unlock()
+	cs.maybeShrinkBuffers(time.Now().Add(2 * time.Second))
+	cs.mu.Lock()
+	if len(cs.sendBuf.buf) < 128*1024 {
+		cs.mu.Unlock()
+		t.Fatalf("maybeShrinkBuffers shrank too early at 2s")
+	}
+	cs.mu.Unlock()
+	cs.maybeShrinkBuffers(time.Now().Add(6 * time.Second))
+	cs.mu.Lock()
+	if len(cs.sendBuf.buf) != xqInitBufCap {
+		gotLen := len(cs.sendBuf.buf)
+		cs.mu.Unlock()
+		t.Fatalf("expected maybeShrinkBuffers to shrink at 6s, got %d", gotLen)
+	}
+	cs.mu.Unlock()
+	dc := newDupQueryCache()
+	qn, _ := dns.ParseName("purge.0.1ft.example.com")
+	tBase := time.Now().UnixNano()
+	dc.Store(61, qn, make([]byte, 64), tBase)
+	dc.PurgeExpired(tBase + int64(2*time.Second))
+	if _, ok := dc.Lookup(61, qn, 1, 0, make([]byte, 64), tBase+int64(2*time.Second)); ok {
+		t.Fatal("expected expired entry purged")
+	}
+
+	// 3. Close() releases buffers/maps immediately and subsequent calls remain nil-safe.
+	id := turbotunnel.ClientID{10, 20, 30, 40, 50, 60, 70, 80}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	if _, err := c.Write(bytes.Repeat([]byte("Z"), 128*1024)); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if st := c.stats(); st.sendBufLen != 0 || st.inFlight != 0 {
+		t.Fatalf("expected zeroed stats after Close(), got %+v", st)
+	}
+	reply, _, alive := c.onPacketAndBuildReply(time.Now(), xqPacket{Flags: xqFlagNonce, Nonce: 1}, 61, 1232, 45, true, 0, 100)
+	if alive || len(reply) == 0 || reply[0]&xqFlagReset == 0 {
+		t.Fatalf("expected reset reply on closed conn, got alive=%v reply=%x", alive, reply)
+	}
+	if _, err := c.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected ErrClosed on Write after Close, got %v", err)
+	}
+	if n, err := c.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF on Read after Close, got n=%d err=%v", n, err)
 	}
 }

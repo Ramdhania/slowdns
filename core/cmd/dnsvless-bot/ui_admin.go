@@ -626,9 +626,15 @@ func (b *Bot) showAdminMyVPS(chatID, msgID int64, adminID int64) {
 func formatResourceProfileBadge(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "default":
-		return "🛡️ <b>Default</b> <i>(Standar v6.4 • VPS 1–2 GB)</i>"
+		return "🛡️ <b>Default</b> <i>(Standar • VPS 1–2 GB)</i>"
+	case "bal2g":
+		return "⚖️ <b>5 App (2GB)</b> <i>(Seimbang 5 App • VPS 2 vCPU / 2 GB)</i>"
+	case "hc1ft2g":
+		return "🎯 <b>HC+1FT (2GB)</b> <i>(HC+1FT + 3x15 App Utama • VPS 2 GB)</i>"
+	case "hc1ftmax2g":
+		return "🔥 <b>HC+1FT Max (2GB)</b> <i>(Fokus Penuh HC+1FT • VPS 2 GB)</i>"
 	case "max":
-		return "🚀 <b>Max CpRm</b> <i>(100+ User • VPS 4 vCPU / 4 GB)</i>"
+		return "🚀 <b>Max CpRm</b> <i>(150–250+ User • VPS 4 vCPU / 4 GB)</i>"
 	default:
 		return "🎛 <b>Custom</b> <i>(Diatur bebas oleh Admin)</i>"
 	}
@@ -665,11 +671,20 @@ func (b *Bot) showAdminVPSResources(chatID, msgID int64, adminID int64, notice s
 
 	r := resp.Resources
 	defBtn := "🛡️ Default"
+	bal2gBtn := "⚖️ 5 App (2GB)"
+	hc1ft2gBtn := "🎯 HC+1FT (2GB)"
+	hc1ftMax2gBtn := "🔥 HC+1FT Max (2GB)"
 	maxBtn := "🚀 Max CpRm"
 	custBtn := "🎛 Custom"
 	switch strings.ToLower(strings.TrimSpace(r.Profile)) {
 	case "default":
 		defBtn = "✅ Default"
+	case "bal2g":
+		bal2gBtn = "✅ 5 App (2GB)"
+	case "hc1ft2g":
+		hc1ft2gBtn = "✅ HC+1FT (2GB)"
+	case "hc1ftmax2g":
+		hc1ftMax2gBtn = "✅ HC+1FT Max (2GB)"
 	case "max":
 		maxBtn = "✅ Max CpRm"
 	default:
@@ -700,12 +715,20 @@ func (b *Bot) showAdminVPSResources(chatID, msgID int64, adminID int64, notice s
 			"• 🔀 Max Streams / Jalur : <b>%d</b>\n"+
 			"• ⚡ Max QPS / Jalur : <b>%d</b>\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"💡 <b>Saran Setingan Ideal:</b>\n"+
-			"• 🛡️ <b>Default</b> (VPS 1–2 vCPU / 1–2 GB RAM, ≤70 user): Server <code>384/512 MB</code>, 1FT <code>192 MB</code>, <code>256</code> sesi, <code>2048</code> stream, <code>50000</code> QPS.\n"+
-			"• 🚀 <b>Max CpRm</b> (VPS 4 vCPU / 4 GB RAM, 100+ user): Server <code>1536/2048 MB</code>, 1FT <code>768 MB</code>, <code>512</code> sesi, <code>4096</code> stream, <code>80000</code> QPS.\n"+
-			"• 🎛 <b>Custom</b> (VPS 8 GB+ / bebas): Saran <code>GOMEMLIMIT</code> = 40–50%% total RAM VPS, <code>MemoryMax</code> = GOMEMLIMIT + 25–35%% (atau <code>0</code> = Unlimited), <code>1FT</code> = 15–20%% total RAM.\n"+
+			"💡 <b>Fungsi &amp; Kapasitas Aman Tiap Tombol (Harian):</b>\n"+
+			"• 🛡️ <b>Default</b> <code>384/512/192 MB</code> (256 sesi, 2048 str, 50k QPS)\n"+
+			"  <i>VPS 1 GB / ringan (~60–80 user): 1FT 25–35, HC 25–35, MaxDNS 10–15, DX 5–10, Lite 5.</i>\n"+
+			"• ⚖️ <b>5 App (2GB)</b> <code>768/1024/448 MB</code> (384 sesi, 4096 str, 80k QPS)\n"+
+			"  <i>Seimbang 5 app di 2 vCPU/2 GB (~100–125 user): 1FT 25–35, HC 20–30, MaxDNS 25–35, DX 15–20, Lite 10–15.</i>\n"+
+			"• 🎯 <b>HC+1FT (2GB)</b> <code>704/960/448 MB</code> (320 sesi, 4096 str, 80k QPS)\n"+
+			"  <i>Fokus HC+1FT + 3 app utama tetap lega (~115–125 user): 1FT 35–40, HC 35–40, MaxDNS 15, DX 15, Lite 15.</i>\n"+
+			"• 🔥 <b>HC+1FT Max (2GB)</b> <code>640/896/512 MB</code> (256 sesi, 4096 str, 80k QPS)\n"+
+			"  <i>Mayoritas penuh HC+1FT di 2 GB (~110–130 user): 1FT 45–60, HC 45–60, MaxDNS 10–15, DX 5–10, Lite 5.</i>\n"+
+			"• 🚀 <b>Max CpRm</b> <code>1536/2048/768 MB</code> (512 sesi, 4096 str, 80k QPS)\n"+
+			"  <i>Khusus VPS 4 vCPU/4 GB (~150–250+ user semua app). Jangan pakai di VPS 2 GB!</i>\n"+
+			"• 🎛 <b>Custom</b>: Atur manual (saran GoMem 40–50%% RAM, MemMax +25–35%%, 1FT 20–25%%).\n"+
 			"━━━━━━━━━━━━━━━━━━━━\n"+
-			"<i>Perubahan diterapkan otomatis ke systemd &amp; config.json (±2 detik restart server &amp; 1FT • HTTP Custom &amp; Kernel tetap aman).</i>",
+			"<i>Otomatis diterapkan ke systemd &amp; config.json (±2 dtk restart server &amp; 1FT • HC, Kernel &amp; speed v6.12/v6.13 tetap aman).</i>",
 		noticeBlock,
 		html.EscapeString(srv.Name),
 		hwLine,
@@ -725,6 +748,11 @@ func (b *Bot) showAdminVPSResources(chatID, msgID int64, adminID int64, notice s
 				{Text: maxBtn, CallbackData: "a:vps:res:set:max"},
 			},
 			{
+				{Text: bal2gBtn, CallbackData: "a:vps:res:set:bal2g"},
+				{Text: hc1ft2gBtn, CallbackData: "a:vps:res:set:hc1ft2g"},
+			},
+			{
+				{Text: hc1ftMax2gBtn, CallbackData: "a:vps:res:set:hc1ftmax2g"},
 				{Text: custBtn, CallbackData: "a:vps:res:custom"},
 			},
 			{
@@ -792,6 +820,13 @@ func (b *Bot) showAdminVPSResourcesCustom(chatID, msgID int64, adminID int64, no
 			{
 				{Text: fmt.Sprintf("🔀 MaxStreams (%d)", r.MaxStreams), CallbackData: "a:vps:res:e:maxStreams"},
 				{Text: fmt.Sprintf("⚡ MaxQPS (%d)", r.MaxQPS), CallbackData: "a:vps:res:e:maxQPS"},
+			},
+			{
+				{Text: "⚖️ 5 App (2GB)", CallbackData: "a:vps:res:set:bal2g"},
+				{Text: "🎯 HC+1FT (2GB)", CallbackData: "a:vps:res:set:hc1ft2g"},
+			},
+			{
+				{Text: "🔥 HC+1FT Max (2GB)", CallbackData: "a:vps:res:set:hc1ftmax2g"},
 			},
 			{
 				{Text: "🛡️ Default", CallbackData: "a:vps:res:set:default"},

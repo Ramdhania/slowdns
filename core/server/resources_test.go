@@ -74,6 +74,32 @@ func TestResourceManagerPresetsCustomAndIsolation(t *testing.T) {
 		t.Fatal("resources update must not touch 1ft.env")
 	}
 
+	// Verify all 3 new 2GB VPS presets: bal2g, hc1ft2g, hc1ftmax2g
+	presetCases := []struct {
+		name            string
+		srvGo, srvMax   int
+		ftGo, sess      int
+		streams, qps    int
+	}{
+		{ResourceProfileBal2G, 768, 1024, 448, 384, 4096, 80000},
+		{ResourceProfileHC1FT2G, 704, 960, 448, 320, 4096, 80000},
+		{ResourceProfileHC1FTMax2G, 640, 896, 512, 256, 4096, 80000},
+	}
+	for _, tc := range presetCases {
+		reqP := httptest.NewRequest(http.MethodPost, "/api/system/resources", bytes.NewBufferString(`{"profile":"`+tc.name+`"}`))
+		reqP.Header.Set("X-API-Token", "secret-token")
+		rrP := httptest.NewRecorder()
+		s.withAPIAuth(s.handleAPISystemResources)(rrP, reqP)
+		if rrP.Code != http.StatusOK {
+			t.Fatalf("POST %s status=%d body=%s", tc.name, rrP.Code, rrP.Body.String())
+		}
+		curP := s.CurrentResourceStatus()
+		if curP.Profile != tc.name || curP.SrvGoMemLimitMB != tc.srvGo || curP.SrvMemoryMaxMB != tc.srvMax ||
+			curP.FTGoMemLimitMB != tc.ftGo || curP.MaxSessions != tc.sess || curP.MaxStreams != tc.streams || curP.MaxQPS != tc.qps {
+			t.Fatalf("preset %s mismatch after reload: got %+v", tc.name, curP)
+		}
+	}
+
 	// Custom free numeric values (e.g., 3072 MB, 0=unlimited MemoryMax, 1200 sessions)
 	reqCust := httptest.NewRequest(http.MethodPost, "/api/system/resources", bytes.NewBufferString(`{"srvGoMemLimitMB":3072,"srvMemoryMaxMB":0,"ftGoMemLimitMB":1024,"maxSessions":1200,"maxStreams":8192,"maxQPS":250000}`))
 	reqCust.Header.Set("X-API-Token", "secret-token")

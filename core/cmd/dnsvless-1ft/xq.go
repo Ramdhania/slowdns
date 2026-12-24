@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dnsvlesslite/turbotunnel"
@@ -19,8 +20,11 @@ const (
 	xqFlagNonce byte = 1 << 4 // 0x10
 
 	xqMaxWindowChunks = 512
-	xqMaxSendBuffer   = 4 * 1024 * 1024
-	xqMaxRecvBuffer   = 4 * 1024 * 1024
+	xqInitBufCap      = 16 * 1024
+	xqShrinkBufThresh = 64 * 1024 // Only shrink idle buffers larger than 64 KiB after 5s quiet
+	xqShrinkIdleAfter = 5 * time.Second
+	xqMaxSendBuffer   = 1024 * 1024 // 1 MiB (>60 Mbps at 120ms RTT, 4x lower peak RAM for 100+ users)
+	xqMaxRecvBuffer   = 1024 * 1024
 	xqRcvRingSize     = 4096 // Power-of-2 ring matching libdnstt.so (SC_XQ_WINDOW=2048 -> RingSize=4096)
 	xqRcvRingMask     = xqRcvRingSize - 1
 	xqRcvBitmapBytes     = xqRcvRingSize / 8 // 512 bytes
@@ -29,7 +33,10 @@ const (
 
 	xqInitCWND       = 24
 	xqMinCWND        = 12
-	xqMaxCWND        = 224 // Sweet spot: saturates multi-Mbps download without overflowing ISP DNS resolver
+	xqFairMinCWND    = 24   // Floor per active user under 100-200+ concurrency
+	xqMaxCWND        = 224  // Full speed for 1..20 concurrent users
+	xqFairFullUsers  = 20   // Zero scaling impact when <=20 sessions active
+	xqFairTotalInFly = 4480 // Global in-flight chunk budget across all active sessions
 	xqDefaultInitRTO = 300 * time.Millisecond
 	xqMinHeadRTO     = 150 * time.Millisecond
 	xqMaxHeadRTO     = 2000 * time.Millisecond
@@ -155,6 +162,23 @@ func (q *xqByteQueue) Read(dst []byte) int {
 		q.head = 0
 	}
 	return n
+}
+
+// ShrinkIfEmpty releases excess ring capacity only when called from the idle sweeper,
+// avoiding any reallocation churn during active downloads or uploads.
+func (q *xqByteQueue) ShrinkIfEmpty(thresh, target int) bool {
+	if q.size == 0 && len(q.buf) > thresh {
+		q.buf = make([]byte, target)
+		q.head = 0
+		return true
+	}
+	return false
+}
+
+func (q *xqByteQueue) Reset() {
+	q.buf = nil
+	q.head = 0
+	q.size = 0
 }
 
 func (q *xqByteQueue) Take(n int) []byte {
@@ -346,9 +370,11 @@ type xqConn struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
 
-	mu         sync.Mutex
-	closed     bool
-	lastActive time.Time
+	lastActiveNano atomic.Int64
+	closedFlag     atomic.Bool
+
+	mu     sync.Mutex
+	closed bool
 
 	// RTT, RACK & BBR/Vegas FlagMore pacing state
 	hasRTT       bool
@@ -359,6 +385,7 @@ type xqConn struct {
 	maxDelivSent time.Time
 	maxDelivSeq  uint16
 	lastSendAt   time.Time
+	lastRecvAt   time.Time
 	tailProbed   bool
 
 	// Adaptive concurrency target (paced via FlagMore bit!)
@@ -416,25 +443,26 @@ func newXQConn(id turbotunnel.ClientID, localAddr net.Addr, maxWin int) *xqConn 
 		maxWin = xqMaxWindowChunks
 	}
 	now := time.Now()
-	return &xqConn{
+	c := &xqConn{
 		id:           id,
 		localAddr:    localAddr,
 		remoteAddr:   id,
-		lastActive:   now,
 		cwnd:         xqInitCWND,
 		cwndEpochAt:  now,
 		wireCap:      xqBaseWireCap,
 		capState:     xqCapWarmup,
-		inflight:     make(map[uint16]*xqSentChunk, 256),
-		retransQueue: make([]uint16, 0, 64),
-		sendBuf:      newXQByteQueue(64*1024, xqMaxSendBuffer),
-		recvBuf:      newXQByteQueue(64*1024, xqMaxRecvBuffer),
+		inflight:     make(map[uint16]*xqSentChunk, 64),
+		retransQueue: make([]uint16, 0, 32),
+		sendBuf:      newXQByteQueue(xqInitBufCap, xqMaxSendBuffer),
+		recvBuf:      newXQByteQueue(xqInitBufCap, xqMaxRecvBuffer),
 		maxWin:       maxWin,
 		readSignal:   make(chan struct{}, 1),
 		writeSignal:  make(chan struct{}, 1),
 		sendReady:    make(chan struct{}, 1),
 		closedCh:     make(chan struct{}),
 	}
+	c.lastActiveNano.Store(now.UnixNano())
+	return c
 }
 
 func (c *xqConn) signalRead() {
@@ -477,7 +505,24 @@ func (c *xqConn) stats() xqStats {
 	}
 }
 
-func (c *xqConn) updateCWNDLocked(now time.Time) {
+// fairCWNDLimit returns the per-session concurrency ceiling based on active sessions.
+// For 1..20 active sessions, returns full xqMaxCWND (224) with zero speed reduction.
+// For 100+ users on 2 vCPU / 2 GB RAM, shares the global in-flight budget fairly down to 24.
+func fairCWNDLimit(activeSessions int) int {
+	if activeSessions <= xqFairFullUsers {
+		return xqMaxCWND
+	}
+	lim := xqFairTotalInFly / activeSessions
+	if lim < xqFairMinCWND {
+		lim = xqFairMinCWND
+	}
+	if lim > xqMaxCWND {
+		lim = xqMaxCWND
+	}
+	return lim
+}
+
+func (c *xqConn) updateCWNDLocked(now time.Time, maxCWND int) {
 	if !c.hasRTT {
 		return
 	}
@@ -526,7 +571,10 @@ func (c *xqConn) updateCWNDLocked(now time.Time) {
 	if c.cwnd < xqMinCWND {
 		c.cwnd = xqMinCWND
 	}
-	maxCap := xqMaxCWND
+	maxCap := maxCWND
+	if maxCap <= 0 || maxCap > xqMaxCWND {
+		maxCap = xqMaxCWND
+	}
 	if c.maxWin < maxCap {
 		maxCap = c.maxWin
 	}
@@ -641,13 +689,14 @@ func (c *xqConn) onPacketAndBuildReply(
 	qnameWireLen int,
 	hasOPT bool,
 	piggybackWait time.Duration,
+	activeSessions int,
 ) ([]byte, int, bool) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return xqResetReply(), xqBaseWireCap, false
 	}
-	c.lastActive = now
+	c.lastActiveNano.Store(now.UnixNano())
 	if pkt.Flags&xqFlagReset != 0 {
 		c.closeLocked()
 		c.mu.Unlock()
@@ -659,11 +708,13 @@ func (c *xqConn) onPacketAndBuildReply(
 
 	// 2. Process incoming DATA chunk into O(1) 4096-slot receive ring.
 	if pkt.Flags&xqFlagData != 0 && len(pkt.Data) > 0 {
+		c.lastRecvAt = now
 		c.onChunkLocked(pkt.Seq, pkt.Data)
 	}
 
-	// 3. Update RTT-aware cwnd once per RTT epoch.
-	c.updateCWNDLocked(now)
+	// 3. Update RTT-aware cwnd bounded by fair multi-user ceiling.
+	fairCap := fairCWNDLimit(activeSessions)
+	c.updateCWNDLocked(now, fairCap)
 
 	// 4. Tiny handshake-only piggyback (never sleep during upload or active downloads!).
 	if piggybackWait > 0 && c.ackedCnt < 2 && c.oooCount == 0 && c.sendBuf.Len() == 0 && len(c.retransQueue) == 0 && c.capState != xqCapProbing {
@@ -684,7 +735,7 @@ func (c *xqConn) onPacketAndBuildReply(
 	}
 
 	// 5. Build downstream XQ packet.
-	reply, effWireLimit := c.buildReplyLocked(now, qtype, budget, qnameWireLen, hasOPT)
+	reply, effWireLimit := c.buildReplyLocked(now, qtype, budget, qnameWireLen, hasOPT, fairCap)
 	c.mu.Unlock()
 	return reply, effWireLimit, true
 }
@@ -875,7 +926,11 @@ func (c *xqConn) nextProbeTargetLocked(budget int) (int, bool) {
 	return 0, false
 }
 
-func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWireLen int, hasOPT bool) ([]byte, int) {
+func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWireLen int, hasOPT bool, fairCap int) ([]byte, int) {
+	effCWND := c.cwnd
+	if fairCap > 0 && effCWND > fairCap {
+		effCWND = fairCap
+	}
 	pkt := xqPacket{
 		Ack: c.rcvNext,
 	}
@@ -942,7 +997,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 				c.retrans++
 				c.epochRetran++
 				outSeq, outData, hasData = ch.seq, ch.data, true
-				wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+				wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 			} else {
 				// Needs shorter empty poll QNAME to fit inside effWire.
 				wantMore = true
@@ -987,7 +1042,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			c.retrans++
 			c.epochRetran++
 			outSeq, outData, hasData = chosenSeq, chosen.data, true
-			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 
@@ -1094,7 +1149,7 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 			// BBR/Vegas FlagMore pacing:
 			//   - FlagData + FlagMore (+2 credits): grow pipeline while inFlightCnt < cwnd
 			//   - FlagData alone      (+1 credit) : hold exact steady pipeline at cwnd (NO ISP resolver flood!)
-			wantMore = c.inFlightCnt < c.cwnd && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
+			wantMore = c.inFlightCnt < effCWND && (c.sendBuf.Len() > 0 || len(c.retransQueue) > 0)
 		}
 	}
 
@@ -1247,7 +1302,18 @@ func (c *xqConn) Write(p []byte) (int, error) {
 func (c *xqConn) closeLocked() {
 	if !c.closed {
 		c.closed = true
+		c.closedFlag.Store(true)
 		close(c.closedCh)
+		// Release session buffers & ring references immediately so GC reclaims RAM at 100+ users.
+		c.sendBuf.Reset()
+		c.recvBuf.Reset()
+		c.inflight = nil
+		c.retransQueue = nil
+		for i := range c.oooRing {
+			c.oooRing[i] = nil
+		}
+		c.oooCount = 0
+		c.inFlightCnt = 0
 	}
 }
 
@@ -1266,10 +1332,32 @@ func (c *xqConn) currentAck() uint16 {
 }
 
 func (c *xqConn) isIdle(now time.Time, timeout time.Duration) bool {
+	if c.closedFlag.Load() {
+		return true
+	}
+	return now.UnixNano()-c.lastActiveNano.Load() > int64(timeout)
+}
+
+func (c *xqConn) lastActivity() time.Time {
+	return time.Unix(0, c.lastActiveNano.Load())
+}
+
+// maybeShrinkBuffers shrinks idle send/recv ring buffers back to 16 KiB only after
+// >=5s without data transfer in that direction, so active transfers have zero churn.
+func (c *xqConn) maybeShrinkBuffers(now time.Time) {
+	if c.closedFlag.Load() {
+		return
+	}
 	c.mu.Lock()
-	idle := c.closed || now.Sub(c.lastActive) > timeout
+	if !c.closed {
+		if c.sendBuf.Len() == 0 && (c.lastSendAt.IsZero() || now.Sub(c.lastSendAt) >= xqShrinkIdleAfter) {
+			c.sendBuf.ShrinkIfEmpty(xqShrinkBufThresh, xqInitBufCap)
+		}
+		if c.recvBuf.Len() == 0 && c.oooCount == 0 && (c.lastRecvAt.IsZero() || now.Sub(c.lastRecvAt) >= xqShrinkIdleAfter) {
+			c.recvBuf.ShrinkIfEmpty(xqShrinkBufThresh, xqInitBufCap)
+		}
+	}
 	c.mu.Unlock()
-	return idle
 }
 
 func (c *xqConn) LocalAddr() net.Addr  { return c.localAddr }

@@ -25,19 +25,27 @@ import (
 	"github.com/xtaci/smux"
 )
 
-const version = "0.6.12-native-1ft-e2-xq-uploadfix-14qtype"
+const version = "0.6.13-native-1ft-e2-xq-100u-14qtype"
 
 const (
-	defaultMaxUDP      = 1232
-	maxXQSessions      = 512
-	maxKCPSessions     = 512
-	sessionIdleTimeout = 120 * time.Second
-	handshakeTimeout   = 35 * time.Second
-	upstreamDialTO     = 10 * time.Second
-	smuxMaxFrameSize   = 32768
-	smuxMaxRecvBuf     = 4 * 1024 * 1024
-	smuxMaxStreamBuf   = 1024 * 1024
+	defaultMaxUDP        = 1232
+	maxXQSessions        = 1024
+	maxKCPSessions       = 1024
+	maxStreamsPerSession = 256
+	sessionIdleTimeout   = 60 * time.Second
+	handshakeTimeout     = 35 * time.Second
+	upstreamDialTO       = 10 * time.Second
+	smuxMaxFrameSize     = 32768
+	smuxMaxRecvBuf       = 1536 * 1024 // 1.5 MiB (2.6x lower RAM/session, >60 Mbps capable)
+	smuxMaxStreamBuf     = 512 * 1024  // 512 KiB (>40 Mbps/stream at 100ms RTT)
 )
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 type ftServer struct {
 	domain        dns.Name
@@ -447,7 +455,8 @@ func (s *ftServer) handleXQQuery(query *dns.Message, dataLabels dns.Name, q dns.
 		piggyWait = 200 * time.Microsecond
 	}
 	now := time.Now()
-	replyBytes, wireLimit, alive := sess.onPacketAndBuildReply(now, pkt, q.Type, budget, qnameWireLen, hasOPT, piggyWait)
+	activeNow := int(s.activeSess.Load())
+	replyBytes, wireLimit, alive := sess.onPacketAndBuildReply(now, pkt, q.Type, budget, qnameWireLen, hasOPT, piggyWait, activeNow)
 	if !alive {
 		s.removeXQSession(id, sess)
 	}
@@ -484,11 +493,30 @@ func (s *ftServer) getOrCreateXQSession(id turbotunnel.ClientID, isReset bool) (
 	if existing = s.xqSessions[id]; existing != nil {
 		return existing, false
 	}
+	var evicted *xqConn
 	if len(s.xqSessions) >= maxXQSessions {
-		return nil, false
+		// Evict the stalest idle session (>20s inactive) so new users are never blocked by zombies.
+		now := time.Now()
+		var oldestID turbotunnel.ClientID
+		var oldestTime time.Time
+		for sid, sc := range s.xqSessions {
+			la := sc.lastActivity()
+			if now.Sub(la) > 20*time.Second && (evicted == nil || la.Before(oldestTime)) {
+				evicted = sc
+				oldestID = sid
+				oldestTime = la
+			}
+		}
+		if evicted == nil {
+			return nil, false
+		}
+		delete(s.xqSessions, oldestID)
 	}
 	c := newXQConn(id, s.udpConn.LocalAddr(), s.kcpWindow)
 	s.xqSessions[id] = c
+	if evicted != nil {
+		go func(old *xqConn) { _ = old.Close() }(evicted)
+	}
 	return c, true
 }
 
@@ -515,7 +543,7 @@ func (s *ftServer) closeAllXQSessions() {
 }
 
 func (s *ftServer) reapIdleXQSessions() {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -524,16 +552,23 @@ func (s *ftServer) reapIdleXQSessions() {
 		case now := <-ticker.C:
 			s.xqMu.Lock()
 			var stale []*xqConn
+			activeList := make([]*xqConn, 0, len(s.xqSessions))
 			for id, c := range s.xqSessions {
 				if c.isIdle(now, sessionIdleTimeout) {
 					stale = append(stale, c)
 					delete(s.xqSessions, id)
+				} else {
+					activeList = append(activeList, c)
 				}
 			}
 			s.xqMu.Unlock()
 			for _, c := range stale {
 				_ = c.Close()
 			}
+			for _, c := range activeList {
+				c.maybeShrinkBuffers(now)
+			}
+			s.dupCache.PurgeExpired(now.UnixNano())
 		}
 	}
 }
@@ -761,7 +796,7 @@ func (s *ftServer) serveSessionConn(raw net.Conn, id turbotunnel.ClientID, engin
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 10 * time.Second
-	cfg.KeepAliveTimeout = 120 * time.Second
+	cfg.KeepAliveTimeout = 60 * time.Second
 	cfg.MaxFrameSize = smuxMaxFrameSize
 	cfg.MaxReceiveBuffer = smuxMaxRecvBuf
 	cfg.MaxStreamBuffer = smuxMaxStreamBuf
@@ -783,16 +818,24 @@ func (s *ftServer) serveSessionConn(raw net.Conn, id turbotunnel.ClientID, engin
 	}()
 	log.Printf("1FTunnel session %s started: engine=%s noise=%s qtype=%d active=%d", id.String(), engine, mode, qtype, active)
 
+	streamSem := make(chan struct{}, maxStreamsPerSession)
 	for {
 		stream, err := sess.AcceptStream()
 		if err != nil {
 			return
 		}
+		select {
+		case streamSem <- struct{}{}:
+		default:
+			_ = stream.Close()
+			continue
+		}
 		s.wg.Add(1)
-		go func() {
+		go func(st *smux.Stream) {
 			defer s.wg.Done()
-			s.proxyStream(stream)
-		}()
+			defer func() { <-streamSem }()
+			s.proxyStream(st)
+		}(stream)
 	}
 }
 
@@ -810,15 +853,17 @@ func (s *ftServer) proxyStream(stream *smux.Stream) {
 
 	done := make(chan struct{})
 	go func() {
-		buf := make([]byte, 32*1024)
-		_, _ = io.CopyBuffer(up, stream, buf)
+		bp := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bp)
+		_, _ = io.CopyBuffer(up, stream, *bp)
 		if cw, ok := up.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		close(done)
 	}()
-	buf := make([]byte, 32*1024)
-	_, _ = io.CopyBuffer(stream, up, buf)
+	bp := copyBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(stream, up, *bp)
+	copyBufPool.Put(bp)
 	_ = stream.Close()
 	<-done
 }

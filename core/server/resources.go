@@ -13,9 +13,12 @@ import (
 )
 
 const (
-	ResourceProfileDefault = "default" // Default v6.4 (VPS 1-2 vCPU / 1-2 GB RAM)
-	ResourceProfileMax     = "max"     // Max CpRm (Target 100+ User / VPS 4 vCPU / 4 GB RAM)
-	ResourceProfileCustom  = "custom"  // Custom bebas diatur Admin
+	ResourceProfileDefault    = "default"    // Default v6.4 (VPS 1-2 vCPU / 1-2 GB RAM)
+	ResourceProfileBal2G      = "bal2g"      // 5 App Seimbang (VPS 2 vCPU / 2 GB RAM)
+	ResourceProfileHC1FT2G    = "hc1ft2g"    // Fokus HC+1FT + 3x15 App Utama (VPS 2 vCPU / 2 GB RAM)
+	ResourceProfileHC1FTMax2G = "hc1ftmax2g" // Fokus HC+1FT Max (VPS 2 vCPU / 2 GB RAM)
+	ResourceProfileMax        = "max"        // Max CpRm (Target 150-250+ User / VPS 4 vCPU / 4 GB RAM)
+	ResourceProfileCustom     = "custom"     // Custom bebas diatur Admin
 
 	DefaultSrvGoMemLimitMB = 384
 	DefaultSrvMemoryMaxMB  = 512
@@ -23,6 +26,27 @@ const (
 	DefaultCfgMaxSessions  = 256
 	DefaultCfgMaxStreams   = 2048
 	DefaultCfgMaxQPS       = 50000
+
+	Bal2GSrvGoMemLimitMB = 768
+	Bal2GSrvMemoryMaxMB  = 1024
+	Bal2GFTGoMemLimitMB  = 448
+	Bal2GCfgMaxSessions  = 384
+	Bal2GCfgMaxStreams   = 4096
+	Bal2GCfgMaxQPS       = 80000
+
+	HC1FT2GSrvGoMemLimitMB = 704
+	HC1FT2GSrvMemoryMaxMB  = 960
+	HC1FT2GFTGoMemLimitMB  = 448
+	HC1FT2GCfgMaxSessions  = 320
+	HC1FT2GCfgMaxStreams   = 4096
+	HC1FT2GCfgMaxQPS       = 80000
+
+	HC1FTMax2GSrvGoMemLimitMB = 640
+	HC1FTMax2GSrvMemoryMaxMB  = 896
+	HC1FTMax2GFTGoMemLimitMB  = 512
+	HC1FTMax2GCfgMaxSessions  = 256
+	HC1FTMax2GCfgMaxStreams   = 4096
+	HC1FTMax2GCfgMaxQPS       = 80000
 
 	MaxCpRmSrvGoMemLimitMB = 1536
 	MaxCpRmSrvMemoryMaxMB  = 2048
@@ -74,6 +98,36 @@ func PresetResourceConfig(name string) (ResourceStatus, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "default", "std", "standard", "v6.4":
 		return DefaultResourceConfig(), nil
+	case "bal2g", "5app2g", "5app-2g", "balanced2g":
+		return ResourceStatus{
+			Profile:         ResourceProfileBal2G,
+			SrvGoMemLimitMB: Bal2GSrvGoMemLimitMB,
+			SrvMemoryMaxMB:  Bal2GSrvMemoryMaxMB,
+			FTGoMemLimitMB:  Bal2GFTGoMemLimitMB,
+			MaxSessions:     Bal2GCfgMaxSessions,
+			MaxStreams:      Bal2GCfgMaxStreams,
+			MaxQPS:          Bal2GCfgMaxQPS,
+		}, nil
+	case "hc1ft2g", "hc-1ft-2g", "hc1ft":
+		return ResourceStatus{
+			Profile:         ResourceProfileHC1FT2G,
+			SrvGoMemLimitMB: HC1FT2GSrvGoMemLimitMB,
+			SrvMemoryMaxMB:  HC1FT2GSrvMemoryMaxMB,
+			FTGoMemLimitMB:  HC1FT2GFTGoMemLimitMB,
+			MaxSessions:     HC1FT2GCfgMaxSessions,
+			MaxStreams:      HC1FT2GCfgMaxStreams,
+			MaxQPS:          HC1FT2GCfgMaxQPS,
+		}, nil
+	case "hc1ftmax2g", "hc1ftmax", "hc-1ft-max-2g":
+		return ResourceStatus{
+			Profile:         ResourceProfileHC1FTMax2G,
+			SrvGoMemLimitMB: HC1FTMax2GSrvGoMemLimitMB,
+			SrvMemoryMaxMB:  HC1FTMax2GSrvMemoryMaxMB,
+			FTGoMemLimitMB:  HC1FTMax2GFTGoMemLimitMB,
+			MaxSessions:     HC1FTMax2GCfgMaxSessions,
+			MaxStreams:      HC1FTMax2GCfgMaxStreams,
+			MaxQPS:          HC1FTMax2GCfgMaxQPS,
+		}, nil
 	case "max", "maxcprm", "max-cprm", "high", "100":
 		return ResourceStatus{
 			Profile:         ResourceProfileMax,
@@ -85,28 +139,30 @@ func PresetResourceConfig(name string) (ResourceStatus, error) {
 			MaxQPS:          MaxCpRmCfgMaxQPS,
 		}, nil
 	default:
-		return ResourceStatus{}, fmt.Errorf("unknown resource profile %q (use: default, max)", name)
+		return ResourceStatus{}, fmt.Errorf("unknown resource profile %q (use: default, bal2g, hc1ft2g, hc1ftmax2g, max)", name)
 	}
 }
 
+func resourceMatches(a, b ResourceStatus) bool {
+	return a.SrvGoMemLimitMB == b.SrvGoMemLimitMB &&
+		a.SrvMemoryMaxMB == b.SrvMemoryMaxMB &&
+		a.FTGoMemLimitMB == b.FTGoMemLimitMB &&
+		a.MaxSessions == b.MaxSessions &&
+		a.MaxStreams == b.MaxStreams &&
+		a.MaxQPS == b.MaxQPS
+}
+
 func detectResourceProfile(r ResourceStatus) string {
-	def := DefaultResourceConfig()
-	if r.SrvGoMemLimitMB == def.SrvGoMemLimitMB &&
-		r.SrvMemoryMaxMB == def.SrvMemoryMaxMB &&
-		r.FTGoMemLimitMB == def.FTGoMemLimitMB &&
-		r.MaxSessions == def.MaxSessions &&
-		r.MaxStreams == def.MaxStreams &&
-		r.MaxQPS == def.MaxQPS {
-		return ResourceProfileDefault
-	}
-	mx, _ := PresetResourceConfig(ResourceProfileMax)
-	if r.SrvGoMemLimitMB == mx.SrvGoMemLimitMB &&
-		r.SrvMemoryMaxMB == mx.SrvMemoryMaxMB &&
-		r.FTGoMemLimitMB == mx.FTGoMemLimitMB &&
-		r.MaxSessions == mx.MaxSessions &&
-		r.MaxStreams == mx.MaxStreams &&
-		r.MaxQPS == mx.MaxQPS {
-		return ResourceProfileMax
+	for _, name := range []string{
+		ResourceProfileDefault,
+		ResourceProfileBal2G,
+		ResourceProfileHC1FT2G,
+		ResourceProfileHC1FTMax2G,
+		ResourceProfileMax,
+	} {
+		if p, err := PresetResourceConfig(name); err == nil && resourceMatches(r, p) {
+			return name
+		}
 	}
 	return ResourceProfileCustom
 }

@@ -28,8 +28,9 @@ const (
 	xqMaxSackUploadOnly  = 255               // Full 2040-bit SACK (covers entire SC_XQ_WINDOW=2048 in 1 reply!)
 
 	xqInitCWND       = 24
-	xqMinCWND        = 12
+	xqMinCWND        = 20  // Prevent low-RTT VPS speed collapse on normal mobile jitter
 	xqMaxCWND        = 224 // Sweet spot: saturates multi-Mbps download without overflowing ISP DNS resolver
+	xqMaxSpanChunks  = 208 // <=237 KiB at 1232B wireCap: stays safely below Android 256 KiB MaxRecvBuf
 	xqDefaultInitRTO = 300 * time.Millisecond
 	xqMinHeadRTO     = 150 * time.Millisecond
 	xqMaxHeadRTO     = 2000 * time.Millisecond
@@ -502,9 +503,9 @@ func (c *xqConn) updateCWNDLocked(now time.Time) {
 		return
 	}
 
-	// Detect resolver congestion: either RTT inflated > 2.2x minRTT + 70ms, OR high loss (>8%).
-	highRTT := c.minRTT > 0 && c.srtt > (c.minRTT*11)/5+70*time.Millisecond
-	severeRTT := c.minRTT > 0 && c.srtt > c.minRTT*3+150*time.Millisecond
+	// Detect resolver congestion: either RTT inflated > 2.2x minRTT + 110ms, OR high loss (>8%).
+	highRTT := c.minRTT > 0 && c.srtt > (c.minRTT*11)/5+110*time.Millisecond
+	severeRTT := c.minRTT > 0 && c.srtt > c.minRTT*3+200*time.Millisecond
 	highLoss := acked > 8 && retr*100 > (acked+retr)*8
 
 	if severeRTT {
@@ -1038,9 +1039,13 @@ func (c *xqConn) buildReplyLocked(now time.Time, qtype uint16, budget, qnameWire
 		}
 	}
 
-	// 4. Priority 4: Send new chunk (or initiate 1-RTT upward wire-size probe).
+	// 4. Priority 4: Send new chunk (strictly paced by cwnd & Android 256 KiB span cap to prevent bufferbloat/stalls).
 	inFlightSpan := int(uint16(c.sndNext - c.sndUna))
-	if !hasData && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < c.maxWin && inFlightSpan < c.maxWin-1 {
+	spanCap := c.maxWin - 1
+	if spanCap > xqMaxSpanChunks {
+		spanCap = xqMaxSpanChunks
+	}
+	if !hasData && c.capState != xqCapProbing && c.sendBuf.Len() > 0 && c.inFlightCnt < c.cwnd && c.inFlightCnt < c.maxWin && inFlightSpan < spanCap {
 		startedProbe := false
 		if c.capState == xqCapWarmup && c.ackedCnt >= 4 && qnameWireLen <= 90 && c.oooCount == 0 {
 			if targetWire, ok := c.nextProbeTargetLocked(budget); ok {

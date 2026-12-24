@@ -561,3 +561,86 @@ func TestXQUploadBurstLossAllZeroSACK(t *testing.T) {
 		t.Fatalf("unexpected SACK bitmap bits: byte0=0x%02x byte37=0x%02x", rp.SackBitmap[0], rp.SackBitmap[37])
 	}
 }
+
+func TestXQCWNDBoundAndSpanCapNoBufferbloat(t *testing.T) {
+	id := turbotunnel.ClientID{11, 22, 33, 44, 55, 66, 77, 88}
+	c := newXQConn(id, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5354}, 512)
+	defer c.Close()
+
+	// Lock wireCap=1232 and fill sendBuf with enough data to test cwnd pacing.
+	c.mu.Lock()
+	c.wireCap = 1232
+	c.capState = xqCapLocked
+	c.mu.Unlock()
+	if _, err := c.Write(bytes.Repeat([]byte("D"), 512*1024)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Without ACKs, server must stop sending new chunks once inFlightCnt reaches cwnd (24).
+	now := time.Now()
+	dataSent := 0
+	for step := 0; step < 50; step++ {
+		now = now.Add(1 * time.Millisecond)
+		raw, _, alive := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: uint16(step + 1), Ack: 0}, 52, 1232, 45, true, 0)
+		if !alive {
+			t.Fatal("session unexpectedly closed")
+		}
+		rp, err := xqParse(raw)
+		if err != nil {
+			t.Fatalf("parse reply: %v", err)
+		}
+		if rp.Flags&xqFlagData != 0 {
+			dataSent++
+		}
+	}
+	if dataSent != xqInitCWND {
+		t.Fatalf("expected strictly %d chunks in flight (cwnd bound), got %d", xqInitCWND, dataSent)
+	}
+
+	// 2. Even if chunks >0 are SACKed (keeping inFlightCnt low), inFlightSpan must stop at xqMaxSpanChunks (208).
+	c.mu.Lock()
+	c.cwnd = xqMaxCWND
+	c.mu.Unlock()
+	for seq := uint16(1); seq < 260; seq++ {
+		now = now.Add(1 * time.Millisecond)
+		sackBM := []byte{0xff}
+		if seq >= 2 {
+			c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce | xqFlagSack, Nonce: seq, Ack: 0, SackBase: seq - 1, SackBitmap: sackBM}, 52, 1232, 45, true, 0)
+		} else {
+			c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: seq, Ack: 0}, 52, 1232, 45, true, 0)
+		}
+	}
+	c.mu.Lock()
+	span := int(uint16(c.sndNext - c.sndUna))
+	c.mu.Unlock()
+	if span > xqMaxSpanChunks {
+		t.Fatalf("inFlightSpan=%d exceeded xqMaxSpanChunks=%d (Android 256KiB overflow risk)", span, xqMaxSpanChunks)
+	}
+
+	// 3. Low-RTT (18ms) mobile jitter (130ms) must not shrink cwnd; severe bloat (260ms) shrinks down to floor xqMinCWND (20).
+	c.mu.Lock()
+	c.hasRTT = true
+	c.minRTT = 18 * time.Millisecond
+	c.srtt = 130 * time.Millisecond
+	c.cwnd = 40
+	c.epochAcked = 20
+	c.epochRetran = 0
+	c.cwndEpochAt = now.Add(-time.Second)
+	c.updateCWNDLocked(now)
+	afterJitter := c.cwnd
+	c.srtt = 260 * time.Millisecond
+	for i := 0; i < 10; i++ {
+		c.epochAcked = 10
+		c.epochRetran = 0
+		c.cwndEpochAt = now.Add(-time.Second)
+		c.updateCWNDLocked(now)
+	}
+	afterSevere := c.cwnd
+	c.mu.Unlock()
+	if afterJitter < 40 {
+		t.Fatalf("normal 130ms jitter at 18ms minRTT shrank cwnd to %d", afterJitter)
+	}
+	if afterSevere != xqMinCWND {
+		t.Fatalf("expected severe bloat floor %d, got %d", xqMinCWND, afterSevere)
+	}
+}

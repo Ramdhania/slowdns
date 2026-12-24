@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 CONFIG=/etc/dns-vless-server/config.json
+BOT_CONFIG=/etc/dns-vless-server/bot.json
 BIN=/usr/local/bin/dns-vless-server
 SERVICE=dns-vless-server.service
 BOT_SERVICE=dns-vless-bot.service
@@ -70,8 +71,8 @@ try:
             print(json.dumps(req("GET", "/api/system/resources"), indent=2))
         else:
             prof = args[0].strip().lower()
-            if prof not in ("default", "max"):
-                print("Profil RAM & CPU tidak dikenal. Pakai: default | max", file=sys.stderr)
+            if prof not in ("default", "bal2g", "hc1ft2g", "hc1ftmax2g", "max"):
+                print("Profil RAM & CPU tidak dikenal. Pakai: default | bal2g | hc1ft2g | hc1ftmax2g | max", file=sys.stderr)
                 sys.exit(2)
             print(json.dumps(req("POST", "/api/system/resources", {"profile": prof}), indent=2))
     elif action == "vps":
@@ -237,6 +238,312 @@ case "${1:-status}" in
   ;;
  stats|stats-reset|vps|kernel|resources|tuning|1ft-tuning|tune|user-list|user-add|user-info|user-renew|user-limit|user-add-gb|user-reset|user-enable|user-disable|user-kick|user-del)
   api_call "$@"
+  ;;
+ role)
+  [[ -f "$CONFIG" ]] || { echo "File $CONFIG tidak ditemukan." >&2; exit 1; }
+  BOT_ACTIVE="$(systemctl is-active "$BOT_SERVICE" 2>/dev/null || true)"
+  BOT_ENABLED="$(systemctl is-enabled "$BOT_SERVICE" 2>/dev/null || true)"
+  SRV_ACTIVE="$(systemctl is-active "$SERVICE" 2>/dev/null || true)"
+  FW_ENABLED="$(systemctl is-enabled dns-vless-node-fw.service 2>/dev/null || true)"
+  python3 - "$CONFIG" "$BOT_CONFIG" "$SRV_ACTIVE" "$BOT_ACTIVE" "$BOT_ENABLED" "$FW_ENABLED" <<'PY'
+import ipaddress, json, os, sys
+
+cfg_path, bot_path, srv_act, bot_act, bot_en, fw_en = sys.argv[1:7]
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+api_listen = str(cfg.get("apiListen") or "").strip()
+host, _, port = api_listen.rpartition(":")
+host_clean = host.strip("[]")
+is_loopback = False
+if host_clean in ("localhost",):
+    is_loopback = True
+elif host_clean:
+    try:
+        is_loopback = ipaddress.ip_address(host_clean).is_loopback
+    except ValueError:
+        is_loopback = False
+
+has_tls = bool(cfg.get("apiTlsCertFile")) and bool(cfg.get("apiTlsKeyFile"))
+allowed = list(cfg.get("apiAllowedIps") or [])
+is_node_api = (not is_loopback) and bool(api_listen) and has_tls
+bot_running = (bot_act == "active")
+
+bot_ready = False
+admin_cnt = 0
+if os.path.exists(bot_path):
+    try:
+        b = json.load(open(bot_path))
+        tok = str(b.get("botToken") or "").strip()
+        ids = list(b.get("adminIds") or [])
+        admin_cnt = len(ids)
+        bot_ready = bool(tok and tok != "ISI_TOKEN_BOTFATHER" and admin_cnt > 0 and ids != [123456789])
+    except Exception:
+        pass
+
+if is_node_api and bot_running:
+    role_str = "HYBRID (Master Bot aktif + Node HTTPS API terbuka)"
+elif is_node_api:
+    role_str = "NODE (Worker — dikelola dari Bot Master)"
+elif bot_running:
+    role_str = "MASTER (Bot Telegram aktif)"
+else:
+    role_str = "MASTER (Bot Telegram nonaktif / belum diisi token)"
+
+print("============================================================")
+print(f"Peran VPS Saat Ini : {role_str}")
+print("------------------------------------------------------------")
+print(f"Server Utama       : {srv_act or 'unknown'}")
+print(f"Bot Telegram       : {bot_act or 'inactive'} (boot: {bot_en or 'disabled'})")
+print(f"Token bot.json     : {'TERISI (' + str(admin_cnt) + ' admin)' if bot_ready else 'BELUM DIISI / PLACEHOLDER'}")
+print(f"API Listen         : {api_listen or '-'} ({'HTTPS TLS' if has_tls else 'HTTP Lokal'})")
+print(f"Whitelist Master   : {', '.join(allowed) if allowed else '- (tertutup dari publik)'}")
+print(f"Firewall Node 8089 : {fw_en or 'disabled'}")
+print("------------------------------------------------------------")
+if is_node_api and not bot_running:
+    print("Ubah jadi Master   : sudo dns-vlessctl to-master [BOT_TOKEN] [ADMIN_ID]")
+    print("Cetak Join Code    : sudo dns-vlessctl join-code")
+else:
+    print("Ubah jadi Node     : sudo dns-vlessctl to-node <IP_VPS_MASTER>")
+print("============================================================")
+PY
+  ;;
+ to-node)
+  [[ -f "$CONFIG" ]] || { echo "File $CONFIG tidak ditemukan." >&2; exit 1; }
+  shift || true
+  if [[ $# -lt 1 ]]; then
+    echo "Pakai: sudo dns-vlessctl to-node <IP_VPS_MASTER> [IP_MASTER_2 ...]" >&2
+    echo "Contoh: sudo dns-vlessctl to-node 103.1.2.3" >&2
+    exit 2
+  fi
+  echo "==> [1/4] Menonaktifkan Bot Telegram di VPS ini (bot.json & bot_state.json tetap disimpan aman)..."
+  systemctl disable --now "$BOT_SERVICE" >/dev/null 2>&1 || true
+
+  echo "==> [2/4] Mengonfigurasi API Node HTTPS (0.0.0.0) + Whitelist IP Master..."
+  TMP_CFG="$(mktemp /etc/dns-vless-server/.config-role.XXXXXX)"
+  trap 'rm -f "${TMP_CFG:-}"' EXIT
+  python3 - "$CONFIG" "$TMP_CFG" "$@" <<'PY'
+import ipaddress, json, secrets, sys
+
+cfg_path, tmp_path = sys.argv[1], sys.argv[2]
+raw_ips = sys.argv[3:]
+ips = []
+for raw in raw_ips:
+    for part in raw.replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "/" in part:
+            ipaddress.ip_network(part, strict=False)
+        else:
+            ipaddress.ip_address(part)
+        if part not in ips:
+            ips.append(part)
+if not ips:
+    raise SystemExit("Minimal 1 IPv4/CIDR VPS Master yang valid wajib diisi.")
+
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+old_listen = str(cfg.get("apiListen") or "127.0.0.1:8089").strip()
+_, _, port = old_listen.rpartition(":")
+if not port.isdigit():
+    port = "8089"
+
+cfg["apiListen"] = f"0.0.0.0:{port}"
+cfg["apiTlsCertFile"] = "/etc/dns-vless-server/api-tls.crt"
+cfg["apiTlsKeyFile"] = "/etc/dns-vless-server/api-tls.key"
+cfg["apiAllowedIps"] = ips
+if not cfg.get("apiToken"):
+    cfg["apiToken"] = secrets.token_hex(24)
+
+with open(tmp_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+  "$BIN" -config "$TMP_CFG" -check >/dev/null
+  chown root:dns-vless "$TMP_CFG" 2>/dev/null || true
+  chmod 640 "$TMP_CFG"
+  mv -f "$TMP_CFG" "$CONFIG"
+
+  echo "==> [3/4] Menyiapkan sertifikat TLS API & Firewall Whitelist IP Master..."
+  "$BIN" -config "$CONFIG" -api-cert-init >/dev/null
+  for tf in /etc/dns-vless-server/api-tls.crt /etc/dns-vless-server/api-tls.key; do
+    if [[ -f "$tf" ]]; then
+      chown root:dns-vless "$tf" 2>/dev/null || true
+      chmod 640 "$tf"
+    fi
+  done
+  if [[ -x /usr/local/bin/dns-vless-node-fw ]]; then
+    /usr/local/bin/dns-vless-node-fw "$CONFIG"
+    systemctl enable dns-vless-node-fw.service >/dev/null 2>&1 || true
+  fi
+
+  echo "==> [4/4] Merestart Server Utama..."
+  "$BIN" -config "$CONFIG" -check
+  systemctl restart "$SERVICE"
+  sleep 1
+  systemctl is-active "$SERVICE" >/dev/null
+  echo ""
+  echo "✅ VPS ini sekarang resmi berperan sebagai NODE!"
+  echo "   • Bot Telegram : nonaktif (disabled) — file bot.json & bot_state.json tetap aman."
+  echo "   • Akun VPN, Domain, Public Key, HC, 1FTunnel & SSL : 100% utuh tidak berubah."
+  echo "   • Pastikan port TCP 8089 terbuka di firewall panel provider VPS ini."
+  echo ""
+  echo "=== JOIN CODE NODE (tempel di Bot Master -> Kelola Server -> Tambah Server) ==="
+  "$0" join-code
+  ;;
+ to-master)
+  [[ -f "$CONFIG" ]] || { echo "File $CONFIG tidak ditemukan." >&2; exit 1; }
+  shift || true
+  ARG_BOT_TOKEN="${1:-}"
+  ARG_ADMIN_IDS="${2:-}"
+
+  echo "==> [1/4] Mengembalikan API ke mode lokal Master (127.0.0.1) & menutup port Node publik..."
+  TMP_CFG="$(mktemp /etc/dns-vless-server/.config-role.XXXXXX)"
+  trap 'rm -f "${TMP_CFG:-}" "${TMP_BOT:-}"' EXIT
+  python3 - "$CONFIG" "$TMP_CFG" <<'PY'
+import json, secrets, sys
+
+cfg_path, tmp_path = sys.argv[1], sys.argv[2]
+with open(cfg_path) as f:
+    cfg = json.load(f)
+
+old_listen = str(cfg.get("apiListen") or "127.0.0.1:8089").strip()
+_, _, port = old_listen.rpartition(":")
+if not port.isdigit():
+    port = "8089"
+
+cfg["apiListen"] = f"127.0.0.1:{port}"
+cfg.pop("apiTlsCertFile", None)
+cfg.pop("apiTlsKeyFile", None)
+cfg.pop("apiAllowedIps", None)
+if not cfg.get("apiToken"):
+    cfg["apiToken"] = secrets.token_hex(24)
+
+with open(tmp_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+  "$BIN" -config "$TMP_CFG" -check >/dev/null
+  chown root:dns-vless "$TMP_CFG" 2>/dev/null || true
+  chmod 640 "$TMP_CFG"
+  mv -f "$TMP_CFG" "$CONFIG"
+
+  if [[ -x /usr/local/bin/dns-vless-node-fw ]]; then
+    /usr/local/bin/dns-vless-node-fw "$CONFIG" >/dev/null 2>&1 || true
+    systemctl disable dns-vless-node-fw.service >/dev/null 2>&1 || true
+  fi
+
+  echo "==> [2/4] Merestart Server Utama..."
+  "$BIN" -config "$CONFIG" -check
+  systemctl restart "$SERVICE"
+  sleep 1
+  systemctl is-active "$SERVICE" >/dev/null
+
+  echo "==> [3/4] Menyinkronkan konfigurasi Bot Telegram ($BOT_CONFIG)..."
+  HAS_EXISTING_BOT=$(python3 - "$BOT_CONFIG" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("0"); sys.exit(0)
+try:
+    b = json.load(open(p))
+    tok = str(b.get("botToken") or "").strip()
+    ids = list(b.get("adminIds") or [])
+    print("1" if tok and tok != "ISI_TOKEN_BOTFATHER" and len(ids) > 0 and ids != [123456789] else "0")
+except Exception:
+    print("0")
+PY
+  )
+  if [[ -z "$ARG_BOT_TOKEN" && "$HAS_EXISTING_BOT" == "0" && -t 0 ]]; then
+    printf '\n--- Konfigurasi Bot Telegram untuk VPS Master ---\n'
+    read -r -p 'Token Bot Telegram dari @BotFather (kosongkan jika ingin isi nanti): ' ARG_BOT_TOKEN || true
+    if [[ -n "$ARG_BOT_TOKEN" ]]; then
+      read -r -p 'ID Telegram Admin (angka, pisah koma jika >1): ' ARG_ADMIN_IDS || true
+    fi
+  fi
+
+  TMP_BOT="$(mktemp /etc/dns-vless-server/.bot-role.XXXXXX)"
+  BOT_READY=$(python3 - "$CONFIG" "$BOT_CONFIG" "$TMP_BOT" "$ARG_BOT_TOKEN" "$ARG_ADMIN_IDS" <<'PY'
+import json, os, sys
+
+cfg_path, bot_path, tmp_bot, arg_tok, arg_ids = sys.argv[1:6]
+srv = json.load(open(cfg_path))
+if os.path.exists(bot_path):
+    try:
+        bot = json.load(open(bot_path))
+    except Exception:
+        bot = {}
+else:
+    bot = {}
+
+al = str(srv.get("apiListen") or "127.0.0.1:8089").strip()
+ah, _, ap = al.rpartition(":")
+dial = f"127.0.0.1:{ap}" if ah in ("", "0.0.0.0", "::", "[::]") else al
+sch = "https" if srv.get("apiTlsCertFile") and srv.get("apiTlsKeyFile") else "http"
+
+bot["apiUrl"] = f"{sch}://{dial}"
+bot["apiToken"] = srv.get("apiToken", "")
+bot.setdefault("stateFile", "/etc/dns-vless-server/bot_state.json")
+bot.setdefault("defaultQtype", "SPF")
+bot.setdefault("defaultResolver", "112.215.198.248:53")
+bot.setdefault("maxdnsMode", "max")
+bot.setdefault("maxdnsResolver", "112.215.198.248")
+bot.setdefault("maxdnsPort", 80)
+bot.setdefault("maxdnsTls", False)
+
+arg_tok = arg_tok.strip()
+if arg_tok:
+    bot["botToken"] = arg_tok
+else:
+    bot.setdefault("botToken", "ISI_TOKEN_BOTFATHER")
+
+if arg_ids.strip():
+    parsed_ids = []
+    for part in arg_ids.replace(" ", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            parsed_ids.append(int(part))
+    if not parsed_ids:
+        raise SystemExit("ID Telegram Admin harus berupa angka (contoh: 123456789 atau 111,222).")
+    bot["adminIds"] = parsed_ids
+else:
+    bot.setdefault("adminIds", [123456789])
+
+with open(tmp_bot, "w") as f:
+    json.dump(bot, f, indent=2)
+    f.write("\n")
+
+tok = str(bot.get("botToken") or "").strip()
+ids = list(bot.get("adminIds") or [])
+print("1" if tok and tok != "ISI_TOKEN_BOTFATHER" and len(ids) > 0 and ids != [123456789] else "0")
+PY
+  )
+  chown root:dns-vless "$TMP_BOT" 2>/dev/null || true
+  chmod 640 "$TMP_BOT"
+  mv -f "$TMP_BOT" "$BOT_CONFIG"
+
+  echo "==> [4/4] Mengaktifkan layanan Bot Telegram..."
+  if [[ "$BOT_READY" == "1" ]]; then
+    systemctl enable "$BOT_SERVICE" >/dev/null 2>&1 || true
+    systemctl restart "$BOT_SERVICE"
+    sleep 1
+    BOT_STATE="$(systemctl is-active "$BOT_SERVICE" 2>/dev/null || true)"
+    echo ""
+    echo "✅ VPS ini sekarang resmi berperan sebagai MASTER!"
+    echo "   • Bot Telegram : $BOT_STATE (aktif otomatis saat boot)"
+    echo "   • API Port 8089: tertutup dari publik (hanya 127.0.0.1)"
+    echo "   • Akun VPN, Domain, Public Key, HC, 1FTunnel & SSL : 100% utuh tidak berubah."
+    echo "   • PENTING: Jika token bot yang sama sebelumnya dipakai di Master lama, pastikan Master lama sudah diubah ke Node (sudo dns-vlessctl to-node <IP_MASTER_INI>) agar tidak 409 Conflict."
+  else
+    systemctl disable --now "$BOT_SERVICE" >/dev/null 2>&1 || true
+    echo ""
+    echo "✅ VPS ini sudah diubah ke mode MASTER (API lokal 127.0.0.1), namun Token Bot belum diisi."
+    echo "   Untuk mengaktifkan Bot Telegram, jalankan salah satu:"
+    echo "   1) sudo dns-vlessctl to-master <TOKEN_BOTFATHER> <ID_ADMIN_TELEGRAM>"
+    echo "   2) sudo nano $BOT_CONFIG  lalu  sudo systemctl enable --now $BOT_SERVICE"
+  fi
   ;;
  join-code)
   python3 - "$CONFIG" "$BIN" <<'PY'
@@ -496,7 +803,7 @@ PY
  *)
   cat <<'EOF'
 Pakai: dns-vlessctl <perintah>
-  Server : status | log | restart | restart-all | update | set-domain [domain] [host_a|-] [slot] | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | resources [default|max] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
+  Server : status | log | restart | restart-all | update | set-domain [domain] [host_a|-] [slot] | ssl [--force] | stats | stats-reset | vps | kernel [default|ideal|hard] | resources [default|bal2g|hc1ft2g|hc1ftmax2g|max] | tuning | pubkey | profile [maxdns|SPF|TXT|...] [nama|uuid] | tune lowping|balanced|maxspeed|reset
   Akun   : user-list
            user-add <nama> <hari> <limit_ip> <kuota_gb>
            user-info <nama|uuid>
@@ -508,6 +815,7 @@ Pakai: dns-vlessctl <perintah>
            user-kick <nama|uuid> | user-del <nama|uuid>
   HC     : hc-install [path_slowdns] | hc-status | hc-pubkey | hc-uninstall
   1FT    : 1ft-install [path_bin] | 1ft-status | 1ft-pubkey | 1ft-tuning | 1ft-uninstall
+  Peran  : role | to-node <ip_master> [ip2...] | to-master [bot_token] [admin_ids]
   Node   : join-code | node-enable <ip_master> | node-allow <ip_master>
   Bot    : bot-status | bot-restart | bot-log
 EOF

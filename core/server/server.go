@@ -483,6 +483,10 @@ func (s *Server) ApplyLiveTuning(rt RuntimeTuning) int {
 			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
 			if !item.peer.isNoise.Load() && item.peer.deemMode.Load() {
 				targetMTU = deemSafeKCPMTU(targetMTU, uint16(item.peer.deemQType.Load()))
+			} else if !item.peer.deemMode.Load() {
+				if qt := uint16(item.peer.lastQType.Load()); qt != 0 {
+					targetMTU = maxDNSSafeKCPMTU(targetMTU, qt)
+				}
 			}
 			curMTU := int(item.peer.kcpMTU.Load())
 			// Only grow MTU live on active KCP sessions; reduced MTU applies cleanly on new sessions.
@@ -517,6 +521,33 @@ func (s *Server) syncDeemPeerMTU(p *peer, qtype uint16) {
 	rt := s.CurrentTuning()
 	pb := int(p.budget.Load())
 	targetMTU := deemSafeKCPMTU(safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU()), qtype)
+	curMTU := int(p.kcpMTU.Load())
+	if targetMTU != curMTU && targetConn.SetMtu(targetMTU) {
+		p.kcpMTU.Store(int32(targetMTU))
+	}
+}
+
+// syncNonDeemPeerMTU updates an active non-.dx (MaxDNS 5.47) KCP session MTU when
+// the peer switches QTYPE. DeemXray (.dx), HC, and 1FTunnel peers are never touched.
+func (s *Server) syncNonDeemPeerMTU(p *peer, qtype uint16) {
+	if p == nil || p.deemMode.Load() {
+		return
+	}
+	s.kcpSessionsMu.Lock()
+	var targetConn *kcp.UDPSession
+	for kc, kp := range s.kcpSessions {
+		if kp == p {
+			targetConn = kc
+			break
+		}
+	}
+	s.kcpSessionsMu.Unlock()
+	if targetConn == nil {
+		return
+	}
+	rt := s.CurrentTuning()
+	pb := int(p.budget.Load())
+	targetMTU := maxDNSSafeKCPMTU(safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU()), qtype)
 	curMTU := int(p.kcpMTU.Load())
 	if targetMTU != curMTU && targetConn.SetMtu(targetMTU) {
 		p.kcpMTU.Store(int32(targetMTU))
@@ -1033,6 +1064,8 @@ func (s *Server) acceptKCP() {
 		initMTU := s.cfg.MTU()
 		if p.deemMode.Load() {
 			initMTU = deemSafeKCPMTU(initMTU, uint16(p.deemQType.Load()))
+		} else if qt := uint16(p.lastQType.Load()); qt != 0 {
+			initMTU = maxDNSSafeKCPMTU(initMTU, qt)
 		}
 		if !conn.SetMtu(initMTU) {
 			conn.Close()
@@ -1115,6 +1148,10 @@ func (s *Server) acceptKCP() {
 			targetMTU := safeV42KCPMTU(pb, s.cfg.MaxUDP, rt.UDPCap, s.cfg.MTU())
 			if !isNoise && p.deemMode.Load() {
 				targetMTU = deemSafeKCPMTU(targetMTU, uint16(p.deemQType.Load()))
+			} else if !p.deemMode.Load() {
+				if qt := uint16(p.lastQType.Load()); qt != 0 {
+					targetMTU = maxDNSSafeKCPMTU(targetMTU, qt)
+				}
 			}
 			if targetMTU != initMTU && conn.SetMtu(targetMTU) {
 				p.kcpMTU.Store(int32(targetMTU))

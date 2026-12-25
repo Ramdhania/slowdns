@@ -1,8 +1,11 @@
 package main
 
 import (
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -297,5 +300,85 @@ func TestParse1FTUDPRcvBufInput(t *testing.T) {
 		if _, err := parse1FTUDPRcvBufInput(bad); err == nil {
 			t.Fatalf("expected error for invalid udpRcvBuf input %q", bad)
 		}
+	}
+}
+
+type mockRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f mockRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPrivateChatOnlyFilter(t *testing.T) {
+	cases := []struct {
+		chat tgChat
+		want bool
+	}{
+		{tgChat{ID: 123456, Type: "private"}, true},
+		{tgChat{ID: 123456, Type: "PRIVATE"}, true},
+		{tgChat{ID: -1001234567890, Type: "supergroup"}, false},
+		{tgChat{ID: -123456, Type: "group"}, false},
+		{tgChat{ID: -1009999999, Type: "channel"}, false},
+		{tgChat{ID: 123456, Type: "group"}, false},
+		{tgChat{ID: 123456, Type: ""}, true},
+		{tgChat{ID: -1001234567890, Type: ""}, false},
+	}
+	for _, tc := range cases {
+		if got := isPrivateChat(tc.chat); got != tc.want {
+			t.Fatalf("isPrivateChat(%+v) = %v, want %v", tc.chat, got, tc.want)
+		}
+	}
+
+	st, err := NewBotStore(filepath.Join(t.TempDir(), "bot_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tgCalls []string
+	bot := &Bot{
+		cfg:    BotConfig{BotToken: "123:test"},
+		admins: map[int64]bool{999: true},
+		store:  st,
+		tgClient: &http.Client{
+			Transport: mockRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				tgCalls = append(tgCalls, r.URL.Path)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":true}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+		pending: make(map[int64]PendingAction),
+	}
+
+	// 1. Group message (even from Admin!) must be silently ignored: zero Telegram calls, zero TouchUser.
+	bot.handleMessage(&tgMessage{
+		MessageID: 10,
+		From:      &tgUser{ID: 999, Username: "admin", FirstName: "Admin"},
+		Chat:      tgChat{ID: -100111222333, Type: "supergroup"},
+		Text:      "/start",
+	})
+	if len(tgCalls) != 0 {
+		t.Fatalf("expected zero Telegram API calls for group message, got %v", tgCalls)
+	}
+	if _, ok := st.GetUser(999); ok {
+		t.Fatal("group message must not register user in BotStore")
+	}
+
+	// 2. Group callback must answer with toast only (no sendMessage/editMessageText, no TouchUser).
+	bot.handleCallback(&tgCallbackQuery{
+		ID:   "cb-group-1",
+		From: tgUser{ID: 555, Username: "member", FirstName: "Member"},
+		Message: &tgMessage{
+			MessageID: 20,
+			Chat:      tgChat{ID: -100111222333, Type: "supergroup"},
+		},
+		Data: "u:home",
+	})
+	if len(tgCalls) != 1 || !strings.HasSuffix(tgCalls[0], "/answerCallbackQuery") {
+		t.Fatalf("expected only answerCallbackQuery for group callback, got %v", tgCalls)
+	}
+	if _, ok := st.GetUser(555); ok {
+		t.Fatal("group callback must not register user in BotStore")
 	}
 }

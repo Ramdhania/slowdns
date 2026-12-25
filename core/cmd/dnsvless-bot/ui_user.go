@@ -618,7 +618,7 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		}
 	}
 
-	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80" || mode == "MAXMULTI" || mode == "MAXMULTI_80"
+	isMaxMode := mode == "MAXDNS" || mode == "MAX80" || mode == "MAX1FT2" || mode == "MAX1FT2_80" || mode == "MAXCAA" || mode == "MAXCAA_80" || mode == "MAXMULTI" || mode == "MAXMULTI_80" || mode == "MAXAUTO" || mode == "MAXAUTO_80" || mode == "MAXDK" || mode == "MAXDK_80" || mode == "MAXT1" || mode == "MAXT1_80" || mode == "MAXT2" || mode == "MAXT2_80" || mode == "MAXT3" || mode == "MAXT3_80"
 	isHCMode := mode == "HC_WS80" || mode == "HC_WS443" || mode == "HC_RAW80" || mode == "HC_RAW443"
 	is1FTMode := mode == "1FT_WS80" || mode == "1FT_WS443" || mode == "1FT_RAW80" || mode == "1FT_RAW443"
 	if isMaxMode && pubKey == "" {
@@ -661,14 +661,54 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			extraInfo = fmt.Sprintf("• 🔐 Public Key : <code>%s</code>\n• 📡 DNS Resolver : <code>%s</code>\n", html.EscapeString(pubKey), html.EscapeString(resHost))
 		}
 		switch mode {
+		case "MAXAUTO_80":
+			noTLS := false
+			linkTitle = "Link App MaxDNS AUTO (Uji 8 Mode) / Port 80 No-TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "auto", 80, &noTLS)
+		case "MAXAUTO":
+			yesTLS := true
+			linkTitle = "Link App MaxDNS AUTO (Uji 8 Mode) / Port 443 TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "auto", 443, &yesTLS)
 		case "MAXMULTI_80":
 			noTLS := false
-			linkTitle = "Link App MaxDNS MAX (3 Sesi) / Port 80 No-TLS (tap untuk salin):"
+			linkTitle = "Link App MaxDNS MAX (6 Sesi) / Port 80 No-TLS (tap untuk salin):"
 			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "max", 80, &noTLS)
 		case "MAXMULTI":
 			yesTLS := true
-			linkTitle = "Link App MaxDNS MAX (3 Sesi) / Port 443 TLS (tap untuk salin):"
+			linkTitle = "Link App MaxDNS MAX (6 Sesi) / Port 443 TLS (tap untuk salin):"
 			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "max", 443, &yesTLS)
+		case "MAXDK_80":
+			noTLS := false
+			linkTitle = "Link App MaxDNS DNSKEY / Port 80 No-TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "dnskey", 80, &noTLS)
+		case "MAXDK":
+			yesTLS := true
+			linkTitle = "Link App MaxDNS DNSKEY / Port 443 TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "dnskey", 443, &yesTLS)
+		case "MAXT1_80":
+			noTLS := false
+			linkTitle = "Link App MaxDNS TECH 1 (DS) / Port 80 No-TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech1", 80, &noTLS)
+		case "MAXT1":
+			yesTLS := true
+			linkTitle = "Link App MaxDNS TECH 1 (DS) / Port 443 TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech1", 443, &yesTLS)
+		case "MAXT2_80":
+			noTLS := false
+			linkTitle = "Link App MaxDNS TECH 2 (SSHFP) / Port 80 No-TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech2", 80, &noTLS)
+		case "MAXT2":
+			yesTLS := true
+			linkTitle = "Link App MaxDNS TECH 2 (SSHFP) / Port 443 TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech2", 443, &yesTLS)
+		case "MAXT3_80":
+			noTLS := false
+			linkTitle = "Link App MaxDNS TECH 3 (TLSA) / Port 80 No-TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech3", 80, &noTLS)
+		case "MAXT3":
+			yesTLS := true
+			linkTitle = "Link App MaxDNS TECH 3 (TLSA) / Port 443 TLS (tap untuk salin):"
+			uri = b.buildMaxDNSURIWithOptions(a, domain, ns, pubKey, "tech3", 443, &yesTLS)
 		case "MAXCAA_80":
 			noTLS := false
 			linkTitle = "Link App MaxDNS CAA / Port 80 No-TLS (tap untuk salin):"
@@ -848,6 +888,8 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 
 	switch {
 	case isMaxMode:
+		auto80 := "🤖 AUTO :80"
+		auto443 := "🔒 AUTO :443"
 		max80 := "🚀 MAX :80"
 		max443 := "🔒 MAX :443"
 		ft80 := "⚡ 1FT2 :80"
@@ -856,7 +898,19 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 		spf443 := "🔒 SPF :443"
 		caa80 := "⚙️ CAA :80"
 		caa443 := "🔒 CAA :443"
+		dk80 := "🔑 DNSKEY :80"
+		dk443 := "🔒 DNSKEY :443"
+		t180 := "⚡ TECH1 :80"
+		t1443 := "🔒 TECH1 :443"
+		t280 := "⚡ TECH2 :80"
+		t2443 := "🔒 TECH2 :443"
+		t380 := "⚡ TECH3 :80"
+		t3443 := "🔒 TECH3 :443"
 		switch mode {
+		case "MAXAUTO_80":
+			auto80 = "✅ AUTO :80"
+		case "MAXAUTO":
+			auto443 = "✅ AUTO :443"
 		case "MAXMULTI_80":
 			max80 = "✅ MAX :80"
 		case "MAXMULTI":
@@ -873,6 +927,22 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 			caa80 = "✅ CAA :80"
 		case "MAXCAA":
 			caa443 = "✅ CAA :443"
+		case "MAXDK_80":
+			dk80 = "✅ DNSKEY :80"
+		case "MAXDK":
+			dk443 = "✅ DNSKEY :443"
+		case "MAXT1_80":
+			t180 = "✅ TECH1 :80"
+		case "MAXT1":
+			t1443 = "✅ TECH1 :443"
+		case "MAXT2_80":
+			t280 = "✅ TECH2 :80"
+		case "MAXT2":
+			t2443 = "✅ TECH2 :443"
+		case "MAXT3_80":
+			t380 = "✅ TECH3 :80"
+		case "MAXT3":
+			t3443 = "✅ TECH3 :443"
 		}
 		rows = append(rows,
 			[]tgButton{
@@ -884,12 +954,32 @@ func (b *Bot) renderUserAccountDetail(chatID, msgID int64, a AccountView, domain
 				{Text: max443, CallbackData: "u:acc:" + a.UUID + ":MAXMULTI"},
 			},
 			[]tgButton{
+				{Text: auto80, CallbackData: "u:acc:" + a.UUID + ":MAXAUTO_80"},
+				{Text: auto443, CallbackData: "u:acc:" + a.UUID + ":MAXAUTO"},
+			},
+			[]tgButton{
 				{Text: ft80, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2_80"},
 				{Text: ft443, CallbackData: "u:acc:" + a.UUID + ":MAX1FT2"},
 			},
 			[]tgButton{
 				{Text: caa80, CallbackData: "u:acc:" + a.UUID + ":MAXCAA_80"},
 				{Text: caa443, CallbackData: "u:acc:" + a.UUID + ":MAXCAA"},
+			},
+			[]tgButton{
+				{Text: dk80, CallbackData: "u:acc:" + a.UUID + ":MAXDK_80"},
+				{Text: dk443, CallbackData: "u:acc:" + a.UUID + ":MAXDK"},
+			},
+			[]tgButton{
+				{Text: t180, CallbackData: "u:acc:" + a.UUID + ":MAXT1_80"},
+				{Text: t1443, CallbackData: "u:acc:" + a.UUID + ":MAXT1"},
+			},
+			[]tgButton{
+				{Text: t280, CallbackData: "u:acc:" + a.UUID + ":MAXT2_80"},
+				{Text: t2443, CallbackData: "u:acc:" + a.UUID + ":MAXT2"},
+			},
+			[]tgButton{
+				{Text: t380, CallbackData: "u:acc:" + a.UUID + ":MAXT3_80"},
+				{Text: t3443, CallbackData: "u:acc:" + a.UUID + ":MAXT3"},
 			},
 		)
 

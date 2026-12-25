@@ -717,7 +717,12 @@ func TestXQ0726ProtocolAlignmentSmoothDownloadAndFullUploadSACK(t *testing.T) {
 		t.Fatalf("expected 16 steady FlagData-only (+1 credit) replies at cwnd, got %d", steadyDataCount)
 	}
 
-	// 3. Smooth proportional drain above cwnd+16: skips only 1-in-8 replies (87.5% still FlagData -> zero collapse).
+	// 3. Smooth proportional drain above cwnd+16: first reply at inFlight==48 advances pipe to 49 (>cwnd+16),
+	// then the next 16 replies skip 1-in-8 (2 ACK-only, 14 FlagData -> 87.5% FlagData, zero collapse).
+	now = now.Add(time.Millisecond)
+	if _, _, alive := c.onPacketAndBuildReply(now, xqPacket{Flags: xqFlagNonce, Nonce: 99, Ack: 0}, 52, 1232, 41, true, 0, 1); !alive {
+		t.Fatal("session died entering proportional drain")
+	}
 	ackOnlyCount := 0
 	dataCount := 0
 	for step := 0; step < 16; step++ {

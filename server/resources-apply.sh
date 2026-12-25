@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # dns-vless-resources-apply — helper root pasif untuk menerapkan profil RAM & CPU
 # dari menu Admin Bot Telegram (My VPS -> RAM & CPU):
-#   - default : Setelan Bawaan v6.4 (Server 384/512 MB, 1FT 192 MB, 256 sesi, 2048 stream, 50000 QPS)
-#   - max     : Max CpRm 100+ User  (Server 1536/2048 MB, 1FT 768 MB, 512 sesi, 4096 stream, 80000 QPS)
-#   - custom  : Bebas diatur Admin (semua angka sesuai /etc/dns-vless-server/resources.env)
+#   - default    : Setelan Bawaan v6.4 (Server 384/512 MB, 1FT 192 MB, 256 sesi, 2048 stream, 50000 QPS)
+#   - bal2g      : 5 App Seimbang 2GB  (Server 768/1024 MB, 1FT 448 MB, 384 sesi, 4096 stream, 80000 QPS)
+#   - hc1ft2g    : Fokus HC+1FT 2GB    (Server 704/960 MB,  1FT 448 MB, 320 sesi, 4096 stream, 80000 QPS)
+#   - hc1ftmax2g : Fokus HC+1FT Max 2G (Server 640/896 MB,  1FT 512 MB, 256 sesi, 4096 stream, 80000 QPS)
+#   - max        : Max CpRm 100+ User  (Server 1536/2048 MB, 1FT 768 MB, 512 sesi, 4096 stream, 80000 QPS)
+#   - custom     : Bebas diatur Admin (semua angka sesuai /etc/dns-vless-server/resources.env)
 # Tidak pernah mengubah config/binary HTTP Custom (hc.env / dns-vless-hc) maupun Kernel Sysctl.
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

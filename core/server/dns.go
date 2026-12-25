@@ -53,6 +53,28 @@ func deemSafeKCPMTU(mtu int, q uint16) int {
 	return mtu
 }
 
+// maxDNSSafeKCPMTU caps the KCP MTU ONLY for non-.dx (MaxDNS 5.47) QTYPEs that have
+// a hard per-answer payload limit (name-based 134B, CNAME/SVCB+zone 130B, A 220B, AAAA 480B).
+// All 10 high-capacity QTYPEs (TXT, SPF, NULL, DNSKEY, CAA, URI, DS/tech1, SSHFP/tech2,
+// TLSA/tech3, HTTPS/1ft2) keep full MTU untouched. DeemXray (.dx) never calls this function.
+func maxDNSSafeKCPMTU(mtu int, q uint16) int {
+	capMTU := mtu
+	switch q {
+	case 5, 64: // CNAME, SVCB (base32 labels + zone suffix <= 255B wire name)
+		capMTU = 130
+	case 2, 3, 4, 6, 7, 8, 9, 12, 14, 15, 33: // NS, MD, MF, SOA, MB, MG, MR, PTR, MINFO, MX, SRV (MaxDNS 5.47 map=134)
+		capMTU = 134
+	case 1: // A raw multi-RR (4B/RR, MaxDNS 5.47 map=231)
+		capMTU = 220
+	case 28: // AAAA raw multi-RR (16B/RR, MaxDNS 5.47 map=511)
+		capMTU = 480
+	}
+	if capMTU < mtu {
+		return capMTU
+	}
+	return mtu
+}
+
 // fallbackType picks a qtype the server can always encode when the requested
 // qtype is not supported. TXT (16) is the most widely forwarded record type
 // by DNS resolvers, so it is the safest fallback for tunnel data.
@@ -306,7 +328,11 @@ func encodeBase32DomainName(p []byte, zone dns.Name) []byte {
 		b = append(b, enc[:n]...)
 		enc = enc[n:]
 	}
-	return append(b, wireName(zone)...)
+	out := append(b, wireName(zone)...)
+	if len(out) > 255 {
+		return nil
+	}
+	return out
 }
 
 func (s *Server) encodeAnswers(qname dns.Name, q uint16, p []byte, deemMode bool) []dns.RR {
@@ -322,41 +348,67 @@ func (s *Server) encodeAnswersForZone(qname dns.Name, q uint16, p []byte, deemMo
 		return []dns.RR{{Name: qname, Type: q, Class: 1, TTL: 60, Data: data}}
 	}
 	switch q {
-	case 28: // AAAA: multi-record (1B seq + 15B data per 16-byte record, EmbengDNS/DNSTT compatible)
+	case 28: // AAAA: DeemXray (.dx) uses 1B seq + 15B data; MaxDNS 5.47 (!deemMode) uses raw 16B/RR
 		if len(p) == 0 {
 			return []dns.RR{{Name: qname, Type: 28, Class: 1, TTL: 0, Data: make([]byte, 16)}}
 		}
+		if deemMode {
+			var out []dns.RR
+			seq := 0
+			for off := 0; off < len(p) && seq < 256; off += 15 {
+				var rec [16]byte
+				rec[0] = byte(seq)
+				copy(rec[1:], p[off:])
+				out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 0, Data: rec[:]})
+				seq++
+			}
+			return out
+		}
 		var out []dns.RR
-		seq := 0
-		for off := 0; off < len(p) && seq < 256; off += 15 {
+		for off := 0; off < len(p); off += 16 {
 			var rec [16]byte
-			rec[0] = byte(seq)
-			copy(rec[1:], p[off:])
+			copy(rec[:], p[off:])
 			out = append(out, dns.RR{Name: qname, Type: 28, Class: 1, TTL: 0, Data: rec[:]})
-			seq++
 		}
 		return out
 
-	case 1: // A: multi-record (1B seq + 3B data per 4-byte record)
+	case 1: // A: DeemXray (.dx) uses 1B seq + 3B data; MaxDNS 5.47 (!deemMode) uses raw 4B/RR
 		if len(p) == 0 {
 			return []dns.RR{{Name: qname, Type: 1, Class: 1, TTL: 0, Data: make([]byte, 4)}}
 		}
+		if deemMode {
+			var out []dns.RR
+			seq := 0
+			for off := 0; off < len(p) && seq < 256; off += 3 {
+				var rec [4]byte
+				rec[0] = byte(seq)
+				copy(rec[1:], p[off:])
+				out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 0, Data: rec[:]})
+				seq++
+			}
+			return out
+		}
 		var out []dns.RR
-		seq := 0
-		for off := 0; off < len(p) && seq < 256; off += 3 {
+		for off := 0; off < len(p); off += 4 {
 			var rec [4]byte
-			rec[0] = byte(seq)
-			copy(rec[1:], p[off:])
+			copy(rec[:], p[off:])
 			out = append(out, dns.RR{Name: qname, Type: 1, Class: 1, TTL: 0, Data: rec[:]})
-			seq++
 		}
 		return out
 
 	case 5: // CNAME: base32 labels + zone
-		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: encodeBase32DomainName(p, zone)}}
+		name := encodeBase32DomainName(p, zone)
+		if name == nil {
+			return nil
+		}
+		return []dns.RR{{Name: qname, Type: 5, Class: 1, TTL: 0, Data: name}}
 
 	case 64: // SVCB: priority(0) + target base32 labels + zone
-		data := append([]byte{0, 0}, encodeBase32DomainName(p, zone)...)
+		name := encodeBase32DomainName(p, zone)
+		if name == nil {
+			return nil
+		}
+		data := append([]byte{0, 0}, name...)
 		return []dns.RR{{Name: qname, Type: 64, Class: 1, TTL: 60, Data: data}}
 
 	case 65: // HTTPS (1FT2 mode, zivpn/esqueen format): RFC 9460 ServiceMode (prio=1, target=".", SvcParamKey=0xff00, uint16 len, raw payload)
@@ -584,6 +636,14 @@ func (s *Server) response(query []byte, tcp bool) []byte {
 			p.deemQType.Store(uint32(effType))
 			if prevQT != 0 {
 				s.syncDeemPeerMTU(p, effType)
+			}
+		}
+	} else {
+		prevQT := p.lastQType.Load()
+		if prevQT != uint32(effType) {
+			p.lastQType.Store(uint32(effType))
+			if prevQT != 0 {
+				s.syncNonDeemPeerMTU(p, effType)
 			}
 		}
 	}

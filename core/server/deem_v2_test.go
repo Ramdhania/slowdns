@@ -439,3 +439,88 @@ func TestDeemProbe02AndLegacyProbe01VLESSSession(t *testing.T) {
 		t.Fatalf("legacy echo mismatch: %q err=%v", echoLeg, err)
 	}
 }
+
+
+func TestMaxDNS547All24QTypesAndDeemIsolation(t *testing.T) {
+	zone, err := dns.ParseName("s.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qname, err := dns.ParseName("abcd.s.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{zone: zone}
+
+	// 1. Verify MaxDNS 5.47 non-.dx A(1) & AAAA(28) encode raw 4B/16B chunks (NO 1B seq prefix),
+	//    while DeemXray (.dx, deemMode=true) STILL uses the exact 1B seq prefix untouched.
+	pkt := []byte("HELLO-MAXDNS-547-PAYLOAD-0123456789")
+	framed := make([]byte, 2+len(pkt))
+	binary.BigEndian.PutUint16(framed[:2], uint16(len(pkt)))
+	copy(framed[2:], pkt)
+
+	for _, qt := range []uint16{1, 28} {
+		// Non-.dx (MaxDNS 5.47): raw concatenated RR.Data
+		ansMax := s.encodeAnswersForZone(qname, qt, framed, false, zone)
+		if len(ansMax) == 0 {
+			t.Fatalf("MaxDNS qtype=%d returned empty answers", qt)
+		}
+		var concat []byte
+		for _, rr := range ansMax {
+			concat = append(concat, rr.Data...)
+		}
+		gotLen := int(binary.BigEndian.Uint16(concat[:2]))
+		if gotLen != len(pkt) || !bytes.Equal(concat[2:2+gotLen], pkt) {
+			t.Fatalf("MaxDNS qtype=%d round-trip mismatch: gotLen=%d data=%q", qt, gotLen, concat[2:min(len(concat), 2+len(pkt))])
+		}
+
+		// DeemXray (.dx, deemMode=true): MUST keep exact 1B seq prefix untouched!
+		ansDeem := s.encodeAnswersForZone(qname, qt, framed, true, zone)
+		if len(ansDeem) == 0 || ansDeem[0].Data[0] != 0 {
+			t.Fatalf("DeemXray qtype=%d missing seq=0 header", qt)
+		}
+		if len(ansDeem) > 1 && ansDeem[1].Data[0] != 1 {
+			t.Fatalf("DeemXray qtype=%d missing seq=1 header, got %d", qt, ansDeem[1].Data[0])
+		}
+		var deemRebuilt []byte
+		for _, rr := range ansDeem {
+			deemRebuilt = append(deemRebuilt, rr.Data[1:]...)
+		}
+		if !bytes.Equal(deemRebuilt[:len(framed)], framed) {
+			t.Fatalf("DeemXray qtype=%d payload mismatch", qt)
+		}
+	}
+
+	// 2. Verify maxDNSSafeKCPMTU leaves all 10 high-capacity QTYPEs untouched and caps name/A/AAAA QTYPEs.
+	for _, hi := range []uint16{10, 16, 43, 44, 48, 52, 65, 99, 256, 257} {
+		if got := maxDNSSafeKCPMTU(480, hi); got != 480 {
+			t.Fatalf("maxDNSSafeKCPMTU(480, %d) = %d, want 480", hi, got)
+		}
+	}
+	if got := maxDNSSafeKCPMTU(480, 5); got != 130 {
+		t.Fatalf("CNAME cap = %d, want 130", got)
+	}
+	if got := maxDNSSafeKCPMTU(480, 64); got != 130 {
+		t.Fatalf("SVCB cap = %d, want 130", got)
+	}
+	for _, nm := range []uint16{2, 3, 4, 6, 7, 8, 9, 12, 14, 15, 33} {
+		if got := maxDNSSafeKCPMTU(480, nm); got != 134 {
+			t.Fatalf("name QTYPE %d cap = %d, want 134", nm, got)
+		}
+		ans := s.encodeAnswersForZone(qname, nm, make([]byte, got), false, zone)
+		if len(ans) == 0 {
+			t.Fatalf("MaxDNS name QTYPE %d failed to encode %dB payload", nm, got)
+		}
+	}
+	if got := maxDNSSafeKCPMTU(480, 1); got != 220 {
+		t.Fatalf("A cap = %d, want 220", got)
+	}
+	if got := maxDNSSafeKCPMTU(600, 28); got != 480 {
+		t.Fatalf("AAAA cap = %d, want 480", got)
+	}
+
+	// 3. Verify encodeBase32DomainName rejects >255B wire name instead of emitting invalid DNS packet.
+	if encodeBase32DomainName(make([]byte, 200), zone) != nil {
+		t.Fatal("expected nil for >255B wire name in encodeBase32DomainName")
+	}
+}

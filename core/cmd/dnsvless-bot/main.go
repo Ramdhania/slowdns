@@ -367,7 +367,7 @@ func (b *Bot) checkUserAccessGate(user BotUser, chatID, msgID int64, cbID string
 }
 
 func (b *Bot) handleMessage(msg *tgMessage) {
-	if msg.From == nil {
+	if msg.From == nil || !isPrivateChat(msg.Chat) {
 		return
 	}
 	user := b.store.TouchUser(msg.From.ID, msg.From.Username, msg.From.FirstName)
@@ -435,6 +435,10 @@ func (b *Bot) handleMessage(msg *tgMessage) {
 func (b *Bot) handleCallback(cb *tgCallbackQuery) {
 	if cb.Message == nil {
 		b.answerCallback(cb.ID, "Pesan tidak tersedia")
+		return
+	}
+	if !isPrivateChat(cb.Message.Chat) {
+		b.answerCallback(cb.ID, "Bot hanya dapat digunakan melalui chat pribadi.")
 		return
 	}
 	user := b.store.TouchUser(cb.From.ID, cb.From.Username, cb.From.FirstName)

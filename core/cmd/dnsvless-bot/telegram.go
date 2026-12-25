@@ -63,7 +63,17 @@ type tgUser struct {
 }
 
 type tgChat struct {
-	ID int64 `json:"id"`
+	ID   int64  `json:"id"`
+	Type string `json:"type"`
+}
+
+// isPrivateChat returns true only for 1-on-1 private chats with the bot,
+// ignoring group, supergroup, and channel messages while keeping Force Join checks intact.
+func isPrivateChat(c tgChat) bool {
+	if c.Type != "" {
+		return strings.EqualFold(c.Type, "private")
+	}
+	return c.ID > 0
 }
 
 type tgChatInfo struct {
@@ -212,7 +222,16 @@ func (b *Bot) checkUserForceJoin(userID int64) (allJoined bool, statuses []force
 }
 
 func (b *Bot) registerCommands() {
+	// Clear global & group command menus so /start and /menu never appear inside groups.
+	delEndpoint := fmt.Sprintf("https://api.telegram.org/bot%s/deleteMyCommands", b.cfg.BotToken)
+	for _, scopeType := range []string{"default", "all_group_chats"} {
+		delData, _ := json.Marshal(map[string]any{"scope": map[string]string{"type": scopeType}})
+		if resp, err := b.tgClient.Post(delEndpoint, "application/json", bytes.NewReader(delData)); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
 	payload := map[string]any{
+		"scope": map[string]string{"type": "all_private_chats"},
 		"commands": []map[string]string{
 			{"command": "start", "description": "Buka menu utama"},
 			{"command": "menu", "description": "Tampilkan panel tombol"},
